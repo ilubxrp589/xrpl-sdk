@@ -73,6 +73,12 @@ sha3 = { version = "0.10", default-features = false }
 [lints]
 workspace = true
 
+# Proof P4: a standalone xrpld of `xrplf/quantum` and the SDK judge each
+# other's dilithium signatures (driven by post-quantum/referee/referee.py).
+[[example]]
+name = "pq_referee"
+required-features = ["pq"]
+
 [package.metadata.docs.rs]
 features = ["std", "pq"]
 rustdoc-args = ["--cfg", "docsrs"]
