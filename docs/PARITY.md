@@ -196,8 +196,27 @@ refused without the sequence).
   the SDK uses) and the independent `fips204` crate derive byte-identical
   keys. The node and account key tokens of `Seed_test.cpp` (1799 characters
   for a public key, 3503 for a secret key) decode to those keys and encode
-  back byte for byte, as do its secp256k1 and Ed25519 tokens. Signing with
-  these keys is not in this version.
+  back byte for byte, as do its secp256k1 and Ed25519 tokens.
+  - **NIST.** Every ML-DSA-44 test of NIST's ACVP vector sets for FIPS 204
+    (`usnistgov/ACVP-Server` at `c719d09ba7`): 25/25 keyGen (seed to both
+    keys, through the SDK), 120/120 sigGen signatures byte for byte
+    (deterministic and with a given `rnd`; pure, HashML-DSA and internal,
+    with contexts and external μ) and 60/60 sigVer verdicts (12 valid
+    accepted, 48 modified refused). The SDK signs and verifies pure ML-DSA
+    with an empty context only, so 2 sigGen and 2 sigVer tests go through
+    its own signing and verifying code and the rest through `ml-dsa`
+    directly; the SDK reads every sigGen secret key to its public key.
+  - **An `xrpld`-signed payment.** xrpl.js's `dilithium.json` (its
+    `xrplf/quantum` branch at `15368c0b5f`, made by a standalone `xrpld`):
+    the seed derives the same key and address, the payment encodes to the
+    same signing data, `xrpld`'s signature verifies, its signed blob decodes,
+    re-encodes and hashes to its ID, and the SDK's own signature verifies and
+    makes a blob identical to `xrpld`'s but for the 2420 signature bytes.
+  - **Forgeries.** For a signed transaction and a digest signature, each
+    byte of the signature (2420), the key (1312) and the message changed in
+    turn (two ways) fails; signatures of the wrong length, keys of the wrong
+    length, signatures under the wrong key type, and a digest signature taken
+    as a message signature (and the reverse) are refused.
 
 ## 3. Hashes and IDs
 

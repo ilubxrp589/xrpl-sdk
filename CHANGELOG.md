@@ -28,8 +28,22 @@ may break the API, and says so under "Changed (breaking)").
     tokens are read past 128 characters (up to 4096).
   - Checked against all 95 seed vectors and the key tokens in `rippled`'s
     own tests, and against a second ML-DSA implementation (`fips204`).
-  - Signing with these keys is not in this version: `sign_message` returns
-    an error for a dilithium key. A crate that matches on `KeyType` without
+  - Signing and verifying, as that branch does: FIPS 204 ML-DSA-44, pure,
+    with an empty context, 2420-byte signatures. Transactions,
+    multi-signatures, `Batch` signatures, payment channel claims and
+    `LoanSet` counterparty signatures sign their raw signing data (`STX\0`
+    and the fields, not a hash); `dilithium::sign_digest` /
+    `verify_digest` sign a validation's or proposal's 32-byte digest.
+    Signing is hedged (32 fresh random bytes per signature, as `rippled`),
+    so two signatures over one transaction differ, and so do their IDs.
+    `verify_signing_data` reads a 1312-byte key as ML-DSA-44 whatever its
+    first byte, and refuses a signature that is not 2420 bytes. Without
+    `std`, a dilithium key does not sign (no random source).
+  - Checked against every ML-DSA-44 test of NIST's ACVP keyGen, sigGen
+    and sigVer vectors, against a payment an `xrpld` of that branch signed
+    (xrpl.js's fixture), and by flipping each byte of signatures, keys and
+    messages.
+  - A crate that matches on `KeyType` without
     a wildcard arm does not build once any crate in its build turns on
     `pq`.
 
