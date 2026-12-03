@@ -272,6 +272,10 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         crate::address::KeyType::Secp256k1 => {
             crate::crypto::secp256k1::sign(keypair.private_key(), &message)
         }
+        // A seed string never reads as dilithium (it has no prefix of its
+        // own), and this version does not sign with dilithium keys.
+        #[cfg(feature = "pq")]
+        crate::address::KeyType::Dilithium => keypair.sign_message(&message),
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))

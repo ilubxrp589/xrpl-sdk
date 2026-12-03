@@ -426,7 +426,8 @@ pub fn classic_to_x_address(
 }
 
 /// The signature scheme of a key. Written as `rippled`'s `key_type` writes
-/// it (`"ed25519"`, `"secp256k1"`): by `Display`, `FromStr` and serde.
+/// it (`"ed25519"`, `"secp256k1"`, and with the `pq` feature `"dilithium"`):
+/// by `Display`, `FromStr` and serde.
 ///
 /// ```
 /// use xrpl_core::address::KeyType;
@@ -442,6 +443,25 @@ pub enum KeyType {
     Ed25519,
     /// secp256k1 (ECDSA): `rippled`'s `wallet_propose` default, and Xaman's.
     Secp256k1,
+    /// ML-DSA-44 (FIPS 204), the post-quantum scheme XRPLF's `xrplf/quantum`
+    /// branch of `rippled` calls `dilithium` (`KeyType.h`). It is in no
+    /// `rippled` release: a ledger takes these keys only where that
+    /// branch's `Quantum` amendment is enabled. Needs the `pq` feature.
+    ///
+    /// A dilithium seed is an ordinary `s…` seed (the secp256k1 prefix,
+    /// `0x21`): the seed does not record the key type, so it is always
+    /// given with the seed ([`Seed::from_base58_with_type`](crate::crypto::Seed::from_base58_with_type)).
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("dilithium".parse::<KeyType>()?, KeyType::Dilithium);
+    /// assert_eq!(KeyType::Dilithium.to_string(), "dilithium");
+    /// assert_eq!(serde_json::to_string(&KeyType::Dilithium)?, r#""dilithium""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "pq")]
+    Dilithium,
 }
 
 impl core::fmt::Display for KeyType {
@@ -449,6 +469,8 @@ impl core::fmt::Display for KeyType {
         f.write_str(match self {
             KeyType::Ed25519 => "ed25519",
             KeyType::Secp256k1 => "secp256k1",
+            #[cfg(feature = "pq")]
+            KeyType::Dilithium => "dilithium",
         })
     }
 }
@@ -456,15 +478,24 @@ impl core::fmt::Display for KeyType {
 impl core::str::FromStr for KeyType {
     type Err = CoreError;
 
-    /// `"ed25519"` or `"secp256k1"`, in any case.
+    /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
+    /// `"dilithium"`), in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
         } else if s.eq_ignore_ascii_case("secp256k1") {
             Ok(KeyType::Secp256k1)
         } else {
+            #[cfg(feature = "pq")]
+            if s.eq_ignore_ascii_case("dilithium") {
+                return Ok(KeyType::Dilithium);
+            }
+            #[cfg(feature = "pq")]
+            const EXPECTED: &str = "\"ed25519\", \"secp256k1\" or \"dilithium\"";
+            #[cfg(not(feature = "pq"))]
+            const EXPECTED: &str = "\"ed25519\" or \"secp256k1\"";
             Err(CoreError::ValidationError(format!(
-                "a key type is \"ed25519\" or \"secp256k1\", not {s:?}"
+                "a key type is {EXPECTED}, not {s:?}"
             )))
         }
     }
@@ -473,6 +504,10 @@ impl core::str::FromStr for KeyType {
 /// Encode a 16-byte seed to base58check.
 /// Ed25519 prefix: [0x01, 0xE1, 0x4B] → starts with "sEd"
 /// Secp256k1 prefix: `0x21` → starts with "s"
+///
+/// A dilithium seed (the `pq` feature) takes the secp256k1 prefix, as
+/// `rippled`'s `xrplf/quantum` branch writes it: the string does not say
+/// the key type, and [`decode_seed`] reads it back as secp256k1.
 ///
 /// ```
 /// use xrpl_core::address::{decode_seed, encode_seed, KeyType};
@@ -487,6 +522,9 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
     let prefix: &[u8] = match key_type {
         KeyType::Ed25519 => &[0x01, 0xE1, 0x4B],
         KeyType::Secp256k1 => &[0x21],
+        // rippled's Seed.cpp has no dilithium seed: a family seed it is.
+        #[cfg(feature = "pq")]
+        KeyType::Dilithium => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.

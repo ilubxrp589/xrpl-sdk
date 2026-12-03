@@ -101,6 +101,44 @@ impl Seed {
         Ok(Self { bytes, key_type })
     }
 
+    /// Read a base58check seed (`s…`) for the key type given, as `rippled`'s
+    /// `wallet_propose` and `sign` read `seed` with `key_type`
+    /// (`RPCHelpers.cpp`, `keypairForSignature`): a family seed (`s…`, not
+    /// `sEd…`) derives any key type; an Ed25519 seed (`sEd…`) only Ed25519.
+    /// This is how a dilithium seed is read, since the string does not say
+    /// the key type. Needs the `pq` feature.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::{KeyType, Seed};
+    ///
+    /// let seed = Seed::from_base58_with_type("snoPBrXtMeMyMHUVTgbuqAfg1SUTb", KeyType::Dilithium)?;
+    /// assert_eq!(seed.key_type(), KeyType::Dilithium);
+    /// assert_eq!(seed.derive_keypair()?.classic_address(), "rajLbcNJhGJGb8BsGMaaGBzRMvhgja9oZB");
+    /// // It is written back as the same family seed.
+    /// assert_eq!(seed.to_base58().as_str(), "snoPBrXtMeMyMHUVTgbuqAfg1SUTb");
+    /// // An Ed25519 seed is for Ed25519 only ("Specified seed is for an Ed25519 wallet").
+    /// assert!(Seed::from_base58_with_type("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r", KeyType::Dilithium).is_err());
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidSeed`] if `s` is not a base58check seed (see
+    /// [`address::decode_seed`]), or is an Ed25519 seed and `key_type` is
+    /// not [`KeyType::Ed25519`].
+    #[cfg(feature = "pq")]
+    pub fn from_base58_with_type(s: &str, key_type: KeyType) -> Result<Self, CoreError> {
+        let (bytes, encoded_type) = address::decode_seed(s)?;
+        // Built first, so the bytes are wiped on the error path too.
+        let seed = Self { bytes, key_type };
+        if encoded_type == KeyType::Ed25519 && key_type != KeyType::Ed25519 {
+            return Err(CoreError::InvalidSeed(String::from(
+                "the seed is for an Ed25519 key (sEd…), not the key type given",
+            )));
+        }
+        Ok(seed)
+    }
+
     /// Encode to base58check (`s…`), in a string wiped on drop.
     ///
     /// ```
@@ -294,11 +332,14 @@ impl Keypair {
     /// [`CoreError::KeyDerivationFailed`] only for a secp256k1 seed with no
     /// valid key, which has no real chance of happening (see
     /// [`secp256k1::derive_keypair`](super::secp256k1::derive_keypair)). An
-    /// Ed25519 seed always derives.
+    /// Ed25519 seed always derives, and so does a dilithium seed (the `pq`
+    /// feature).
     pub fn from_seed(seed: &Seed) -> Result<Self, CoreError> {
         let (mut private_key, public_key) = match seed.key_type {
             KeyType::Ed25519 => super::ed25519::derive_keypair(&seed.bytes)?,
             KeyType::Secp256k1 => super::secp256k1::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "pq")]
+            KeyType::Dilithium => super::dilithium::derive_keypair(&seed.bytes)?,
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
@@ -337,7 +378,8 @@ impl Keypair {
         path.derive(mnemonic.to_seed(passphrase).as_slice())
     }
 
-    /// A keypair from a 32-byte secret key; the public key is derived from it.
+    /// A keypair from a secret key (32 bytes; 2560 for a dilithium key, with
+    /// the `pq` feature); the public key is derived from it.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -351,13 +393,17 @@ impl Keypair {
     ///
     /// # Errors
     ///
-    /// [`CoreError::InvalidKeyLength`] if `private_key` is not 32 bytes; for
-    /// secp256k1, [`CoreError::SigningFailed`] if it is zero or not below the
-    /// curve order.
+    /// [`CoreError::InvalidKeyLength`] if `private_key` is not 32 bytes (2560
+    /// for dilithium); for secp256k1, [`CoreError::SigningFailed`] if it is
+    /// zero or not below the curve order; for dilithium,
+    /// [`CoreError::SigningFailed`] if it is not a well-formed ML-DSA-44
+    /// secret key (see `dilithium::public_key`).
     pub fn from_private_key(key_type: KeyType, private_key: &[u8]) -> Result<Self, CoreError> {
         let public_key = match key_type {
             KeyType::Ed25519 => super::ed25519::public_key(private_key)?,
             KeyType::Secp256k1 => super::secp256k1::public_key(private_key)?,
+            #[cfg(feature = "pq")]
+            KeyType::Dilithium => super::dilithium::public_key(private_key)?,
         };
         Ok(Self {
             private_key: private_key.to_vec(),
@@ -367,7 +413,8 @@ impl Keypair {
     }
 
     /// The public key as it appears on the ledger: 33 bytes (0xED + point
-    /// for Ed25519, compressed for secp256k1).
+    /// for Ed25519, compressed for secp256k1; with the `pq` feature, the
+    /// raw 1312 bytes of a dilithium key).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -383,7 +430,8 @@ impl Keypair {
         &self.public_key
     }
 
-    /// The 32-byte secret key. Treat it as you treat the seed.
+    /// The secret key: 32 bytes (2560 for a dilithium key, with the `pq`
+    /// feature). Treat it as you treat the seed.
     ///
     /// ```
     /// use xrpl_core::crypto::{ed25519, Keypair, Seed};
@@ -457,11 +505,16 @@ impl Keypair {
     ///
     /// None for Ed25519. For secp256k1, [`CoreError::SigningFailed`] only if
     /// the ECDSA primitive fails (a zero nonce or signature value), which has
-    /// no real chance of happening.
+    /// no real chance of happening. A dilithium key (the `pq` feature) does
+    /// not sign in this version: [`CoreError::SigningFailed`].
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
             KeyType::Secp256k1 => super::secp256k1::sign(&self.private_key, &sha512_half(message)),
+            #[cfg(feature = "pq")]
+            KeyType::Dilithium => Err(CoreError::SigningFailed(String::from(
+                "this version does not sign with ML-DSA-44 (dilithium) keys",
+            ))),
         }
     }
 

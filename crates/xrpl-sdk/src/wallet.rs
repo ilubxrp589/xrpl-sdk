@@ -129,6 +129,34 @@ impl Wallet {
         Self::from_seed_value(Seed::from_base58(seed_str)?)
     }
 
+    /// Create a wallet from a base58-encoded seed and the key type to derive,
+    /// as `rippled`'s `wallet_propose` takes `seed` with `key_type`: a family
+    /// seed (`s…`) derives any key type, an Ed25519 seed (`sEd…`) only
+    /// Ed25519. A dilithium wallet's seed is a family seed, so it is opened
+    /// this way. Needs the `pq` feature.
+    ///
+    /// ```
+    /// use xrpl_sdk::{KeyType, Wallet};
+    ///
+    /// // rippled's genesis seed ("masterpassphrase") as a dilithium seed.
+    /// let wallet = Wallet::from_seed_with_type("snoPBrXtMeMyMHUVTgbuqAfg1SUTb", KeyType::Dilithium)?;
+    /// assert_eq!(wallet.key_type(), KeyType::Dilithium);
+    /// assert_eq!(wallet.classic_address(), "rajLbcNJhGJGb8BsGMaaGBzRMvhgja9oZB");
+    /// assert_eq!(wallet.public_key().len(), 1312);
+    /// // The seed it keeps is the same family seed.
+    /// assert_eq!(wallet.seed().as_deref().map(String::as_str), Some("snoPBrXtMeMyMHUVTgbuqAfg1SUTb"));
+    /// # Ok::<(), xrpl_sdk::CoreError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::from_seed`], and [`CoreError::InvalidSeed`] for an
+    /// Ed25519 seed with another key type.
+    #[cfg(feature = "pq")]
+    pub fn from_seed_with_type(seed_str: &str, key_type: KeyType) -> Result<Self, CoreError> {
+        Self::from_seed_value(Seed::from_base58_with_type(seed_str, key_type)?)
+    }
+
     /// Alias for `from_seed` — XRPL often uses "secret" to mean seed.
     ///
     /// ```
@@ -307,7 +335,9 @@ impl Wallet {
 
     /// The seed (`s…`), to store and restore this wallet with
     /// [`Wallet::from_seed`], in a string wiped on drop. `None` for a wallet
-    /// made from a bare keypair.
+    /// made from a bare keypair. A dilithium wallet's seed (the `pq`
+    /// feature) does not record its key type: restore it with
+    /// `Wallet::from_seed_with_type`.
     ///
     /// ```
     /// use xrpl_sdk::Wallet;

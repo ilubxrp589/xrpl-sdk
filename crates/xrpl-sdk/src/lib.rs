@@ -478,6 +478,7 @@
 //! | | `wasm` | no | what every `wasm32-unknown-unknown` build (browser, Node.js, workers) needs: JavaScript's random source and bindings. On `wasm32`, `http` goes through `fetch` and `ws` through JavaScript's `WebSocket` |
 //! | `halcyon-xrpl-core` | `std` | yes | the codec, hashes, utilities and JSON support; without it, types and crypto only (`no_std` + `alloc`) |
 //! | | `wasm` | no | `wasm32-unknown-unknown` builds and the JavaScript bindings |
+//! | all three | `pq` | no | experimental post-quantum keys: ML-DSA-44 (FIPS 204), `KeyType::Dilithium`, and its key tokens, as `rippled`'s unreleased `xrplf/quantum` branch defines them (`ml-dsa`) |
 //!
 //! Without `http` and `ws` (`default-features = false`), the client part is
 //! the [`Client`] trait with every typed request and response, and nothing

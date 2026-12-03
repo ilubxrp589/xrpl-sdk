@@ -20,6 +20,10 @@ crate-type = ["rlib"]
 default = ["std"]
 std = ["serde/std", "serde_json", "hex/std", "rand", "thiserror/std", "bs58/std"]
 wasm = ["wasm-bindgen", "js-sys", "getrandom", "std", "getrandom_03", "getrandom_04"]
+# Post-quantum keys: ML-DSA-44 (FIPS 204), `KeyType::Dilithium`, as rippled's
+# `xrplf/quantum` branch defines them. Experimental and off by default; the
+# XRP Ledger takes them only where the `Quantum` amendment is enabled.
+pq = ["dep:ml-dsa", "dep:shake"]
 
 [dependencies]
 serde = { workspace = true }
@@ -38,6 +42,13 @@ zeroize = { workspace = true }
 subtle = { workspace = true }
 unicode-normalization = { workspace = true }
 
+# ML-DSA-44 (the `pq` feature). `alloc` keeps its large matrices on the heap;
+# `zeroize` wipes its key material on drop.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
+# SHAKE256, the hash ML-DSA binds a secret key to its public key with (`tr`):
+# checked when a secret key is read. The same crate ml-dsa builds on.
+shake = { version = "0.1", default-features = false, optional = true }
+
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
@@ -51,10 +62,13 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"],
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# A second, independent ML-DSA implementation: the `pq` tests check that
+# ml-dsa and fips204 derive the same keys.
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-44"] }
 
 [lints]
 workspace = true
 
 [package.metadata.docs.rs]
-features = ["std"]
+features = ["std", "pq"]
 rustdoc-args = ["--cfg", "docsrs"]
