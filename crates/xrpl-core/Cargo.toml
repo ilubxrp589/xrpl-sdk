@@ -66,6 +66,9 @@ serde_json = { workspace = true }
 # A second, independent ML-DSA implementation: the `pq` tests check that
 # ml-dsa and fips204 derive the same keys.
 fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-44"] }
+# SHA-3 and SHAKE, for the HashML-DSA groups of NIST's ACVP vectors (the
+# `pq` tests build their pre-hashed messages; the SDK never pre-hashes).
+sha3 = { version = "0.10", default-features = false }
 
 [lints]
 workspace = true
