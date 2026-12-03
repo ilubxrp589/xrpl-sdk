@@ -7,6 +7,32 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
+### Added
+- **Post-quantum keys (experimental): the `pq` feature.** Off by default;
+  without it nothing changes. It follows XRPLF's `xrplf/quantum` branch of
+  `rippled` (commit `ee54310ad4`), which is in no release, and the XRP
+  Ledger takes these keys only where that branch's `Quantum` amendment is
+  enabled.
+  - `KeyType::Dilithium` (`"dilithium"`): ML-DSA-44 (FIPS 204) keys. A seed
+    derives them as `rippled` does: `ML-DSA.KeyGen_internal` of the first 32
+    bytes of SHA-512 of the seed. The public key is the raw 1312 bytes, the
+    secret key 2560, and the address an ordinary `r…` address.
+  - A dilithium seed is an ordinary `s…` seed that does not record its key
+    type: read it with `Seed::from_base58_with_type` or
+    `Wallet::from_seed_with_type`.
+  - `crypto::dilithium`: the key derivation, and the public key of a secret
+    key (which refuses a malformed one).
+  - `address::encode_key_token` / `decode_key_token` (`KeyToken`): node and
+    account public and secret key tokens, for every key type, as `rippled`
+    writes them; ML-DSA-44 tokens are 1799 or 3503 characters. Only these
+    tokens are read past 128 characters (up to 4096).
+  - Checked against all 95 seed vectors and the key tokens in `rippled`'s
+    own tests, and against a second ML-DSA implementation (`fips204`).
+  - Signing with these keys is not in this version: `sign_message` returns
+    an error for a dilithium key. A crate that matches on `KeyType` without
+    a wildcard arm does not build once any crate in its build turns on
+    `pq`.
+
 ## [v0.8.3] (2026-11-24)
 
 Lending (XLS-66) and vaults (XLS-65): the counterparty's signature on a

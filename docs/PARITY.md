@@ -187,6 +187,18 @@ refused without the sequence).
   verifies, and each fails once its `Sequence` changes. Each hashes to the
   ID the ledger recorded (`crates/xrpl-core/tests/fixtures/loan_set_devnet.jsonl`).
 
+- **Post-quantum keys (ML-DSA-44, the `pq` feature; experimental).** These
+  follow XRPLF's `xrplf/quantum` branch of `rippled` (commit `ee54310ad4`),
+  which is in no release. Keys derived from a seed match all 95 of its
+  `kDilithiumTestVectors` (SHA-512Half of the 1312-byte public key and the
+  2560-byte secret key, and the address) and its FIPS 204 known answer for
+  `"masterpassphrase"`; for 2,000 random seeds per test run, `ml-dsa` (which
+  the SDK uses) and the independent `fips204` crate derive byte-identical
+  keys. The node and account key tokens of `Seed_test.cpp` (1799 characters
+  for a public key, 3503 for a secret key) decode to those keys and encode
+  back byte for byte, as do its secp256k1 and Ed25519 tokens. Signing with
+  these keys is not in this version.
+
 ## 3. Hashes and IDs
 
 - **Transaction IDs.** All 265 transactions above hash to their `rippled` IDs.

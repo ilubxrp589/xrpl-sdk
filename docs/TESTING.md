@@ -44,6 +44,8 @@ fixture records where it came from.
 | `crates/xrpl-core/src/codec/definitions.json` | Every type, field and result code | `rippled` 3.4.1 `server_definitions` |
 | `crates/xrpl-client/tests/fixtures/rippled/` | 45 recorded responses: every public `rippled` and Clio method, some in two forms (binary, with options); API version 2 | `rippled` 3.4.1 on mainnet; Clio (`s2.ripple.com`) for Clio-only methods; Testnet for what the live test creates |
 | `crates/xrpl-client/tests/fixtures/streams/` | Messages of every stream kind, and `path_find` updates, API version 2 | `rippled` 3.4.1 on mainnet (WebSocket) |
+| `crates/xrpl-core/tests/vectors/dilithium_keys_rippled.json` | 95 seeds with the SHA-512Half of their ML-DSA-44 public and secret keys and their addresses, and the `"masterpassphrase"` known answer (the `pq` feature) | `rippled` `xrplf/quantum` branch at `ee54310ad4`, `SecretKey_test.cpp` (`kDilithiumTestVectors`, lines 1722-2200; lines 404-421), transcribed by script |
+| `crates/xrpl-core/tests/vectors/key_tokens_rippled.json` | The base58 node and account key tokens of the `"masterpassphrase"` seed for secp256k1, Ed25519 and ML-DSA-44 (1799- and 3503-character tokens), with its node ID and addresses | `rippled` `xrplf/quantum` branch at `ee54310ad4`, `Seed_test.cpp` (lines 114-503), joined from its split string literals |
 
 The recordings keep every field, but not what identifies the server they
 were recorded from: in `server_info` and `server_state`, the host name
