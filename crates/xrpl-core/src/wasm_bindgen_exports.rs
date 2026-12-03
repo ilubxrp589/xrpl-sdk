@@ -273,7 +273,8 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
             crate::crypto::secp256k1::sign(keypair.private_key(), &message)
         }
         // A seed string never reads as dilithium (it has no prefix of its
-        // own), and this version does not sign with dilithium keys.
+        // own), so this arm is never taken here; it signs as the key pair
+        // does (ML-DSA-44 over the message itself).
         #[cfg(feature = "pq")]
         crate::address::KeyType::Dilithium => keypair.sign_message(&message),
     }

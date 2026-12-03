@@ -43,8 +43,9 @@ subtle = { workspace = true }
 unicode-normalization = { workspace = true }
 
 # ML-DSA-44 (the `pq` feature). `alloc` keeps its large matrices on the heap;
-# `zeroize` wipes its key material on drop.
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
+# `zeroize` wipes its key material on drop; `rand_core` gives the hedged
+# `sign_randomized`, whose 32 random bytes the SDK draws from the OS itself.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"], optional = true }
 # SHAKE256, the hash ML-DSA binds a secret key to its public key with (`tr`):
 # checked when a secret key is read. The same crate ml-dsa builds on.
 shake = { version = "0.1", default-features = false, optional = true }

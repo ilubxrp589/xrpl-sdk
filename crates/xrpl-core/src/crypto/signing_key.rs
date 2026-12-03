@@ -17,7 +17,9 @@ use alloc::vec::Vec;
 /// A key signs XRPL signing data (a hash prefix and serialized fields) as
 /// `rippled` verifies it: an Ed25519 key signs the data itself; a
 /// secp256k1 key signs SHA-512Half of the data
-/// ([`sha512_half`](super::sha512_half)) and returns a DER signature. A
+/// ([`sha512_half`](super::sha512_half)) and returns a DER signature; with
+/// the `pq` feature, an ML-DSA-44 (dilithium) key signs the data itself
+/// (FIPS 204 pure ML-DSA with an empty context) and returns 2420 bytes. A
 /// secp256k1 signature with a high S is fine: the signing functions turn it
 /// into the low-S form `rippled` requires.
 ///
@@ -60,7 +62,8 @@ use alloc::vec::Vec;
 pub trait SigningKey {
     /// The public key as the XRP Ledger writes it (`SigningPubKey`): 33
     /// bytes, `0xED` and the key for Ed25519, the compressed point (`0x02`
-    /// or `0x03`, then X) for secp256k1.
+    /// or `0x03`, then X) for secp256k1; with the `pq` feature, the raw 1312
+    /// bytes of an ML-DSA-44 (dilithium) key.
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed, SigningKey};
@@ -74,7 +77,8 @@ pub trait SigningKey {
     fn public_key(&self) -> &[u8];
 
     /// Sign XRPL signing data: Ed25519 over `data` itself, secp256k1 over
-    /// SHA-512Half of `data` (DER).
+    /// SHA-512Half of `data` (DER); with the `pq` feature, ML-DSA-44 over
+    /// `data` itself (pure, empty context, 2420 bytes).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed, SigningKey};
@@ -171,7 +175,8 @@ pub trait AsyncSigningKey {
     fn public_key(&self) -> &[u8];
 
     /// Sign XRPL signing data: Ed25519 over `data` itself, secp256k1 over
-    /// SHA-512Half of `data` (DER).
+    /// SHA-512Half of `data` (DER); with the `pq` feature, ML-DSA-44 over
+    /// `data` itself (pure, empty context, 2420 bytes).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, AsyncSigningKey, Keypair, Seed};
@@ -229,22 +234,40 @@ impl SigningKey for Keypair {
 }
 
 /// The key's public key, if it is one the XRP Ledger takes: 33 bytes,
-/// starting `0xED` (Ed25519) or `0x02` / `0x03` (secp256k1, compressed).
+/// starting `0xED` (Ed25519) or `0x02` / `0x03` (secp256k1, compressed);
+/// with the `pq` feature, also 1312 bytes (ML-DSA-44, told by its length
+/// alone, as `rippled`'s `publicKeyType` does).
 #[cfg(feature = "std")]
 pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
     match public_key {
         [0xED | 0x02 | 0x03, ..] if public_key.len() == 33 => Ok(public_key),
-        _ => Err(CoreError::SigningKeyFailed(
-            "its public key is not 33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 \
-             (a compressed secp256k1 key)"
-                .into(),
-        )),
+        #[cfg(feature = "pq")]
+        _ if public_key.len() == super::dilithium::PUBLIC_KEY_LEN => Ok(public_key),
+        _ => Err(CoreError::SigningKeyFailed(UNTAKEN_PUBLIC_KEY.into())),
     }
 }
 
+/// Why [`checked_public_key`] refuses a key.
+#[cfg(all(feature = "std", not(feature = "pq")))]
+const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
+                                  0x02 / 0x03 (a compressed secp256k1 key)";
+#[cfg(all(feature = "std", feature = "pq"))]
+const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
+                                  0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
+                                  (ML-DSA-44)";
+
+/// Whether `public_key` is a compressed secp256k1 key (33 bytes starting
+/// `0x02` or `0x03`), whose signatures are DER and must be low-S.
+#[cfg(feature = "std")]
+fn is_secp256k1(public_key: &[u8]) -> bool {
+    matches!(public_key, [0x02 | 0x03, ..]) && public_key.len() == 33
+}
+
 /// A key's signature over `data`, made ready to use: a secp256k1 signature
-/// in the low-S form `rippled` requires (some KMS return a high S). With
-/// `check`, it must also verify against `public_key`.
+/// in the low-S form `rippled` requires (some KMS return a high S); an
+/// Ed25519 or ML-DSA-44 signature as it is. With `check`, it must also
+/// verify against `public_key` (`public_key` is one [`checked_public_key`]
+/// took).
 #[cfg(feature = "std")]
 pub(crate) fn finished_signature(
     public_key: &[u8],
@@ -252,16 +275,17 @@ pub(crate) fn finished_signature(
     signature: Vec<u8>,
     check: bool,
 ) -> Result<Vec<u8>, CoreError> {
-    let signature = if public_key.first() == Some(&0xED) {
-        signature
-    } else {
+    let signature = if is_secp256k1(public_key) {
         super::secp256k1::low_s(&signature)
             .map_err(|e| CoreError::SigningKeyFailed(e.to_string().into()))?
+    } else {
+        signature
     };
     if check && !verify_signing_data(public_key, data, &signature)? {
         return Err(CoreError::SigningKeyFailed(
-            "its signature does not verify against its public key (an Ed25519 key signs \
-             the data itself; a secp256k1 key signs SHA-512Half of the data)"
+            "its signature does not verify against its public key (an Ed25519 key, and an \
+             ML-DSA-44 key, signs the data itself; a secp256k1 key signs SHA-512Half of the \
+             data)"
                 .into(),
         ));
     }

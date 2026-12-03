@@ -10,6 +10,13 @@
 //! And against a second ML-DSA implementation, `fips204`: the keys `ml-dsa`
 //! derives for 2,000 random seeds are byte for byte the keys `fips204`
 //! derives.
+//!
+//! Then signing with these keys as that branch signs: transactions,
+//! multi-signatures, `Batch` signatures and payment channel claims over
+//! their raw signing data; hedged, so two signatures differ; and the
+//! 1312-byte key and 2420-byte signature through the codec. (The NIST
+//! vectors, xrpl.js's xrpld-made fixture and the forgery checks are in
+//! `dilithium_nist.rs`, `dilithium_xrpljs.rs` and `dilithium_forgeries.rs`.)
 
 #![cfg(feature = "pq")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -18,7 +25,17 @@ use sha2::{Digest, Sha512};
 use xrpl_core::address::{
     decode_account_id, decode_key_token, decode_seed, encode_key_token, KeyToken, MAX_KEY_TOKEN_LEN,
 };
-use xrpl_core::crypto::{dilithium, ed25519, sha512_half, KeyType, Keypair, Seed};
+use xrpl_core::codec::{
+    decode_transaction_binary, encode_for_multisigning, encode_for_signing,
+    encode_transaction_json, encode_vl,
+};
+use xrpl_core::crypto::{
+    dilithium, ed25519, sha512_half, sign_for_multisigning, sign_payment_channel_claim,
+    sign_transaction, sign_transaction_async, verify_payment_channel_claim, verify_signing_data,
+    verify_transaction, AsyncSigningKey, KeyType, Keypair, Seed,
+};
+use xrpl_core::hashes::transaction_id;
+use xrpl_core::transaction::batch;
 use xrpl_core::CoreError;
 
 fn keys_file() -> serde_json::Value {
@@ -473,11 +490,186 @@ fn a_dilithium_key_pair_never_shows_its_secret() {
     );
 }
 
+fn payment(keys: &Keypair) -> serde_json::Value {
+    serde_json::json!({
+        "TransactionType": "Payment",
+        "Account": keys.classic_address(),
+        "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+        "Amount": "1000000", "Fee": "12", "Sequence": 3, "Flags": 0,
+    })
+}
+
+/// A field's bytes in a blob: its field ID, its VL length prefix, its value.
+fn field(id: u8, vl: [u8; 2], value: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![id, vl[0], vl[1]];
+    bytes.extend_from_slice(value);
+    bytes
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Task 5: a 1312-byte `SigningPubKey` and a 2420-byte `TxnSignature` are
+/// written with the VL prefixes `C5 5F` and `C9 B3` (`73C55F…`, `74C9B3…`
+/// in xrpl.js's `dilithium.json`) and read back to the same transaction.
 #[test]
-fn a_dilithium_key_does_not_sign_in_this_version() {
+fn a_signed_transaction_round_trips_through_the_codec() {
     let keys = dilithium_keys([4; 16]);
-    assert!(matches!(
-        keys.sign_message(b"message"),
-        Err(CoreError::SigningFailed(_))
+    let signed = sign_transaction(&payment(&keys), &keys).unwrap();
+    assert!(verify_transaction(&signed).unwrap());
+    assert_eq!(encode_vl(1312).unwrap(), [0xC5, 0x5F]);
+    assert_eq!(encode_vl(2420).unwrap(), [0xC9, 0xB3]);
+
+    let signature = hex::decode(signed["TxnSignature"].as_str().unwrap()).unwrap();
+    assert_eq!(signature.len(), dilithium::SIGNATURE_LEN);
+    let blob = encode_transaction_json(&signed).unwrap();
+    assert!(contains(
+        &blob,
+        &field(0x73, [0xC5, 0x5F], keys.public_key())
     ));
+    assert!(contains(&blob, &field(0x74, [0xC9, 0xB3], &signature)));
+    assert_eq!(decode_transaction_binary(&blob).unwrap(), signed);
+
+    // The signature is over the raw signing data (STX\0 and the fields),
+    // not a hash of it.
+    let data = encode_for_signing(&signed).unwrap();
+    assert!(data.starts_with(b"STX\0"));
+    assert!(dilithium::verify(keys.public_key(), &data, &signature).unwrap());
+    assert!(!dilithium::verify(keys.public_key(), &sha512_half(&data), &signature).unwrap());
+}
+
+/// Hedged signing: signing one transaction twice gives two signatures, so
+/// two blobs and two transaction IDs; each verifies.
+#[test]
+fn hedged_signatures_differ_and_each_verifies() {
+    let keys = dilithium_keys([5; 16]);
+    let tx = payment(&keys);
+    let one = sign_transaction(&tx, &keys).unwrap();
+    let two = sign_transaction(&tx, &keys).unwrap();
+    assert_ne!(one["TxnSignature"], two["TxnSignature"]);
+    assert_eq!(one["SigningPubKey"], two["SigningPubKey"]);
+    let id = |t: &serde_json::Value| transaction_id(&encode_transaction_json(t).unwrap());
+    assert_ne!(id(&one), id(&two));
+    assert!(verify_transaction(&one).unwrap());
+    assert!(verify_transaction(&two).unwrap());
+}
+
+/// A dilithium signer among the multi-signers: it signs the raw `SMT\0`
+/// multi-signing data, and the transaction verifies with it and an Ed25519
+/// signer; a changed field fails both.
+#[test]
+fn multisigning_with_a_dilithium_signer() {
+    let pq = dilithium_keys([6; 16]);
+    let ed =
+        Keypair::from_seed(&Seed::from_base58("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r").unwrap()).unwrap();
+    let tx = serde_json::json!({"TransactionType": "AccountSet",
+        "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "36", "Sequence": 1,
+        "SigningPubKey": ""});
+    let mut signers = [
+        sign_for_multisigning(&tx, &pq.classic_address(), &pq).unwrap(),
+        sign_for_multisigning(&tx, &ed.classic_address(), &ed).unwrap(),
+    ];
+    let pq_signer = &signers[0];
+    let data = encode_for_multisigning(&tx, &pq.classic_address()).unwrap();
+    assert!(data.starts_with(b"SMT\0"));
+    let signature = hex::decode(&pq_signer.txn_signature).unwrap();
+    assert!(dilithium::verify(pq.public_key(), &data, &signature).unwrap());
+    signers.sort_by_key(|s| decode_account_id(&s.account).unwrap());
+    let mut multisigned = tx.clone();
+    multisigned["Signers"] = serde_json::json!(signers
+        .iter()
+        .map(|s| serde_json::json!({"Signer": s}))
+        .collect::<Vec<_>>());
+    assert!(verify_transaction(&multisigned).unwrap());
+    multisigned["Fee"] = serde_json::json!("37");
+    assert!(!verify_transaction(&multisigned).unwrap());
+}
+
+/// Payment channel claims (`CLM\0`) and `Batch` signatures sign their raw
+/// bytes too, through the same key.
+#[test]
+fn claims_and_batch_signatures_sign_raw_bytes() {
+    let keys = dilithium_keys([7; 16]);
+    let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+    let public_key = hex::encode_upper(keys.public_key());
+    let claim = sign_payment_channel_claim(channel, 1_000_000, &keys).unwrap();
+    assert_eq!(claim.len(), 2 * dilithium::SIGNATURE_LEN);
+    assert!(verify_payment_channel_claim(channel, 1_000_000, &claim, &public_key).unwrap());
+    assert!(!verify_payment_channel_claim(channel, 1_000_001, &claim, &public_key).unwrap());
+
+    let other = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    let me = keys.classic_address();
+    let inner = |from: &str, to: &str, seq: u32| {
+        serde_json::json!({"RawTransaction": batch::inner_transaction(&serde_json::json!({
+            "TransactionType": "Payment", "Account": from, "Destination": to,
+            "Amount": "1000", "Sequence": seq})).unwrap()})
+    };
+    let mut tx = serde_json::json!({"TransactionType": "Batch", "Account": other,
+        "Sequence": 10, "Flags": 0x0001_0000, "Fee": "100",
+        "RawTransactions": [inner(other, &me, 11), inner(&me, other, 4)]});
+    let signer = batch::sign_batch(&tx, &keys).unwrap();
+    let signature = hex::decode(signer.txn_signature.as_deref().unwrap()).unwrap();
+    // What a batch signer signs: the batch signing data, then the signer's
+    // account ID (as `sign_batch_as` builds it).
+    let mut data = batch::batch_signing_data(&tx).unwrap();
+    data.extend_from_slice(keys.account_id().as_bytes());
+    assert!(data.starts_with(b"BCH\0"));
+    assert!(dilithium::verify(keys.public_key(), &data, &signature).unwrap());
+    batch::add_batch_signers(&mut tx, vec![signer]).unwrap();
+    assert!(batch::verify_batch_signers(&tx).unwrap());
+}
+
+/// Drive a future that never waits (every key here answers at once).
+fn block_on<F: core::future::Future>(f: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut f = core::pin::pin!(f);
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return v;
+        }
+    }
+}
+
+/// A remote dilithium key is checked like any other: one that signs the
+/// digest where it should sign the data is refused before anything is sent.
+#[test]
+fn a_remote_dilithium_key_is_checked() {
+    struct DigestSigner(Keypair);
+    impl AsyncSigningKey for DigestSigner {
+        fn public_key(&self) -> &[u8] {
+            self.0.public_key()
+        }
+        async fn sign_signing_data(&self, data: &[u8]) -> Result<Vec<u8>, CoreError> {
+            dilithium::sign_digest(self.0.private_key(), &sha512_half(data))
+        }
+    }
+    let keys = dilithium_keys([8; 16]);
+    let tx = payment(&keys);
+    let signed = block_on(sign_transaction_async(&tx, &keys)).unwrap();
+    assert!(verify_transaction(&signed).unwrap());
+    let wrong = DigestSigner(keys.clone());
+    assert!(matches!(
+        block_on(sign_transaction_async(&tx, &wrong)),
+        Err(CoreError::SigningKeyFailed(_))
+    ));
+}
+
+/// The key type is read from the key's length, as `rippled`'s
+/// `publicKeyType` does: a 1312-byte key whose first byte is 0xED (one in
+/// 256 are) is ML-DSA-44, not Ed25519.
+#[test]
+fn a_dilithium_key_is_told_by_its_length_not_its_first_byte() {
+    let keys = (0u16..4096)
+        .map(|i| {
+            let mut seed = [0u8; 16];
+            seed[..2].copy_from_slice(&i.to_be_bytes());
+            dilithium_keys(seed)
+        })
+        .find(|k| k.public_key()[0] == 0xED)
+        .expect("one key in 256 starts with 0xED");
+    let signature = keys.sign_message(b"m").unwrap();
+    assert!(verify_signing_data(keys.public_key(), b"m", &signature).unwrap());
+    let signed = sign_transaction(&payment(&keys), &keys).unwrap();
+    assert!(verify_transaction(&signed).unwrap());
 }

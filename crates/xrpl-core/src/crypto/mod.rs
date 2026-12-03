@@ -3,7 +3,8 @@
 //! secp256k1 (and, with the `pq` feature, ML-DSA-44: `KeyType::Dilithium`,
 //! the experimental post-quantum keys of `rippled`'s `xrplf/quantum` branch;
 //! see the `dilithium` module). [`Keypair::sign_signing_data`] signs as `rippled` verifies:
-//! secp256k1 over SHA-512Half of the data, Ed25519 over the data itself.
+//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44) over the
+//! data itself.
 //! [`channel`] signs and verifies payment channel claims.
 //!
 //! A key can also come from the backups other wallets show:

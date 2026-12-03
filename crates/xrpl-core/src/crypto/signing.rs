@@ -492,6 +492,11 @@ impl Keypair {
     /// secp256k1 signs SHA-512Half(message). Use this for any message,
     /// including XRPL signing data (a hash prefix plus serialized fields).
     ///
+    /// With the `pq` feature, a dilithium key signs the message itself too
+    /// (ML-DSA-44, pure, empty context: `dilithium::sign`),
+    /// hedged with fresh random bytes, so two signatures over one message
+    /// differ; each verifies.
+    ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
     ///
@@ -505,15 +510,20 @@ impl Keypair {
     ///
     /// None for Ed25519. For secp256k1, [`CoreError::SigningFailed`] only if
     /// the ECDSA primitive fails (a zero nonce or signature value), which has
-    /// no real chance of happening. A dilithium key (the `pq` feature) does
-    /// not sign in this version: [`CoreError::SigningFailed`].
+    /// no real chance of happening. For a dilithium key, as
+    /// `dilithium::sign`; without the `std`
+    /// feature a dilithium key does not sign ([`CoreError::SigningFailed`]),
+    /// since hedged signing needs the operating system's random source.
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
             KeyType::Secp256k1 => super::secp256k1::sign(&self.private_key, &sha512_half(message)),
-            #[cfg(feature = "pq")]
+            #[cfg(all(feature = "pq", feature = "std"))]
+            KeyType::Dilithium => super::dilithium::sign(&self.private_key, message),
+            #[cfg(all(feature = "pq", not(feature = "std")))]
             KeyType::Dilithium => Err(CoreError::SigningFailed(String::from(
-                "this version does not sign with ML-DSA-44 (dilithium) keys",
+                "ML-DSA-44 (dilithium) signing is hedged: it needs the operating system's \
+                 random source (the `std` feature)",
             ))),
         }
     }
@@ -534,7 +544,8 @@ impl Keypair {
     /// # Errors
     ///
     /// [`CoreError::SigningFailed`] for a secp256k1 key when `signature` is
-    /// not DER. For an Ed25519 key, a malformed signature is `Ok(false)`.
+    /// not DER. For an Ed25519 key (and a dilithium key, with the `pq`
+    /// feature), a malformed signature is `Ok(false)`.
     pub fn verify_message(&self, message: &[u8], signature: &[u8]) -> Result<bool, CoreError> {
         verify_signing_data(&self.public_key, message, signature)
     }
@@ -579,6 +590,12 @@ impl fmt::Debug for Keypair {
 /// first byte (0xED for Ed25519), Ed25519 over the data itself, secp256k1
 /// over SHA-512Half of it.
 ///
+/// With the `pq` feature, a key of 1312 bytes is a dilithium (ML-DSA-44)
+/// key, whatever its first byte, as `rippled`'s `publicKeyType` reads it
+/// (by length); its signature is over the data itself
+/// (`dilithium::verify`: pure ML-DSA, empty
+/// context, exactly 2420 bytes).
+///
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
 /// ```
@@ -603,12 +620,17 @@ impl fmt::Debug for Keypair {
 /// for any other, as [`secp256k1::verify`](super::secp256k1::verify):
 /// [`CoreError::InvalidKeyLength`] for a key of the wrong length or prefix,
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
-/// signature that is not DER.
+/// signature that is not DER. A dilithium signature that is malformed or of
+/// the wrong length is `Ok(false)`.
 pub fn verify_signing_data(
     public_key: &[u8],
     data: &[u8],
     signature: &[u8],
 ) -> Result<bool, CoreError> {
+    #[cfg(feature = "pq")]
+    if public_key.len() == super::dilithium::PUBLIC_KEY_LEN {
+        return super::dilithium::verify(public_key, data, signature);
+    }
     if public_key.first() == Some(&0xED) {
         super::ed25519::verify(public_key, data, signature)
     } else {
@@ -715,8 +737,11 @@ pub const MAX_MULTISIGNERS: usize = 32;
 /// and sets `TxnSignature`. Returns the signed transaction; `tx_json` is
 /// left as it was.
 ///
-/// The signature is deterministic, so this is the blob `rippled` 3.4.1's
-/// `sign` returns for the same transaction and seed:
+/// A secp256k1 or Ed25519 signature is deterministic, so this is the blob
+/// `rippled` 3.4.1's `sign` returns for the same transaction and seed. (A
+/// dilithium signature, with the `pq` feature, is hedged: each signing gives
+/// another signature, and so another transaction ID; see
+/// the `dilithium` module.)
 ///
 /// ```
 /// use xrpl_core::codec::encode_transaction_json;
