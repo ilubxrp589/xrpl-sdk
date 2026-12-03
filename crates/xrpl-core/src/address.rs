@@ -45,6 +45,12 @@ fn checksum(data: &[u8]) -> [u8; 4] {
 
 /// Base58-encode raw bytes (no checksum, no prefix).
 fn base58_encode(data: &[u8]) -> String {
+    base58_encode_with(data, &mut Vec::new())
+}
+
+/// [`base58_encode`] with the caller's buffer for the base58 digits (a
+/// buffer wiped on drop, with room for every digit, when `data` is secret).
+fn base58_encode_with(data: &[u8], digits: &mut Vec<u8>) -> String {
     if data.is_empty() {
         return String::new();
     }
@@ -53,7 +59,6 @@ fn base58_encode(data: &[u8]) -> String {
     let leading_zeros = data.iter().take_while(|&&b| b == 0).count();
 
     // Convert bytes to base58 using big-number division
-    let mut digits: Vec<u8> = Vec::new();
     for &byte in data {
         let mut carry = byte as u32;
         for digit in digits.iter_mut() {
@@ -91,12 +96,19 @@ fn base58_encode(data: &[u8]) -> String {
 const MAX_BASE58_LEN: usize = 128;
 
 fn base58_decode(s: &str) -> Result<Vec<u8>, CoreError> {
+    base58_decode_with(s, MAX_BASE58_LEN, &mut Vec::with_capacity(s.len()))
+}
+
+/// [`base58_decode`] of at most `max_len` characters, with the caller's
+/// buffer for the bytes as they are built (a buffer wiped on drop, with
+/// room for `s.len()` bytes, when the string is secret).
+fn base58_decode_with(s: &str, max_len: usize, bytes: &mut Vec<u8>) -> Result<Vec<u8>, CoreError> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    if s.len() > MAX_BASE58_LEN {
+    if s.len() > max_len {
         return Err(CoreError::InvalidBase58(format!(
-            "longer than {MAX_BASE58_LEN} characters"
+            "longer than {max_len} characters"
         )));
     }
 
@@ -106,7 +118,6 @@ fn base58_decode(s: &str) -> Result<Vec<u8>, CoreError> {
 
     // Convert from base58 to bytes (each character carries under 6 bits, so
     // the bytes never outnumber the characters: one allocation).
-    let mut bytes: Vec<u8> = Vec::with_capacity(s.len());
     for c in s.chars() {
         if c as u32 >= 128 {
             return Err(CoreError::InvalidBase58(format!("invalid character: {c}")));
@@ -615,6 +626,258 @@ fn decode_seed_bytes(seed: &str) -> Result<([u8; 16], KeyType), CoreError> {
         "unrecognized seed format (len={})",
         decoded.len()
     )))
+}
+
+/// A kind of base58 key token: `rippled`'s `TokenType` for the keys of nodes
+/// and accounts. Each kind has its own version byte, so a token of one kind
+/// never reads as another. Needs the `pq` feature.
+///
+/// | Kind | Version byte | Holds | secp256k1 / Ed25519 key | ML-DSA-44 key |
+/// |---|---|---|---|---|
+/// | [`NodePublic`](Self::NodePublic) | `0x1C` | a node's public key (33 bytes) | `n…`, 52 characters | `p…`, 1799 characters |
+/// | [`NodePrivate`](Self::NodePrivate) | `0x20` | a node's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters |
+/// | [`AccountPublic`](Self::AccountPublic) | `0x23` | an account's public key (33 bytes) | `a…`, 52 characters | `p…`, 1799 characters |
+/// | [`AccountSecret`](Self::AccountSecret) | `0x22` | an account's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters |
+///
+/// ```
+/// use xrpl_core::address::{decode_key_token, encode_key_token, KeyToken};
+///
+/// // The public key of rippled's genesis account (secp256k1), as rippled's
+/// // Seed_test.cpp writes it.
+/// let key = decode_key_token(KeyToken::AccountPublic, "aBQG8RQAzjs1eTKFEAQXr2gS4utcDiEC9wmi7pfUPTi27VCahwgw")?;
+/// assert_eq!(
+///     hex::encode_upper(&*key),
+///     "0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020",
+/// );
+/// assert_eq!(
+///     encode_key_token(KeyToken::AccountPublic, &key)?.as_str(),
+///     "aBQG8RQAzjs1eTKFEAQXr2gS4utcDiEC9wmi7pfUPTi27VCahwgw",
+/// );
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[cfg(feature = "pq")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyToken {
+    /// A node's public key (`TokenType::NodePublic`, `0x1C`): a validator's
+    /// or a peer's identity.
+    NodePublic,
+    /// A node's secret key (`TokenType::NodePrivate`, `0x20`).
+    NodePrivate,
+    /// An account's public key (`TokenType::AccountPublic`, `0x23`).
+    AccountPublic,
+    /// An account's secret key (`TokenType::AccountSecret`, `0x22`).
+    AccountSecret,
+}
+
+#[cfg(feature = "pq")]
+impl KeyToken {
+    /// The version byte the token starts with.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyToken;
+    ///
+    /// assert_eq!(KeyToken::NodePublic.version(), 0x1C);
+    /// assert_eq!(KeyToken::AccountSecret.version(), 0x22);
+    /// ```
+    pub const fn version(self) -> u8 {
+        match self {
+            KeyToken::NodePublic => 0x1C,
+            KeyToken::NodePrivate => 0x20,
+            KeyToken::AccountPublic => 0x23,
+            KeyToken::AccountSecret => 0x22,
+        }
+    }
+
+    /// Whether the token holds a secret key ([`NodePrivate`](Self::NodePrivate)
+    /// or [`AccountSecret`](Self::AccountSecret)).
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyToken;
+    ///
+    /// assert!(KeyToken::NodePrivate.is_secret());
+    /// assert!(!KeyToken::AccountPublic.is_secret());
+    /// ```
+    pub const fn is_secret(self) -> bool {
+        matches!(self, KeyToken::NodePrivate | KeyToken::AccountSecret)
+    }
+}
+
+/// The longest key token decoded: 4096 characters, `rippled`'s limit since
+/// its `xrplf/quantum` branch (`tokens.cpp`). An ML-DSA-44 public key token
+/// is 1799 characters and a secret key token 3503. Every other base58 value
+/// (addresses, X-addresses, seeds) keeps the limit of 128 characters.
+/// Needs the `pq` feature.
+///
+/// ```
+/// use xrpl_core::address::{decode_key_token, KeyToken, MAX_KEY_TOKEN_LEN};
+///
+/// assert_eq!(MAX_KEY_TOKEN_LEN, 4096);
+/// let too_long = "p".repeat(MAX_KEY_TOKEN_LEN + 1);
+/// assert!(decode_key_token(KeyToken::NodePublic, &too_long).is_err());
+/// ```
+#[cfg(feature = "pq")]
+pub const MAX_KEY_TOKEN_LEN: usize = 4096;
+
+/// The key lengths a token of `kind` holds, as `rippled` reads them: a
+/// public key of 33 bytes starting `0x02`, `0x03` (secp256k1) or `0xED`
+/// (Ed25519), or of 1312 bytes (ML-DSA-44; `publicKeyType`, `PublicKey.cpp`);
+/// a secret key of 32 bytes or of 2560 (ML-DSA-44; `SecretKey.h`).
+#[cfg(feature = "pq")]
+fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
+    use crate::crypto::dilithium::{PUBLIC_KEY_LEN, SECRET_KEY_LEN};
+    let fits = if kind.is_secret() {
+        key.len() == 32 || key.len() == SECRET_KEY_LEN
+    } else {
+        matches!(key, [0x02 | 0x03 | 0xED, ..] if key.len() == 33) || key.len() == PUBLIC_KEY_LEN
+    };
+    if fits {
+        Ok(())
+    } else if kind.is_secret() {
+        Err(CoreError::InvalidKeyLength {
+            expected: if key.len() > 32 { SECRET_KEY_LEN } else { 32 },
+            got: key.len(),
+        })
+    } else if key.len() == 33 {
+        Err(CoreError::ValidationError(String::from(
+            "a 33-byte public key starts 0x02 or 0x03 (secp256k1) or 0xED (Ed25519)",
+        )))
+    } else {
+        Err(CoreError::InvalidKeyLength {
+            expected: if key.len() > 33 { PUBLIC_KEY_LEN } else { 33 },
+            got: key.len(),
+        })
+    }
+}
+
+/// Encode a node or account key as a base58check token of `kind`: its
+/// version byte, the key, and a 4-byte checksum, as `rippled`'s `toBase58`
+/// writes it. Public keys are 33 bytes (secp256k1, Ed25519) or 1312 bytes
+/// (ML-DSA-44); secret keys 32 or 2560. The string is wiped on drop (it may
+/// hold a secret key). Needs the `pq` feature.
+///
+/// A 1312-byte public key always gives 1799 characters starting `p` (not
+/// `n` or `a`, as a 33-byte key does), and a 2560-byte secret key 3503
+/// characters starting `a`.
+///
+/// ```
+/// use xrpl_core::address::{encode_key_token, KeyToken};
+/// use xrpl_core::crypto::{KeyType, Keypair, Seed};
+///
+/// let keys = Keypair::from_seed(&Seed::from_bytes([1; 16], KeyType::Dilithium))?;
+/// let public = encode_key_token(KeyToken::NodePublic, keys.public_key())?;
+/// assert_eq!((public.len(), &public[..1]), (1799, "p"));
+/// let secret = encode_key_token(KeyToken::NodePrivate, keys.private_key())?;
+/// assert_eq!((secret.len(), &secret[..1]), (3503, "a"));
+/// // A key of another length is refused.
+/// assert!(encode_key_token(KeyToken::NodePublic, &[0x02; 34]).is_err());
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CoreError::InvalidKeyLength`] for a key of a length the token does not
+/// hold; [`CoreError::ValidationError`] for a 33-byte public key that does
+/// not start `0x02`, `0x03` or `0xED`.
+#[cfg(feature = "pq")]
+pub fn encode_key_token(
+    kind: KeyToken,
+    key: &[u8],
+) -> Result<zeroize::Zeroizing<String>, CoreError> {
+    check_token_key(kind, key)?;
+    let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(1 + key.len() + 4));
+    payload.push(kind.version());
+    payload.extend_from_slice(key);
+    let cksum = checksum(&payload);
+    payload.extend_from_slice(&cksum);
+    // Room for every digit (log 256 / log 58 < 1.37), so the buffer is never
+    // reallocated and leaves no copy behind.
+    let mut digits = zeroize::Zeroizing::new(Vec::with_capacity(payload.len() * 137 / 100 + 1));
+    Ok(zeroize::Zeroizing::new(base58_encode_with(
+        &payload,
+        &mut digits,
+    )))
+}
+
+/// Decode a base58check node or account key token of `kind` (see
+/// [`encode_key_token`]) to the key, in a buffer wiped on drop. Tokens of up
+/// to [`MAX_KEY_TOKEN_LEN`] (4096) characters are read. Needs the `pq`
+/// feature.
+///
+/// For a secret token, an error says only what kind of mistake the string
+/// has: never a character of it or a checksum computed from it.
+///
+/// ```
+/// use xrpl_core::address::{decode_key_token, encode_key_token, KeyToken};
+/// use xrpl_core::crypto::{KeyType, Keypair, Seed};
+///
+/// let keys = Keypair::from_seed(&Seed::from_bytes([2; 16], KeyType::Dilithium))?;
+/// let token = encode_key_token(KeyToken::AccountPublic, keys.public_key())?;
+/// assert_eq!(*decode_key_token(KeyToken::AccountPublic, &token)?, keys.public_key());
+/// // The version byte says the kind: a node token is not an account token.
+/// assert!(decode_key_token(KeyToken::NodePublic, &token).is_err());
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CoreError::InvalidBase58`] for a string over 4096 characters or with a
+/// character outside the XRPL alphabet; [`CoreError::InvalidChecksum`] if
+/// the checksum does not match; [`CoreError::InvalidAddress`] if the version
+/// byte is not `kind`'s; the errors of [`encode_key_token`] for a key of a
+/// length the token does not hold. For a secret token, every one of these is
+/// [`CoreError::InvalidBase58`], with a message that holds nothing of the
+/// string.
+#[cfg(feature = "pq")]
+pub fn decode_key_token(
+    kind: KeyToken,
+    token: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+    let result = decode_key_token_bytes(kind, token);
+    if !kind.is_secret() {
+        return result;
+    }
+    result.map_err(|e| {
+        CoreError::InvalidBase58(String::from(match e {
+            CoreError::InvalidBase58(m) if m.starts_with("longer than") => {
+                "a secret key token is at most 4096 characters"
+            }
+            CoreError::InvalidBase58(_) => "not base58 (a character outside the XRPL alphabet)",
+            CoreError::InvalidChecksum { .. } => "the checksum does not match (a typo?)",
+            CoreError::InvalidAddress(m) if m.starts_with("a key token of version") => {
+                "not a secret key token of this kind (wrong version byte)"
+            }
+            _ => "not a secret key token (wrong length)",
+        }))
+    })
+}
+
+#[cfg(feature = "pq")]
+fn decode_key_token_bytes(
+    kind: KeyToken,
+    token: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
+    let mut scratch = zeroize::Zeroizing::new(Vec::with_capacity(token.len()));
+    let decoded =
+        zeroize::Zeroizing::new(base58_decode_with(token, MAX_KEY_TOKEN_LEN, &mut scratch)?);
+    let too_short = || CoreError::InvalidAddress(String::from("too short for a key token"));
+    let (body, actual) = decoded.split_last_chunk::<4>().ok_or_else(too_short)?;
+    let (version, key) = body.split_first().ok_or_else(too_short)?;
+    let expected = checksum(body);
+    if expected.ct_eq(actual).unwrap_u8() != 1 {
+        return Err(CoreError::InvalidChecksum {
+            expected,
+            got: *actual,
+        });
+    }
+    if *version != kind.version() {
+        return Err(CoreError::InvalidAddress(format!(
+            "a key token of version 0x{version:02X}, not 0x{:02X} ({kind:?})",
+            kind.version()
+        )));
+    }
+    check_token_key(kind, key)?;
+    Ok(zeroize::Zeroizing::new(key.to_vec()))
 }
 
 #[cfg(test)]
