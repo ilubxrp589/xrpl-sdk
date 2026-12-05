@@ -314,8 +314,10 @@ fn every_dilithium_sized_key_gives_tokens_of_fixed_length() {
     }
 }
 
-/// The 4096-character limit is the key tokens' alone: every other base58
-/// value keeps its limit of 128 characters.
+/// The longer limits are the key tokens' alone (1799 characters for a
+/// public key token, 3503 for a secret one, `rippled`'s `maxTokenChars`
+/// since XRPLF's 53cb46c3d7): every other base58 value keeps its limit of
+/// 128 characters.
 #[test]
 fn only_key_tokens_read_past_128_characters() {
     let tokens = tokens_file();
@@ -333,21 +335,36 @@ fn only_key_tokens_read_past_128_characters() {
     assert!(decode_seed(long_public).is_err());
     assert!(Seed::from_base58(long_public).is_err());
 
-    // A key token is read up to 4096 characters, and not beyond.
-    assert_eq!(MAX_KEY_TOKEN_LEN, 4096);
-    for kind in [
-        KeyToken::NodePublic,
-        KeyToken::NodePrivate,
-        KeyToken::AccountPublic,
-        KeyToken::AccountSecret,
+    // A key token is read up to its kind's limit, and not beyond.
+    assert_eq!(MAX_KEY_TOKEN_LEN, 3503);
+    for (kind, limit) in [
+        (KeyToken::NodePublic, 1799),
+        (KeyToken::NodePrivate, 3503),
+        (KeyToken::AccountPublic, 1799),
+        (KeyToken::AccountSecret, 3503),
     ] {
-        let at_limit = decode_key_token(kind, &"p".repeat(4096)).unwrap_err();
-        assert!(!at_limit.to_string().contains("4096"), "{at_limit}");
-        let over = decode_key_token(kind, &"p".repeat(4097)).unwrap_err();
+        assert_eq!(kind.max_len(), limit);
+        let at_limit = decode_key_token(kind, &"p".repeat(limit)).unwrap_err();
         assert!(
-            matches!(&over, CoreError::InvalidBase58(m) if m.contains("4096")),
+            !at_limit.to_string().contains(&limit.to_string()),
+            "{at_limit}"
+        );
+        let over = decode_key_token(kind, &"p".repeat(limit + 1)).unwrap_err();
+        assert!(
+            matches!(&over, CoreError::InvalidBase58(m) if m.contains(&limit.to_string())),
             "{over}"
         );
+    }
+    // The longest real tokens still decode: every Dilithium token in the file
+    // is exactly at its kind's limit.
+    let dilithium = &tokens["dilithium"];
+    for (kind, name) in [
+        (KeyToken::NodePublic, "node_public"),
+        (KeyToken::AccountPublic, "account_public"),
+    ] {
+        let token = text(dilithium, name);
+        assert_eq!(token.len(), kind.max_len(), "{name}");
+        assert!(decode_key_token(kind, token).is_ok(), "{name}");
     }
 }
 

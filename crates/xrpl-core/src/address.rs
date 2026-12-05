@@ -701,23 +701,45 @@ impl KeyToken {
     pub const fn is_secret(self) -> bool {
         matches!(self, KeyToken::NodePrivate | KeyToken::AccountSecret)
     }
+
+    /// The longest token of this kind that is read: 1799 characters for a
+    /// public key token and 3503 for a secret key token, the lengths of an
+    /// ML-DSA-44 key's tokens. These are `rippled`'s `maxTokenChars`
+    /// (`tokens.cpp`), which bound its decoder since XRPLF's commit 53cb46c3d7
+    /// of 3 December 2026 on `xrplf/quantum` (before it, 4096 characters for
+    /// every key token). A longer string cannot hold a key of a length the
+    /// token takes, so nothing valid is lost; it is refused before decoding.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyToken;
+    ///
+    /// assert_eq!(KeyToken::NodePublic.max_len(), 1799);
+    /// assert_eq!(KeyToken::AccountSecret.max_len(), 3503);
+    /// ```
+    pub const fn max_len(self) -> usize {
+        if self.is_secret() {
+            3503
+        } else {
+            1799
+        }
+    }
 }
 
-/// The longest key token decoded: 4096 characters, `rippled`'s limit since
-/// its `xrplf/quantum` branch (`tokens.cpp`). An ML-DSA-44 public key token
-/// is 1799 characters and a secret key token 3503. Every other base58 value
-/// (addresses, X-addresses, seeds) keeps the limit of 128 characters.
-/// Needs the `pq` feature.
+/// The longest key token of any kind that is read: 3503 characters, an
+/// ML-DSA-44 secret key token. Each kind has its own limit,
+/// [`KeyToken::max_len`]: 1799 characters for a public key token. Every other
+/// base58 value (addresses, X-addresses, seeds) keeps the limit of 128
+/// characters. Needs the `pq` feature.
 ///
 /// ```
 /// use xrpl_core::address::{decode_key_token, KeyToken, MAX_KEY_TOKEN_LEN};
 ///
-/// assert_eq!(MAX_KEY_TOKEN_LEN, 4096);
+/// assert_eq!(MAX_KEY_TOKEN_LEN, 3503);
 /// let too_long = "p".repeat(MAX_KEY_TOKEN_LEN + 1);
-/// assert!(decode_key_token(KeyToken::NodePublic, &too_long).is_err());
+/// assert!(decode_key_token(KeyToken::NodePrivate, &too_long).is_err());
 /// ```
 #[cfg(feature = "pq")]
-pub const MAX_KEY_TOKEN_LEN: usize = 4096;
+pub const MAX_KEY_TOKEN_LEN: usize = 3503;
 
 /// The key lengths a token of `kind` holds, as `rippled` reads them: a
 /// public key of 33 bytes starting `0x02`, `0x03` (secp256k1) or `0xED`
@@ -801,8 +823,8 @@ pub fn encode_key_token(
 
 /// Decode a base58check node or account key token of `kind` (see
 /// [`encode_key_token`]) to the key, in a buffer wiped on drop. Tokens of up
-/// to [`MAX_KEY_TOKEN_LEN`] (4096) characters are read. Needs the `pq`
-/// feature.
+/// to [`KeyToken::max_len`] characters are read: 1799 for a public key
+/// token, 3503 for a secret key token. Needs the `pq` feature.
 ///
 /// For a secret token, an error says only what kind of mistake the string
 /// has: never a character of it or a checksum computed from it.
@@ -821,7 +843,8 @@ pub fn encode_key_token(
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidBase58`] for a string over 4096 characters or with a
+/// [`CoreError::InvalidBase58`] for a string over `kind`'s
+/// [`max_len`](KeyToken::max_len) or with a
 /// character outside the XRPL alphabet; [`CoreError::InvalidChecksum`] if
 /// the checksum does not match; [`CoreError::InvalidAddress`] if the version
 /// byte is not `kind`'s; the errors of [`encode_key_token`] for a key of a
@@ -840,7 +863,7 @@ pub fn decode_key_token(
     result.map_err(|e| {
         CoreError::InvalidBase58(String::from(match e {
             CoreError::InvalidBase58(m) if m.starts_with("longer than") => {
-                "a secret key token is at most 4096 characters"
+                "a secret key token is at most 3503 characters"
             }
             CoreError::InvalidBase58(_) => "not base58 (a character outside the XRPL alphabet)",
             CoreError::InvalidChecksum { .. } => "the checksum does not match (a typo?)",
@@ -858,8 +881,7 @@ fn decode_key_token_bytes(
     token: &str,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, CoreError> {
     let mut scratch = zeroize::Zeroizing::new(Vec::with_capacity(token.len()));
-    let decoded =
-        zeroize::Zeroizing::new(base58_decode_with(token, MAX_KEY_TOKEN_LEN, &mut scratch)?);
+    let decoded = zeroize::Zeroizing::new(base58_decode_with(token, kind.max_len(), &mut scratch)?);
     let too_short = || CoreError::InvalidAddress(String::from("too short for a key token"));
     let (body, actual) = decoded.split_last_chunk::<4>().ok_or_else(too_short)?;
     let (version, key) = body.split_first().ok_or_else(too_short)?;
