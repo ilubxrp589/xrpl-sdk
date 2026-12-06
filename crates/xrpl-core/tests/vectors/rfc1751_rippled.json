@@ -304,13 +304,18 @@
  "you_case": {
   "seed_hex": "B887CFDAC1E8A8E975FDDE179DA289CA",
   "master_key": "OWLY ANNA KLAN OR TRIO MIKE TEST YOU OUR MACE WAVE SILT",
-  "rippled_reads_back": false,
-  "rippled_answer": {
+  "rippled_3_4_1_reads_back": false,
+  "rippled_3_4_1_answer": {
    "status": "success",
    "error": null,
    "master_seed_hex": "43AF2CB7BEFF6BD92DF1C1107D038811",
    "error_message": null
+  },
+  "rippled_3_5_0_reads_back": true,
+  "rippled_3_5_0_answer": {
+   "status": "success",
+   "master_seed_hex": "B887CFDAC1E8A8E975FDDE179DA289CA"
   }
  },
- "note": "master_seed omitted: the seed is seed_hex; base58 seeds are checked elsewhere"
+ "note": "master_seed omitted: the seed is seed_hex; base58 seeds are checked elsewhere. you_case: rippled 3.4.1's RFC1751::etob searched one word short of YOU and read these words as a passphrase (a different seed, no error); rippled 3.5.0 reads them back as written (wallet_propose with the words as passphrase, 2026-12-05)."
 }

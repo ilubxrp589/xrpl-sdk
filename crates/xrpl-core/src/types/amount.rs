@@ -785,8 +785,11 @@ mod getext_tests {
         ] {
             assert!(IouAmount::from_decimal(text).is_err(), "{text:?} was read");
         }
-        // More digits than rippled's JSON reader takes: read as
-        // written, rounded by the same rule.
+        // Digits rippled's JSON reader cannot hold in a signed 64-bit
+        // integer: read as written, rounded by the same rule. rippled
+        // refuses 2^64 and above, and reads 2^63 up wrapped
+        // (XRPLF/rippled#8188): "9999999999999999999" as
+        // -8446744073709552e3, in 3.4.1 and in 3.5.0 (`simulate`, 2026-12-05).
         let deliberate: &[(&str, (bool, u64, i8))] = &[
             ("9999999999999999999", (false, 1_000_000_000_000_000, 4)),
             ("-9999999999999999999", (true, 1_000_000_000_000_000, 4)),

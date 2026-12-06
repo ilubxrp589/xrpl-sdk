@@ -531,7 +531,7 @@ fn batch_signer_data(batch: &Value, account: &str) -> Result<Vec<u8>, CoreError>
 fn single_batch_signer(account: &str, public_key: &[u8], signature: &[u8]) -> BatchSigner {
     BatchSigner {
         account: account.to_string(),
-        signing_pub_key: hex::encode_upper(public_key),
+        signing_pub_key: Some(hex::encode_upper(public_key)),
         txn_signature: Some(hex::encode_upper(signature)),
         signers: None,
     }
@@ -701,9 +701,16 @@ fn nested_signer_data(
 /// let (first, second): (AccountId, AccountId) = (nested[0].account.parse()?, nested[1].account.parse()?);
 /// assert!(first < second); // in account-ID order
 /// batch::add_batch_signers(&mut tx, vec![for_bob])?;
+/// // No SigningPubKey of its own: rippled refuses an empty one under fixCleanup3_5_0.
+/// assert!(tx["BatchSigners"][0]["BatchSigner"].get("SigningPubKey").is_none());
 /// assert!(batch::verify_batch_signers(&tx)?);
 /// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
+///
+/// The `BatchSigner` has no `SigningPubKey`: `rippled` accepts one without
+/// it, and once the `fixCleanup3_5_0` amendment is enabled it refuses one
+/// whose `SigningPubKey` is present but empty (`temBAD_SIGNATURE`). Before
+/// 0.9 this SDK wrote it empty.
 ///
 /// # Errors
 ///
@@ -733,7 +740,7 @@ pub fn multisigned_batch_signer(
     decode_account_id(batch_signer)?;
     Ok(BatchSigner {
         account: batch_signer.to_string(),
-        signing_pub_key: String::new(),
+        signing_pub_key: None,
         txn_signature: None,
         signers: Some(signers),
     })
@@ -887,7 +894,10 @@ pub fn required_batch_signers(batch: &Value) -> Result<Vec<String>, CoreError> {
 /// never both). A batch that needs no signers must have none.
 ///
 /// `rippled` also checks each key against the account (master key, regular
-/// key or signer list), which needs the ledger; this does not.
+/// key or signer list), which needs the ledger; this does not. Nor does it
+/// apply amendment rules: a multi-signed `BatchSigner` with a present but
+/// empty `SigningPubKey` (as this SDK wrote before 0.9) verifies here, and
+/// `rippled` refuses it once `fixCleanup3_5_0` is enabled.
 ///
 /// ```
 /// use xrpl_core::transaction::batch;
@@ -948,7 +958,10 @@ pub fn verify_batch_signers(batch: &Value) -> Result<bool, CoreError> {
         let mut own = data.clone();
         own.extend_from_slice(&decode_account_id(&signer.account)?);
         let ok = match (&signer.txn_signature, &signer.signers) {
-            (Some(sig), None) => verify(&signer.signing_pub_key, &own, sig)?,
+            (Some(sig), None) => match &signer.signing_pub_key {
+                Some(key) => verify(key, &own, sig)?,
+                None => false,
+            },
             (None, Some(nested)) if !nested.is_empty() && nested.len() <= MAX_NESTED_SIGNERS => {
                 let ids = nested
                     .iter()
@@ -1112,6 +1125,26 @@ mod tests {
         let carol_signs = sign_batch(&multi, &carol).unwrap();
         add_batch_signers(&mut multi, vec![for_bob, carol_signs]).unwrap();
         assert!(verify_batch_signers(&multi).unwrap());
+        // rippled 3.5.0 (fixCleanup3_5_0): a multi-signed BatchSigner carries no
+        // SigningPubKey; one written empty by an older version still verifies.
+        let signers = multi["BatchSigners"].as_array().unwrap();
+        let nested = signers
+            .iter()
+            .find(|s| s["BatchSigner"].get("Signers").is_some())
+            .unwrap();
+        assert!(nested["BatchSigner"].get("SigningPubKey").is_none());
+        let mut old_style = multi.clone();
+        for s in old_style["BatchSigners"].as_array_mut().unwrap() {
+            if s["BatchSigner"].get("Signers").is_some() {
+                s["BatchSigner"]["SigningPubKey"] = serde_json::json!("");
+            }
+        }
+        assert!(verify_batch_signers(&old_style).unwrap());
+        // The typed model keeps an empty one, so a recorded batch keeps its ID.
+        let typed = crate::transaction::models::Tx::from_value(old_style.clone()).unwrap();
+        assert_eq!(typed.to_value().unwrap(), old_style);
+        let typed = crate::transaction::models::Tx::from_value(multi.clone()).unwrap();
+        assert_eq!(typed.to_value().unwrap(), multi);
     }
 
     fn keys(seed: &str) -> Keypair {
@@ -1207,7 +1240,7 @@ mod tests {
         assert_eq!(signer.account, b);
         assert_eq!(
             signer.signing_pub_key,
-            hex::encode_upper(regular.public_key())
+            Some(hex::encode_upper(regular.public_key()))
         );
         add_batch_signers(&mut tx, vec![signer]).unwrap();
         assert!(verify_batch_signers(&tx).unwrap());

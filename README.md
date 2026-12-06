@@ -30,12 +30,12 @@ and `xrpl_sdk`.
 ```toml
 # Full SDK (recommended)
 [dependencies]
-halcyon-xrpl-sdk = "0.8"
+halcyon-xrpl-sdk = "0.9"
 
 # Or individual crates
 [dependencies]
-halcyon-xrpl-core = "0.8"      # types + codec + crypto only
-halcyon-xrpl-client = "0.8"    # HTTP + WebSocket clients
+halcyon-xrpl-core = "0.9"      # types + codec + crypto only
+halcyon-xrpl-client = "0.9"    # HTTP + WebSocket clients
 ```
 
 ### Minimum supported Rust version
@@ -203,8 +203,8 @@ fn main() -> Result<(), xrpl_core::CoreError> {
 
 ### `xrpl-core`
 
-- Binary codec: `encode_transaction_json` / `decode_transaction_binary`. Its field registry is rippled 3.4.1's
-  `server_definitions` (82 transaction types, 357 fields); all 34 transaction and 261 ledger-object
+- Binary codec: `encode_transaction_json` / `decode_transaction_binary`. Its field registry is rippled 3.5.0's
+  `server_definitions` (86 transaction types, 376 fields); all 34 transaction and 261 ledger-object
   XRPL codec fixtures round-trip byte for byte. It refuses what rippled refuses instead of changing
   the transaction: a misspelt field name is an error (never dropped from what is signed), and an
   integer too large for its field is an error (never wrapped)
@@ -213,8 +213,8 @@ fn main() -> Result<(), xrpl_core::CoreError> {
   ([docs/CRYPTO.md](https://github.com/ilubxrp589/xrpl-sdk/blob/main/docs/CRYPTO.md))
 - X-addresses (XLS-5d): encode/decode, and accepted by the codec in `Account` / `Destination`
 - All XRPL primitive types with serde support; amounts typed for XRP, IOU and MPT
-- Typed ledger objects for all 31 entry types, generated from rippled's own formats
-- **Typed transactions for all 82 types**, generated from rippled's definitions: every field,
+- Typed ledger objects for all 32 entry types, generated from rippled's own formats
+- **Typed transactions for all 86 types**, generated from rippled's definitions: every field,
   `new` with the required ones, and every flag as a constant (`Payment::TF_PARTIAL_PAYMENT`)
 - **Batch (XLS-56)**: inner transactions, `BatchSigners` from other accounts (single or multi-signed),
   the batch fee, and `autofill` that numbers and prices a batch
@@ -293,8 +293,8 @@ itself. [docs/PARITY.md](https://github.com/ilubxrp589/xrpl-sdk/blob/main/docs/P
 | Binary codec | all 34 transaction and 261 ledger-object XRPL codec fixtures; mainnet transactions and ledger entries |
 | Ledger entry IDs | the `index` of real mainnet entries, the index rippled 3.4.1's `ledger_entry` computes for the kinds no sample holds, xrpl.js's hash tests, and a live run that creates each entry type on Testnet |
 | Balance changes, NFTokenIDs, rates, time, hex, X-addresses | xrpl.js's own test fixtures and expected results |
-| Transaction models | 186 real transactions (51 types) round-trip to the same JSON, bytes and ID; an example of every other type, signed by rippled 3.4.1, encodes to its exact `tx_blob`: all 82 types |
-| Edge cases of the format: `Number`, amounts, token values, paths, issues, object structure | 94 binary forms, 80 JSON values and 42 token values put to rippled 3.4.1's `simulate`: the SDK writes and shows each as rippled does, and refuses what rippled refuses instead of rounding or guessing |
+| Transaction models | 186 real transactions (51 types) round-trip to the same JSON, bytes and ID; an example of every other type, signed by rippled 3.5.0, encodes to its exact `tx_blob`: all 86 types |
+| Edge cases of the format: `Number`, amounts, token values, paths, issues, object structure | 94 binary forms, 80 JSON values and 42 token values put to rippled's `simulate` (3.4.1, re-run on 3.5.0): the SDK writes and shows each as rippled does, and refuses what rippled refuses instead of rounding or guessing |
 | Batch | signatures verify against real batches rippled accepted; two batches (one from the typed models, approved by a second account) run on Testnet |
 | Loan co-signing | a sample of 60 `LoanSet`s applied on Devnet (59 counterparty signatures by one key, 1 by a signer list): each verifies against the SDK's signing data, none under the old rules; a loan co-signed by the SDK was accepted on Devnet and repaid |
 | Typed responses | 45 responses (42 methods) recorded from rippled 3.4.1, Clio and Testnet in API version 2 (`scripts/record_fixtures.py` re-records them): each must parse, and serializing it back must keep all 2,605 field paths |

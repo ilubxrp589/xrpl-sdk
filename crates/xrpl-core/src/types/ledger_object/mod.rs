@@ -1,6 +1,6 @@
 //! Typed ledger entries, as rippled's JSON spells them (`ledger_entry`,
 //! `account_objects`, `ledger_data`). One struct per `LedgerEntryType`,
-//! generated from rippled 3.4.1's `LEDGER_ENTRY_FORMATS` (see `formats.rs`).
+//! generated from rippled 3.5.0's `LEDGER_ENTRY_FORMATS` (see `formats.rs`).
 
 mod formats;
 

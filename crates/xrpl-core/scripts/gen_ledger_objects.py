@@ -83,6 +83,7 @@ FLAG_DOCS = {
     "lsfSponsorshipRequireSignForFee": "The sponsor must sign each transaction whose fee it pays.",
     "lsfSponsorshipRequireSignForReserve": "The sponsor must sign each transaction whose reserve it covers.",
     "lsfVaultPrivate": "A private vault: only authorized accounts may deposit.",
+    "lsfLoanBrokerPrivate": "A private loan broker (`tfLoanBrokerPrivate`): only members of its permissioned domain (`DomainID`) may borrow from it.",
 }
 FLAG_TABLE = {"DirectoryNode": "DirNode"}
 
@@ -165,6 +166,11 @@ LEDGER_EXAMPLE = {
     "Vault": {"values": {"Account": ex.C, "ShareMPTID": "000000018049717CC948789F32F267ADC2582484E3DFA698"},
               "flag": "VAULT_PRIVATE", "check": ('entry.asset["currency"]', '"XRP"')},
     "XChainOwnedCreateAccountClaimID": {"values": {"Account": ex.B}},
+    # The target's transaction as the proposal stores it: unsigned, on a Ticket.
+    "TransactionProposal": {"values": {"ProposedTransaction": {
+        "TransactionType": "Payment", "Account": ex.B, "Destination": ex.C, "Amount": "1000000",
+        "Fee": "12", "Sequence": 0, "TicketSequence": 7, "SigningPubKey": ""}},
+        "check": ('entry.proposed_transaction["TicketSequence"]', "7")},
 }
 # Flags types whose first two flags do not go together: their example shows one.
 SINGLE_FLAG = {"DirectoryNode", "Loan"}
@@ -307,7 +313,7 @@ def flags_doc(n, flags_ty, flags):
 names = sorted(k for k in fmts if k != "common")
 used = sorted({rust_ty(f["name"]).replace("Vec<", "").rstrip(">") for n in names for f in fmts[n]} | {"AccountId", "Hash256"})
 crate_types = [t for t in used if t[0].isupper() and t != "Value" and t != "String"]
-out = ["// @generated from rippled 3.4.1's server_definitions (LEDGER_ENTRY_FORMATS) by",
+out = ["// @generated from rippled 3.5.0's server_definitions (LEDGER_ENTRY_FORMATS) by",
        "// crates/xrpl-core/scripts/gen_ledger_objects.py: one struct per ledger entry type, its fields as",
        "// rippled lists them, and each type's ledger entry flags (LEDGER_ENTRY_FLAGS) as a flags type.",
        "// Regenerate: python3 gen_ledger_objects.py <server_definitions.json> <this file>",
@@ -356,7 +362,7 @@ for n in names:
             out.append(f"    pub {snake(f['name'])}: Option<{t}>,")
     out.append("}")
     out.append("")
-out.append("/// Every ledger entry type rippled 3.4.1 defines, by `LedgerEntryType`.")
+out.append("/// Every ledger entry type rippled 3.5.0 defines, by `LedgerEntryType`.")
 out += ex.names_example("types::ledger_object", len(names), "AccountRoot")
 out.append("pub const NAMES: &[&str] = &[" + ", ".join(f'"{n}"' for n in names) + "];")
 out.append("")

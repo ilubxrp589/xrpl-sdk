@@ -36,7 +36,7 @@ wire_public_key = [0xED] + public_key_bytes  // 33 bytes total
 - Signature: 64 bytes (r || s)
 - `SigningPubKey` field: 33 bytes with `0xED` prefix
 
-**Crate:** `ed25519-dalek v2`
+**Crate:** `ed25519-dalek` 3 (on `curve25519-dalek` 5.1)
 
 ---
 

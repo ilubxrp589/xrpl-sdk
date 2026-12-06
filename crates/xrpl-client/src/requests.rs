@@ -356,6 +356,14 @@ pub struct AccountCurrenciesRequest {
     pub account: String,
     /// The ledger the answer is from.
     pub ledger_index: LedgerIndex,
+    /// The most owner directory entries to inspect per page (`rippled`
+    /// 3.5.0; not currencies: a page can hold none, and a currency can
+    /// repeat across pages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Where the next page starts: pass it back in the request; absent on the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Value>,
 }
 impl AccountCurrenciesRequest {
     /// The request with its required parameters set and every optional one unset.
@@ -381,6 +389,36 @@ impl AccountCurrenciesRequest {
     #[must_use]
     pub fn with_ledger_index(mut self, value: impl Into<LedgerIndex>) -> Self {
         self.ledger_index = value.into();
+        self
+    }
+
+    /// The most owner directory entries to inspect per page (`limit`;
+    /// `rippled` 3.5.0 and later, ignored before).
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::AccountCurrenciesRequest;
+    ///
+    /// // Page through a large account on one validated ledger: follow `marker`
+    /// // until a page has none, and merge the pages' currencies.
+    /// let req = AccountCurrenciesRequest::new("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe")
+    ///     .with_ledger_index(107856071)
+    ///     .with_limit(400u32)
+    ///     .with_marker(json!("1EA05B0FC11101F7C500BD0DAC794A8BC746A7FBA6250B75489603EB820E0FF5,0"));
+    /// assert_eq!(serde_json::to_value(&req)?["limit"], 400);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_limit(mut self, value: impl Into<u32>) -> Self {
+        self.limit = Some(value.into());
+        self
+    }
+
+    /// The page to start at (`marker`): the previous answer's `marker`,
+    /// passed back unchanged.
+    #[must_use]
+    pub fn with_marker(mut self, value: Value) -> Self {
+        self.marker = Some(value);
         self
     }
 }
@@ -1054,11 +1092,15 @@ pub struct NoRippleCheckRequest {
     /// Include the transactions that fix the problems.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transactions: Option<bool>,
-    /// The most entries per page.
+    /// The most problems per page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// The ledger the answer is from.
     pub ledger_index: LedgerIndex,
+    /// Where the next page starts (`rippled` 3.5.0): the previous answer's
+    /// `marker`, passed back unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Value>,
 }
 impl NoRippleCheckRequest {
     /// The request with its required parameters set and every optional one unset.
@@ -1089,6 +1131,26 @@ impl NoRippleCheckRequest {
     #[must_use]
     pub fn with_transactions(mut self, value: impl Into<bool>) -> Self {
         self.transactions = Some(value.into());
+        self
+    }
+
+    /// The page to start at (`marker`; `rippled` 3.5.0 and later): the
+    /// previous answer's `marker`, passed back unchanged. An answer without
+    /// one means no problems remain; with `transactions`, each page numbers
+    /// its suggested transactions from the account's current `Sequence`.
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::NoRippleCheckRequest;
+    ///
+    /// let req = NoRippleCheckRequest::new("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "user")
+    ///     .with_marker(json!("1EA05B0FC11101F7C500BD0DAC794A8BC746A7FBA6250B75489603EB820E0FF5,0"));
+    /// assert!(serde_json::to_value(&req)?["marker"].is_string());
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_marker(mut self, value: Value) -> Self {
+        self.marker = Some(value);
         self
     }
 

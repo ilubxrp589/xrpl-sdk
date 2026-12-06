@@ -1,4 +1,4 @@
-# Parity with `rippled` 3.4.1
+# Parity with `rippled` 3.5.0
 
 An XRP Ledger library is only useful if the server agrees with it: a
 transaction whose bytes, hash or signature differ in one bit from what
@@ -7,15 +7,31 @@ one you are waiting for. This report lists every way this SDK is checked
 against `rippled`, with the numbers, the test that holds each check in place,
 and how to repeat it.
 
-**Reference server:** `rippled` (xrpld) 3.4.1, the release running on mainnet
-in October 2026. The SDK embeds that release's `server_definitions` (82
-transaction types, 31 ledger entry types, 357 fields, 195 result codes), so
-the codec knows exactly the fields `rippled` 3.4.1 knows: an unknown field is
+**Reference server:** `rippled` (xrpld) 3.5.0. In early December 2026
+mainnet servers ran 3.4.1 and 3.5.0, and Devnet and Testnet ran 3.5.0
+release candidates. The SDK embeds 3.5.0's `server_definitions` (86
+transaction types, 32 ledger entry types, 376 fields, 203 result codes), so
+the codec knows exactly the fields `rippled` 3.5.0 knows: an unknown field is
 an error here, as it is there, both when reading bytes and when writing JSON
 (a misspelt `DestinationTag` is refused, never dropped from what is signed),
-and an integer too large for its field is refused, never wrapped.
+and an integer too large for its field is refused, never wrapped. The types
+3.5.0 adds (`TransactionProposalCreate`, `TransactionProposalCancel`,
+`ConfidentialMPTHolderKeyUpdate`, `ConfidentialMPTMirrorUpdate`, the
+`TransactionProposal` entry, smart escrow fields) belong to amendments 3.5.0
+does not support, so no network can enable them with 3.5.0; the SDK encodes
+and signs them as 3.5.0 does.
 
-**Last full run:** 2026-10-23, halcyon-xrpl-* 0.6.0, Rust 1.96.0, Linux x86-64.
+**Recorded on 3.4.1, re-checked on 3.5.0.** The `simulate` tables below were
+recorded on `rippled` 3.4.1 in October 2026 and re-run on 3.5.0 on
+2026-12-05. Every `Number` byte form, written value and refusal, every token
+value and refusal, every XRP and MPT amount, every path row and the
+transaction cost probes give the same answer (the 6 `Issue` byte forms were
+not re-run; the `Issue` code is unchanged but for style). One structure row
+changed:
+3.5.0 refuses an end-of-object marker as the last byte of a transaction,
+which 3.4.1 read; the SDK now refuses it too.
+
+**Last full run:** 2026-12-05, halcyon-xrpl-* 0.9.0, Rust 1.99.1, Linux x86-64.
 `cargo test --workspace` runs everything below except the live Testnet test
 and the fuzzers, offline, in well under a minute.
 
@@ -23,21 +39,23 @@ and the fuzzers, offline, in well under a minute.
 
 | Area | Checked against | Count | Where |
 |---|---|---|---|
-| Transaction bytes and hash, one of every type | `rippled` 3.4.1 `sign` (offline) | 79 types, every field filled | `crates/xrpl-core/tests/transaction_models.rs` |
+| Transaction bytes and hash, one of every type | `rippled` 3.5.0 `sign` (offline) | 83 types, every field filled | `crates/xrpl-core/tests/transaction_models.rs` |
 | Real transactions: typed, re-encoded, re-hashed | Mainnet and Testnet ledgers | 186 transactions, 51 types | `crates/xrpl-core/tests/transaction_models.rs` |
-| Every transaction type `rippled` defines | The two sets above together | 82 of 82 | `every_type_is_checked_against_rippled` |
+| Every transaction type `rippled` defines | The two sets above together | 86 of 86 | `every_type_is_checked_against_rippled` |
 | Codec both ways (JSON → bytes → JSON) | XRPLF codec fixtures (also used by xrpl.js) | 34 transactions + 261 ledger entries | `crates/xrpl-core/tests/codec_fixtures.rs` |
-| `Number` (`STNumber`) reading and writing | `rippled` 3.4.1 `simulate` | 37 byte forms, 27 written values, 25 refusals | `crates/xrpl-core/src/codec/number.rs` |
-| Amounts: XRP, tokens, MPTs | `rippled` 3.4.1 `simulate` | 27 byte forms, 18 JSON values | `codec/amount.rs`, `codec/encode.rs`, `codec/decode.rs` |
-| Token values from JSON: syntax, rounding, range | `rippled` 3.4.1 `simulate` | 26 values, 16 refusals | `types/amount.rs` (`reads_token_values_as_rippled_does`) |
-| Payment paths, including MPT steps | `rippled` 3.4.1 `simulate` | 13 byte forms, 10 JSON values | `codec/decode.rs`, `codec/encode.rs` |
-| Objects and arrays: markers, duplicates, element types | `rippled` 3.4.1 `simulate` | 11 transactions | `codec/decode.rs` |
+| `Number` (`STNumber`) reading and writing | `rippled` 3.4.1 and 3.5.0 `simulate` | 37 byte forms, 27 written values, 25 refusals | `crates/xrpl-core/src/codec/number.rs` |
+| Amounts: XRP, tokens, MPTs | `rippled` 3.4.1 and 3.5.0 `simulate` | 27 byte forms, 18 JSON values | `codec/amount.rs`, `codec/encode.rs`, `codec/decode.rs` |
+| Token values from JSON: syntax, rounding, range | `rippled` 3.4.1 and 3.5.0 `simulate` | 26 values, 16 refusals | `types/amount.rs` (`reads_token_values_as_rippled_does`) |
+| Payment paths, including MPT steps | `rippled` 3.4.1 and 3.5.0 `simulate` | 13 byte forms, 10 JSON values | `codec/decode.rs`, `codec/encode.rs` |
+| Objects and arrays: markers, duplicates, element types | `rippled` 3.4.1 and 3.5.0 `simulate` | 11 transactions, 2 unterminated blobs | `codec/decode.rs` |
 | `Issue` (vault and AMM assets): XRP, token, MPT | `rippled` 3.4.1 `simulate` | 6 byte forms | `codec/decode.rs` |
 | Signatures (secp256k1 and Ed25519) | `rippled` 3.4.1 `sign` and `sign_for` | Byte for byte, both key types | `crypto/signing.rs`, `xrpl-sdk/src/wallet.rs` |
 | Payment channel claims | `rippled` 3.4.1 `channel_authorize` | Byte for byte | `crypto/channel.rs` |
 | Batch signing data | Batches `rippled` accepted | 6 of 6 verify; tampering fails | `transaction/batch.rs` |
+| Multi-signed `BatchSigner` under `fixCleanup3_5_0` | Devnet (amendment enabled) and Testnet (not), `rippled` 3.5.0-rc6 | Devnet refused the 0.8 form (`temBAD_SIGNATURE`); both applied the 0.9 form | `transaction/batch.rs` |
+| Weak Ed25519 keys | `rippled` 3.5.0 `isWeakEd25519Key` | Its 10 encodings and every unreduced `y` | `crypto/ed25519.rs` |
 | Loan counterparty signing data | `LoanSet`s applied on Devnet (a sample) | 60 of 60 verify (59 single, 1 multi-signed); none under the old rules; tampering fails | `transaction/loan.rs` |
-| Ledger entry IDs (keylets) | Mainnet entries' `index`, and `rippled` 3.4.1 `ledger_entry` | 14 entries, 12 types; 9 more IDs of 6 more kinds | `hashes.rs` |
+| Ledger entry IDs (keylets) | Mainnet entries' `index`, and `rippled` 3.4.1 `ledger_entry` | 14 entries, 12 types; 9 more IDs of 6 more kinds; `TransactionProposal` from `rippled`'s layout | `hashes.rs` |
 | Ledger entries: typed and back | Mainnet ledger #107827070 | 20 entries, 15 types, exact JSON | `crates/xrpl-core/tests/ledger_objects.rs` |
 | Every typed response | Recorded `rippled` 3.4.1 and Clio responses | 42 methods (45 recordings), no field lost | `crates/xrpl-client/tests/rippled_responses.rs` |
 | Every stream event | Recorded `rippled` 3.4.1 stream messages | 9 messages, one of each kind | `crates/xrpl-client/tests/stream_events.rs` |
@@ -46,9 +64,12 @@ and the fuzzers, offline, in well under a minute.
 
 ## 1. The binary codec
 
-**One of every transaction type, signed by `rippled`.** For each of the 79
+**One of every transaction type, signed by `rippled`.** For each of the 83
 transaction types a user can submit, an example with every field filled was
-signed by `rippled` 3.4.1 (`sign` in offline mode, which needs no network).
+signed by `rippled` 3.5.0 (`sign` in offline mode, which needs no network).
+Against the 3.4.1 examples recorded before, only the 4 new types and the 4
+fields 3.5.0 added to existing types (`EscrowCreate.Bytecode`, `.Data`,
+`EscrowFinish.Gas`, `LoanBrokerSet.DomainID`) differ.
 For each one the test requires that:
 
 - the typed model reads `rippled`'s `tx_json` with no field left over,
@@ -68,8 +89,8 @@ its own typed model, serialize back to the same JSON, encode to the same bytes
 and hash to the ID the ledger gave it. 146 of them are signed with Ed25519, 2
 are multi-signed, 9 are batches.
 
-**Every type.** Between the two sets, all 82 transaction types in `rippled`
-3.4.1's definitions are covered; a test fails if a future definitions update
+**Every type.** Between the two sets, all 86 transaction types in `rippled`
+3.5.0's definitions are covered; a test fails if a future definitions update
 adds a type no fixture exercises.
 
 **What the encoder refuses**, as `rippled`'s JSON parser refuses it (tests in
@@ -125,7 +146,8 @@ JSON:
 **Payment paths.** Also put to `rippled` 3.4.1 through `simulate`:
 
 - Path steps convert into a currency or, new in 3.4.1, an MPT (type 64,
-  `mpt_issuance_id`). Both are read and written as `rippled` does.
+  `mpt_issuance_id`). Both are read and written as `rippled` does (for the
+  one exception, a step naming `ACCOUNT_ZERO`, see section 7).
 - An empty path, an empty PathSet, unknown type bits, and a step with both a
   currency and an MPT are refused, as `rippled` refuses them.
 
@@ -138,6 +160,10 @@ refused without the sequence).
 `STArray`):
 
 - A field that appears twice in an object is refused, at any depth.
+- An end-of-object marker in a top-level object is refused wherever it is,
+  last byte included, as `rippled` 3.5.0 refuses it (3.4.1 stopped there and
+  ignored the rest). A blob that ends inside an inner object or an array is
+  refused, as 3.5.0 refuses it.
 - An end-of-array marker inside an object, an end-of-object marker inside an
   array, and an array element that is not an object are refused.
 - Fields out of canonical order are read (and re-encoded in order), as
@@ -168,7 +194,7 @@ refused without the sequence).
   `sign_for` byte for byte.
 - **Verifying signatures.** `verify_transaction` accepts every signed
   transaction in the test corpus: 179 single-signed and 2 multi-signed
-  mainnet transactions, and 79 that `rippled` 3.4.1 signed offline. Each of
+  mainnet transactions, and 83 that `rippled` 3.5.0 signed offline. Each of
   them fails once its `Sequence` changes, and a multi-signed one fails with
   its signers out of account order.
 - **Payment channel claims.** They match `rippled`'s `channel_authorize`
@@ -177,6 +203,22 @@ refused without the sequence).
   recorded set, which `rippled` accepted, verify against the SDK's batch
   signing data (`rippled` 3.4.1's layout, which includes the outer account
   and sequence). A single changed byte makes all of them fail.
+- **Weak Ed25519 keys.** Once the `fixCleanup3_5_0` amendment is enabled,
+  `rippled` 3.5.0 refuses a transaction signed or multi-signed with a weak
+  Ed25519 key (`isWeakEd25519Key`: ten encodings of small-order points, and
+  any key whose `y` is not reduced). `ed25519::is_weak_public_key` flags
+  exactly those (tested with `rippled`'s list and every unreduced `y`), and
+  verification refuses them always. Keys derived from a seed are never weak.
+- **Multi-signed `BatchSigner`.** Once `fixCleanup3_5_0` is enabled,
+  `rippled` refuses a multi-signed `BatchSigner` (or `SponsorSignature`, or
+  `CounterpartySignature`) whose `SigningPubKey` is present but empty; every
+  version accepts one without it. On Devnet (`rippled` 3.5.0-rc6, amendment
+  enabled) on 2026-12-05, a two-account `Batch` whose second account
+  approved through its signer list was refused with `temBAD_SIGNATURE` when
+  that `BatchSigner` carried an empty `SigningPubKey` (as 0.8 wrote it) and
+  applied, both inner transactions `tesSUCCESS`, without it (as 0.9 writes
+  it). On Testnet (3.5.0-rc6, amendment not enabled, as on mainnet) the
+  same day, the form without it applied too. The SDK's multi-signed `CounterpartySignature` never had one.
 - **Loan counterparty signatures.** A sample of 60 `LoanSet`s with a
   `CounterpartySignature` applied on Devnet (59 signed by
   one key, 1 by a signer list of two; `tesSUCCESS` or a `tec` result, both
@@ -214,19 +256,27 @@ refused without the sequence).
   in any order. The state tree uses the same tree with `rippled`'s state
   leaf; no whole ledger state is in the tests (mainnet's has tens of
   millions of entries).
-- **Transaction cost.** `transaction::cost` follows `rippled` 3.4.1's
+- **Transaction cost.** `transaction::cost` follows `rippled` 3.5.0's
   `calculateBaseFee` for every type that overrides it (owner reserve for
   `AccountDelete`, `AMMCreate` and `LedgerStateFix`; 32 + *n*/16 extra base
-  fees for an `EscrowFinish` fulfillment of *n* bytes; 9 extra for
-  Confidential MPT; counterparty signatures for `LoanSet`; every part of a
-  `Batch`). `rippled`'s `simulate` on mainnet refuses one drop less than the
-  computed cost and accepts the cost itself, for `AccountDelete` (200,000
-  drops) and a 100-byte fulfillment (390 drops)
-  (`crates/xrpl-core/scripts/probe_cost.py`).
+  fees for an `EscrowFinish` fulfillment of *n* bytes; for smart escrows,
+  9 extra base fees and 5 drops a byte of an `EscrowCreate`'s `Bytecode`,
+  and an `EscrowFinish`'s `Gas` at the ledger's gas price, rounded up; 9
+  extra for the seven Confidential MPT types; counterparty signatures for
+  `LoanSet`; every part of a `Batch`). `rippled`'s `simulate` on mainnet
+  refuses one drop less than the computed cost and accepts the cost itself,
+  for `AccountDelete` (200,000 drops) and a 100-byte fulfillment (390
+  drops), on 3.4.1 (2026-10-23) and on 3.5.0 (2026-12-05)
+  (`crates/xrpl-core/scripts/probe_cost.py`). The smart escrow costs are
+  read from 3.5.0's source: `SmartEscrow` cannot be enabled to probe them.
+- **`TransactionProposal` IDs.** `keylet::transaction_proposal` is 3.5.0's
+  `indexHash('y', target, ticket)`, the same layout as a Ticket's (whose IDs
+  match mainnet's); its test value was computed independently. 3.5.0's
+  `ledger_entry` cannot look a proposal up by its parts.
 
 ## 4. Typed ledger entries and responses
 
-- **Ledger entries.** All 31 entry types have typed models generated from the
+- **Ledger entries.** All 32 entry types have typed models generated from the
   definitions. The 20 mainnet entries sampled from ledger #107827070 (the
   fewest-field and most-field sample of each of 15 types) parse into their
   typed variant and serialize back to exactly `rippled`'s JSON.
@@ -349,15 +399,23 @@ decoder had silently overwritten. Objects and arrays now follow `rippled`
 
 ## 7. Deliberate differences, and what is not checked
 
-Six places where the SDK deliberately does not do what `rippled` does are
+Five places where the SDK deliberately does not do what `rippled` does are
 marked below; each refuses or keeps more than `rippled` would, never less.
-The rest are places this report makes no claim.
+One more is a known difference (path steps naming `ACCOUNT_ZERO`). The rest
+are places this report makes no claim.
 
 - **Transaction rules beyond the format.** The SDK encodes any well-formed
   transaction. Rules `rippled` applies when it checks a transaction
   (preflight and preclaim) are the server's, and are not reproduced. Examples:
   an XRP amount above the total supply, or a `Number` rounded to an asset's
   precision.
+- **Local checks at `sign` and `submit`.** Before it signs or relays a
+  transaction, `rippled` runs checks its JSON reader and `simulate` do not:
+  memo characters, and since 3.5.0 that each array element is wrapped in the
+  field its array declares (`SignerEntries` holds `SignerEntry` objects) and
+  that every path step has something in it. The SDK encodes such a
+  transaction; `rippled` refuses it when it is signed or submitted, with
+  its reason ("SignerEntries element is AuthAccount.").
 - **Server-side computation.** Path finding, fee escalation and consensus are
   answered by the server, not computed by the SDK.
 - **XRP above 10^17 drops (deliberate difference).** `rippled`'s JSON parser refuses XRP amounts
@@ -366,12 +424,15 @@ The rest are places this report makes no claim.
   the supply exists at ledger #106455034) and the codec must reproduce them.
 - **Empty payment paths (deliberate difference).** `rippled`'s JSON parser
   accepts an empty path (`[[]]`), but writes bytes its own binary reader then
-  refuses, so the transaction can be signed but never submitted. The SDK
+  refuses (`simulate` shows them; 3.5.0's `sign` fails with "Unable to
+  sterilize transaction"), so no such transaction can be submitted. The SDK
   refuses an empty path when encoding.
-- **Bytes after the end (deliberate difference).** Reading a transaction,
-  `rippled` stops at an end-of-object marker and ignores any bytes after it,
-  so fields after the marker are silently dropped. The SDK accepts the marker
-  as the last byte and refuses anything after it.
+- **Path steps naming `ACCOUNT_ZERO` (known difference).** `rippled`'s JSON
+  reader drops an `account` or `issuer` of `rrrrrrrrrrrrrrrrrrrrrhoLvTp`
+  from a path step (a step with only that account is left empty, which
+  3.5.0's `sign` refuses as not canonical), and its binary reader refuses a
+  step holding that account. The SDK writes and reads such a step as given.
+  No real path names that account.
 - **Inner object templates.** Which fields an inner object may hold (a
   `Memo` only its three memo fields, for example) is checked by `rippled`
   later, when it applies the transaction; neither `rippled`'s reader nor the
@@ -380,14 +441,19 @@ The rest are places this report makes no claim.
   step it shows; the SDK's decoder leaves it out, as the XRPL codec fixtures
   (and xrpl.js) do, and the encoder ignores it, as `rippled` does.
 - **Long token values (deliberate difference).** `rippled`'s JSON reader
-  takes a token value's digits as one 64-bit integer, so it refuses a value
-  with more digits than that. The SDK reads any number of digits exactly and
-  rounds past the sixteenth as `rippled` rounds (to nearest, ties to even);
-  for every value `rippled` reads, the bytes are the same.
+  takes a token value's digits as one unsigned 64-bit integer and then as a
+  signed one: it refuses digits of 2^64 and above, and reads digits from
+  2^63 up wrapped (`"10000000000000000000"` USD as
+  `-8446744073709552e3`, the sign flipped; XRPLF/rippled#8188, the same in
+  3.4.1 and 3.5.0). The SDK reads any number of digits exactly and rounds
+  past the sixteenth as `rippled` rounds (to nearest, ties to even), so it
+  writes the value given. For every value below 2^63, the bytes are
+  `rippled`'s.
 - **Ed25519 verification (deliberate difference).** The SDK verifies strictly
   (`verify_strict`), which also refuses small-order public keys and `R`
-  values; it can refuse a signature `rippled` would accept from such a key,
-  never accept one `rippled` refuses.
+  values, and refuses `rippled` 3.5.0's weak keys whether or not
+  `fixCleanup3_5_0` is enabled; it can refuse a signature `rippled` would
+  accept from such a key, never accept one `rippled` refuses.
 - **Other JSON amount forms (deliberate difference).** `rippled` also reads amounts written as
   `"10/USD/rIssuer"` strings or as arrays. The SDK reads the standard forms:
   a drops string for XRP, and an object for tokens and MPTs.

@@ -1,4 +1,4 @@
-// @generated from rippled 3.4.1's server_definitions (TRANSACTION_FORMATS, TRANSACTION_FLAGS,
+// @generated from rippled 3.5.0's server_definitions (TRANSACTION_FORMATS, TRANSACTION_FLAGS,
 // ACCOUNT_SET_FLAGS) by crates/xrpl-core/scripts/gen_transactions.py. Do not edit; regenerate:
 //     python3 gen_transactions.py <server_definitions.json> <this file>
 // One struct per transaction type: the common fields in `common`, then the type's own fields as
@@ -2156,6 +2156,162 @@ impl From<ConfidentialMPTConvertBack> for Tx {
     }
 }
 
+flags_type!(
+    /// The flags of a [`ConfidentialMPTHolderKeyUpdate`] (`Flags`).
+    ///
+    /// ```
+    /// use xrpl_core::flags::Flags;
+    /// use xrpl_core::transaction::models::ConfidentialMPTHolderKeyUpdateFlags;
+    ///
+    /// let flags = ConfidentialMPTHolderKeyUpdateFlags::HOLDER_KEY_ROTATION;
+    /// assert!(flags.contains(ConfidentialMPTHolderKeyUpdateFlags::HOLDER_KEY_ROTATION));
+    /// assert!(!ConfidentialMPTHolderKeyUpdateFlags::empty().contains(flags));
+    /// assert_eq!(u32::from(flags), 0x0001_0000);
+    /// ```
+    ConfidentialMPTHolderKeyUpdateFlags {
+        /// `tfHolderKeyRotation`.
+        HOLDER_KEY_ROTATION = 0x00010000,
+        /// `tfHolderKeyRecovery`.
+        HOLDER_KEY_RECOVERY = 0x00020000,
+        /// `tfCancelRecovery`.
+        CANCEL_RECOVERY = 0x00040000,
+        /// `tfFullyCanonicalSig` (any type): set on every transaction since the RequireFullyCanonicalSig amendment.
+        FULLY_CANONICAL_SIG = 0x80000000,
+        /// `tfInnerBatchTxn` (any type): marks a transaction inside a `Batch` (unsigned, zero fee).
+        INNER_BATCH_TXN = 0x40000000,
+    }
+);
+
+/// [`ConfidentialMPTHolderKeyUpdate`](https://xrpl.org/docs/references/protocol/transactions/types/confidentialmptholderkeyupdate) transaction.
+///
+/// Required: `MPTokenIssuanceID`.
+///
+/// ```
+/// use xrpl_core::transaction::models::{ConfidentialMPTHolderKeyUpdate, TxModel};
+/// use xrpl_core::types::Hash192;
+///
+/// let issuance_id = Hash192::from_hex("000004C463C52827307480341125DA0577DEFC38405B0E3E")?;
+/// // "0A0B0C0D" stands in for each proof, ciphertext or signature (hex).
+/// let tx = ConfidentialMPTHolderKeyUpdate::new(
+///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     issuance_id,
+/// )
+/// .with_holder_encryption_key("0A0B0C0D");
+/// let json = tx.to_json()?;
+/// assert_eq!(json["TransactionType"], ConfidentialMPTHolderKeyUpdate::TRANSACTION_TYPE);
+/// assert_eq!(json["HolderEncryptionKey"], "0A0B0C0D");
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConfidentialMPTHolderKeyUpdate {
+    /// The fields every transaction has (`Account`, `Fee`, `Sequence`, `Flags`, `Memos`, …).
+    #[serde(flatten)]
+    pub common: Common,
+    /// The MPT issuance's ID (`MPTokenIssuanceID`: 192 bits, hex). Required.
+    #[serde(rename = "MPTokenIssuanceID")]
+    pub mp_token_issuance_id: Hash192,
+    /// `HolderEncryptionKey`: bytes, hex. Optional.
+    #[serde(
+        rename = "HolderEncryptionKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub holder_encryption_key: Option<String>,
+    /// `ConfidentialBalanceSpending`: bytes, hex. Optional.
+    #[serde(
+        rename = "ConfidentialBalanceSpending",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confidential_balance_spending: Option<String>,
+    /// `ConfidentialBalanceInbox`: bytes, hex. Optional.
+    #[serde(
+        rename = "ConfidentialBalanceInbox",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confidential_balance_inbox: Option<String>,
+    /// `ZKProof`: bytes, hex. Optional.
+    #[serde(rename = "ZKProof", default, skip_serializing_if = "Option::is_none")]
+    pub zk_proof: Option<String>,
+}
+
+impl ConfidentialMPTHolderKeyUpdate {
+    /// `"ConfidentialMPTHolderKeyUpdate"`.
+    pub const TRANSACTION_TYPE: &'static str = "ConfidentialMPTHolderKeyUpdate";
+
+    /// A `ConfidentialMPTHolderKeyUpdate` from `account` with its required fields; everything else unset.
+    ///
+    /// ```
+    /// # use xrpl_core::transaction::models::ConfidentialMPTHolderKeyUpdate;
+    /// # use xrpl_core::types::Hash192;
+    /// let issuance_id = Hash192::from_hex("000004C463C52827307480341125DA0577DEFC38405B0E3E")?;
+    /// let tx = ConfidentialMPTHolderKeyUpdate::new(
+    ///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    ///     issuance_id,
+    /// );
+    /// assert_eq!(tx.mp_token_issuance_id, issuance_id);
+    /// assert!(tx.holder_encryption_key.is_none()); // optional fields start unset
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    pub fn new(account: impl Into<String>, mp_token_issuance_id: Hash192) -> Self {
+        Self {
+            common: Common::new(account),
+            mp_token_issuance_id,
+            holder_encryption_key: None,
+            confidential_balance_spending: None,
+            confidential_balance_inbox: None,
+            zk_proof: None,
+        }
+    }
+
+    /// With `HolderEncryptionKey` set (see [`Self::holder_encryption_key`]).
+    #[must_use]
+    pub fn with_holder_encryption_key(mut self, value: impl Into<String>) -> Self {
+        self.holder_encryption_key = Some(value.into());
+        self
+    }
+
+    /// With `ConfidentialBalanceSpending` set (see [`Self::confidential_balance_spending`]).
+    #[must_use]
+    pub fn with_confidential_balance_spending(mut self, value: impl Into<String>) -> Self {
+        self.confidential_balance_spending = Some(value.into());
+        self
+    }
+
+    /// With `ConfidentialBalanceInbox` set (see [`Self::confidential_balance_inbox`]).
+    #[must_use]
+    pub fn with_confidential_balance_inbox(mut self, value: impl Into<String>) -> Self {
+        self.confidential_balance_inbox = Some(value.into());
+        self
+    }
+
+    /// With `ZKProof` set (see [`Self::zk_proof`]).
+    #[must_use]
+    pub fn with_zk_proof(mut self, value: impl Into<String>) -> Self {
+        self.zk_proof = Some(value.into());
+        self
+    }
+}
+
+impl TxModel for ConfidentialMPTHolderKeyUpdate {
+    const TRANSACTION_TYPE: &'static str = "ConfidentialMPTHolderKeyUpdate";
+    type Flags = ConfidentialMPTHolderKeyUpdateFlags;
+    fn common(&self) -> &Common {
+        &self.common
+    }
+    fn common_mut(&mut self) -> &mut Common {
+        &mut self.common
+    }
+}
+
+impl From<ConfidentialMPTHolderKeyUpdate> for Tx {
+    fn from(tx: ConfidentialMPTHolderKeyUpdate) -> Self {
+        Tx::ConfidentialMPTHolderKeyUpdate(tx)
+    }
+}
+
 /// [`ConfidentialMPTMergeInbox`](https://xrpl.org/docs/references/protocol/transactions/types/confidentialmptmergeinbox) transaction.
 ///
 /// Required: `MPTokenIssuanceID`.
@@ -2219,6 +2375,132 @@ impl TxModel for ConfidentialMPTMergeInbox {
 impl From<ConfidentialMPTMergeInbox> for Tx {
     fn from(tx: ConfidentialMPTMergeInbox) -> Self {
         Tx::ConfidentialMPTMergeInbox(tx)
+    }
+}
+
+/// [`ConfidentialMPTMirrorUpdate`](https://xrpl.org/docs/references/protocol/transactions/types/confidentialmptmirrorupdate) transaction.
+///
+/// Required: `MPTokenIssuanceID`, `ZKProof`.
+///
+/// ```
+/// use xrpl_core::transaction::models::{ConfidentialMPTMirrorUpdate, TxModel};
+/// use xrpl_core::types::Hash192;
+///
+/// let issuance_id = Hash192::from_hex("000004C463C52827307480341125DA0577DEFC38405B0E3E")?;
+/// // "0A0B0C0D" stands in for each proof, ciphertext or signature (hex).
+/// let tx = ConfidentialMPTMirrorUpdate::new(
+///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     issuance_id,
+///     "0A0B0C0D",
+/// )
+/// .with_holder("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe");
+/// let json = tx.to_json()?;
+/// assert_eq!(json["TransactionType"], ConfidentialMPTMirrorUpdate::TRANSACTION_TYPE);
+/// assert_eq!(json["Holder"], "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe");
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConfidentialMPTMirrorUpdate {
+    /// The fields every transaction has (`Account`, `Fee`, `Sequence`, `Flags`, `Memos`, …).
+    #[serde(flatten)]
+    pub common: Common,
+    /// The MPT issuance's ID (`MPTokenIssuanceID`: 192 bits, hex). Required.
+    #[serde(rename = "MPTokenIssuanceID")]
+    pub mp_token_issuance_id: Hash192,
+    /// The holder (`Holder`: a classic address). Optional.
+    #[serde(rename = "Holder", default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// `IssuerEncryptedAmount`: bytes, hex. Optional.
+    #[serde(
+        rename = "IssuerEncryptedAmount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issuer_encrypted_amount: Option<String>,
+    /// `AuditorEncryptedAmount`: bytes, hex. Optional.
+    #[serde(
+        rename = "AuditorEncryptedAmount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auditor_encrypted_amount: Option<String>,
+    /// `ZKProof`: bytes, hex. Required.
+    #[serde(rename = "ZKProof")]
+    pub zk_proof: String,
+}
+
+impl ConfidentialMPTMirrorUpdate {
+    /// `"ConfidentialMPTMirrorUpdate"`.
+    pub const TRANSACTION_TYPE: &'static str = "ConfidentialMPTMirrorUpdate";
+
+    /// A `ConfidentialMPTMirrorUpdate` from `account` with its required fields; everything else unset.
+    ///
+    /// ```
+    /// # use xrpl_core::transaction::models::ConfidentialMPTMirrorUpdate;
+    /// # use xrpl_core::types::Hash192;
+    /// let issuance_id = Hash192::from_hex("000004C463C52827307480341125DA0577DEFC38405B0E3E")?;
+    /// // "0A0B0C0D" stands in for each proof, ciphertext or signature (hex).
+    /// let tx = ConfidentialMPTMirrorUpdate::new(
+    ///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    ///     issuance_id,
+    ///     "0A0B0C0D",
+    /// );
+    /// assert_eq!(tx.mp_token_issuance_id, issuance_id);
+    /// assert!(tx.holder.is_none()); // optional fields start unset
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    pub fn new(
+        account: impl Into<String>,
+        mp_token_issuance_id: Hash192,
+        zk_proof: impl Into<String>,
+    ) -> Self {
+        Self {
+            common: Common::new(account),
+            mp_token_issuance_id,
+            holder: None,
+            issuer_encrypted_amount: None,
+            auditor_encrypted_amount: None,
+            zk_proof: zk_proof.into(),
+        }
+    }
+
+    /// With `Holder` set (see [`Self::holder`]).
+    #[must_use]
+    pub fn with_holder(mut self, value: impl Into<String>) -> Self {
+        self.holder = Some(value.into());
+        self
+    }
+
+    /// With `IssuerEncryptedAmount` set (see [`Self::issuer_encrypted_amount`]).
+    #[must_use]
+    pub fn with_issuer_encrypted_amount(mut self, value: impl Into<String>) -> Self {
+        self.issuer_encrypted_amount = Some(value.into());
+        self
+    }
+
+    /// With `AuditorEncryptedAmount` set (see [`Self::auditor_encrypted_amount`]).
+    #[must_use]
+    pub fn with_auditor_encrypted_amount(mut self, value: impl Into<String>) -> Self {
+        self.auditor_encrypted_amount = Some(value.into());
+        self
+    }
+}
+
+impl TxModel for ConfidentialMPTMirrorUpdate {
+    const TRANSACTION_TYPE: &'static str = "ConfidentialMPTMirrorUpdate";
+    type Flags = UniversalFlags;
+    fn common(&self) -> &Common {
+        &self.common
+    }
+    fn common_mut(&mut self) -> &mut Common {
+        &mut self.common
+    }
+}
+
+impl From<ConfidentialMPTMirrorUpdate> for Tx {
+    fn from(tx: ConfidentialMPTMirrorUpdate) -> Self {
+        Tx::ConfidentialMPTMirrorUpdate(tx)
     }
 }
 
@@ -3207,6 +3489,13 @@ pub struct EscrowCreate {
     /// The account that receives it (`Destination`: a classic address). Required.
     #[serde(rename = "Destination")]
     pub destination: String,
+    /// A tag the destination uses to tell its senders apart (`DestinationTag`: a number). Optional.
+    #[serde(
+        rename = "DestinationTag",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destination_tag: Option<u32>,
     /// How much (`Amount`: XRP in drops, a token, or an MPT). Required.
     #[serde(rename = "Amount")]
     pub amount: Amount,
@@ -3227,13 +3516,12 @@ pub struct EscrowCreate {
         skip_serializing_if = "Option::is_none"
     )]
     pub finish_after: Option<u32>,
-    /// A tag the destination uses to tell its senders apart (`DestinationTag`: a number). Optional.
-    #[serde(
-        rename = "DestinationTag",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub destination_tag: Option<u32>,
+    /// `Bytecode`: bytes, hex. Optional.
+    #[serde(rename = "Bytecode", default, skip_serializing_if = "Option::is_none")]
+    pub bytecode: Option<String>,
+    /// Data, hex (`Data`: bytes, hex). Optional.
+    #[serde(rename = "Data", default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 impl EscrowCreate {
@@ -3251,19 +3539,28 @@ impl EscrowCreate {
     ///     Amount::xrp(1_000_000)?,
     /// );
     /// assert_eq!(tx.destination, "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe");
-    /// assert!(tx.condition.is_none()); // optional fields start unset
+    /// assert!(tx.destination_tag.is_none()); // optional fields start unset
     /// # Ok::<(), xrpl_core::CoreError>(())
     /// ```
     pub fn new(account: impl Into<String>, destination: impl Into<String>, amount: Amount) -> Self {
         Self {
             common: Common::new(account),
             destination: destination.into(),
+            destination_tag: None,
             amount,
             condition: None,
             cancel_after: None,
             finish_after: None,
-            destination_tag: None,
+            bytecode: None,
+            data: None,
         }
+    }
+
+    /// With `DestinationTag` set (see [`Self::destination_tag`]).
+    #[must_use]
+    pub fn with_destination_tag(mut self, value: impl Into<u32>) -> Self {
+        self.destination_tag = Some(value.into());
+        self
     }
 
     /// With `Condition` set (see [`Self::condition`]).
@@ -3287,10 +3584,17 @@ impl EscrowCreate {
         self
     }
 
-    /// With `DestinationTag` set (see [`Self::destination_tag`]).
+    /// With `Bytecode` set (see [`Self::bytecode`]).
     #[must_use]
-    pub fn with_destination_tag(mut self, value: impl Into<u32>) -> Self {
-        self.destination_tag = Some(value.into());
+    pub fn with_bytecode(mut self, value: impl Into<String>) -> Self {
+        self.bytecode = Some(value.into());
+        self
+    }
+
+    /// With `Data` set (see [`Self::data`]).
+    #[must_use]
+    pub fn with_data(mut self, value: impl Into<String>) -> Self {
+        self.data = Some(value.into());
         self
     }
 }
@@ -3367,6 +3671,9 @@ pub struct EscrowFinish {
         skip_serializing_if = "Option::is_none"
     )]
     pub credential_ids: Option<Vec<Hash256>>,
+    /// `Gas`: a number. Optional.
+    #[serde(rename = "Gas", default, skip_serializing_if = "Option::is_none")]
+    pub gas: Option<u32>,
 }
 
 impl EscrowFinish {
@@ -3393,6 +3700,7 @@ impl EscrowFinish {
             fulfillment: None,
             condition: None,
             credential_ids: None,
+            gas: None,
         }
     }
 
@@ -3414,6 +3722,13 @@ impl EscrowFinish {
     #[must_use]
     pub fn with_credential_ids(mut self, value: impl Into<Vec<Hash256>>) -> Self {
         self.credential_ids = Some(value.into());
+        self
+    }
+
+    /// With `Gas` set (see [`Self::gas`]).
+    #[must_use]
+    pub fn with_gas(mut self, value: impl Into<u32>) -> Self {
+        self.gas = Some(value.into());
         self
     }
 }
@@ -3884,6 +4199,28 @@ impl From<LoanBrokerDelete> for Tx {
     }
 }
 
+flags_type!(
+    /// The flags of a [`LoanBrokerSet`] (`Flags`).
+    ///
+    /// ```
+    /// use xrpl_core::flags::Flags;
+    /// use xrpl_core::transaction::models::LoanBrokerSetFlags;
+    ///
+    /// let flags = LoanBrokerSetFlags::LOAN_BROKER_PRIVATE;
+    /// assert!(flags.contains(LoanBrokerSetFlags::LOAN_BROKER_PRIVATE));
+    /// assert!(!LoanBrokerSetFlags::empty().contains(flags));
+    /// assert_eq!(u32::from(flags), 0x0001_0000);
+    /// ```
+    LoanBrokerSetFlags {
+        /// `tfLoanBrokerPrivate`.
+        LOAN_BROKER_PRIVATE = 0x00010000,
+        /// `tfFullyCanonicalSig` (any type): set on every transaction since the RequireFullyCanonicalSig amendment.
+        FULLY_CANONICAL_SIG = 0x80000000,
+        /// `tfInnerBatchTxn` (any type): marks a transaction inside a `Batch` (unsigned, zero fee).
+        INNER_BATCH_TXN = 0x40000000,
+    }
+);
+
 /// [`LoanBrokerSet`](https://xrpl.org/docs/references/protocol/transactions/types/loanbrokerset) transaction.
 ///
 /// Required: `VaultID`.
@@ -3948,6 +4285,9 @@ pub struct LoanBrokerSet {
         skip_serializing_if = "Option::is_none"
     )]
     pub cover_rate_liquidation: Option<u32>,
+    /// A permissioned domain's ID (`DomainID`: 256 bits, hex). Optional.
+    #[serde(rename = "DomainID", default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<Hash256>,
 }
 
 impl LoanBrokerSet {
@@ -3976,6 +4316,7 @@ impl LoanBrokerSet {
             debt_maximum: None,
             cover_rate_minimum: None,
             cover_rate_liquidation: None,
+            domain_id: None,
         }
     }
 
@@ -4020,11 +4361,18 @@ impl LoanBrokerSet {
         self.cover_rate_liquidation = Some(value.into());
         self
     }
+
+    /// With `DomainID` set (see [`Self::domain_id`]).
+    #[must_use]
+    pub fn with_domain_id(mut self, value: impl Into<Hash256>) -> Self {
+        self.domain_id = Some(value.into());
+        self
+    }
 }
 
 impl TxModel for LoanBrokerSet {
     const TRANSACTION_TYPE: &'static str = "LoanBrokerSet";
-    type Flags = UniversalFlags;
+    type Flags = LoanBrokerSetFlags;
     fn common(&self) -> &Common {
         &self.common
     }
@@ -7033,6 +7381,19 @@ pub struct SetFee {
         skip_serializing_if = "Option::is_none"
     )]
     pub reserve_increment_drops: Option<Amount>,
+    /// `GasLimit`: a number. Optional.
+    #[serde(rename = "GasLimit", default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// `BytecodeSizeLimit`: a number. Optional.
+    #[serde(
+        rename = "BytecodeSizeLimit",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bytecode_size_limit: Option<u32>,
+    /// `GasPrice`: a number. Optional.
+    #[serde(rename = "GasPrice", default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
 }
 
 impl SetFee {
@@ -7058,6 +7419,9 @@ impl SetFee {
             base_fee_drops: None,
             reserve_base_drops: None,
             reserve_increment_drops: None,
+            gas_limit: None,
+            bytecode_size_limit: None,
+            gas_price: None,
         }
     }
 
@@ -7114,6 +7478,27 @@ impl SetFee {
     #[must_use]
     pub fn with_reserve_increment_drops(mut self, value: impl Into<Amount>) -> Self {
         self.reserve_increment_drops = Some(value.into());
+        self
+    }
+
+    /// With `GasLimit` set (see [`Self::gas_limit`]).
+    #[must_use]
+    pub fn with_gas_limit(mut self, value: impl Into<u32>) -> Self {
+        self.gas_limit = Some(value.into());
+        self
+    }
+
+    /// With `BytecodeSizeLimit` set (see [`Self::bytecode_size_limit`]).
+    #[must_use]
+    pub fn with_bytecode_size_limit(mut self, value: impl Into<u32>) -> Self {
+        self.bytecode_size_limit = Some(value.into());
+        self
+    }
+
+    /// With `GasPrice` set (see [`Self::gas_price`]).
+    #[must_use]
+    pub fn with_gas_price(mut self, value: impl Into<u32>) -> Self {
+        self.gas_price = Some(value.into());
         self
     }
 }
@@ -7616,6 +8001,157 @@ impl TxModel for TicketCreate {
 impl From<TicketCreate> for Tx {
     fn from(tx: TicketCreate) -> Self {
         Tx::TicketCreate(tx)
+    }
+}
+
+/// [`TransactionProposalCancel`](https://xrpl.org/docs/references/protocol/transactions/types/transactionproposalcancel) transaction.
+///
+/// Required: `ProposalID`.
+///
+/// ```
+/// use xrpl_core::transaction::models::{TransactionProposalCancel, TxModel};
+/// use xrpl_core::types::Hash256;
+///
+/// let proposal_id =
+///     Hash256::from_hex("0F3C11EC536374AFADC500109E4A2A89F57D8FC34B407C838DCD132189687421")?;
+/// let tx = TransactionProposalCancel::new("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", proposal_id);
+/// let json = tx.to_json()?;
+/// assert_eq!(json["TransactionType"], TransactionProposalCancel::TRANSACTION_TYPE);
+/// assert_eq!(json["ProposalID"], proposal_id.to_string());
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TransactionProposalCancel {
+    /// The fields every transaction has (`Account`, `Fee`, `Sequence`, `Flags`, `Memos`, …).
+    #[serde(flatten)]
+    pub common: Common,
+    /// `ProposalID`: 256 bits, hex. Required.
+    #[serde(rename = "ProposalID")]
+    pub proposal_id: Hash256,
+}
+
+impl TransactionProposalCancel {
+    /// `"TransactionProposalCancel"`.
+    pub const TRANSACTION_TYPE: &'static str = "TransactionProposalCancel";
+
+    /// A `TransactionProposalCancel` from `account` with its required fields; everything else unset.
+    ///
+    /// ```
+    /// # use xrpl_core::transaction::models::TransactionProposalCancel;
+    /// # use xrpl_core::types::Hash256;
+    /// let proposal_id =
+    ///     Hash256::from_hex("0F3C11EC536374AFADC500109E4A2A89F57D8FC34B407C838DCD132189687421")?;
+    /// let tx = TransactionProposalCancel::new("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", proposal_id);
+    /// assert_eq!(tx.proposal_id, proposal_id);
+    /// assert!(tx.common.fee.is_none()); // as are Fee, Sequence, …: autofill sets them
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    pub fn new(account: impl Into<String>, proposal_id: Hash256) -> Self {
+        Self {
+            common: Common::new(account),
+            proposal_id,
+        }
+    }
+}
+
+impl TxModel for TransactionProposalCancel {
+    const TRANSACTION_TYPE: &'static str = "TransactionProposalCancel";
+    type Flags = UniversalFlags;
+    fn common(&self) -> &Common {
+        &self.common
+    }
+    fn common_mut(&mut self) -> &mut Common {
+        &mut self.common
+    }
+}
+
+impl From<TransactionProposalCancel> for Tx {
+    fn from(tx: TransactionProposalCancel) -> Self {
+        Tx::TransactionProposalCancel(tx)
+    }
+}
+
+/// [`TransactionProposalCreate`](https://xrpl.org/docs/references/protocol/transactions/types/transactionproposalcreate) transaction.
+///
+/// Required: `ProposedTransaction`, `Expiration`.
+///
+/// ```
+/// use xrpl_core::transaction::models::{TransactionProposalCreate, TxModel};
+///
+/// let proposed_transaction = serde_json::json!({
+///     "TransactionType": "Payment", "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "Destination": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
+///     "Amount": "1000000", "Fee": "12", "Sequence": 0, "TicketSequence": 7,
+///     "SigningPubKey": "",
+/// });
+/// let tx = TransactionProposalCreate::new(
+///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     proposed_transaction,
+///     843_322_252,
+/// );
+/// let json = tx.to_json()?;
+/// assert_eq!(json["TransactionType"], TransactionProposalCreate::TRANSACTION_TYPE);
+/// assert_eq!(json["Expiration"], 843_322_252);
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TransactionProposalCreate {
+    /// The fields every transaction has (`Account`, `Fee`, `Sequence`, `Flags`, `Memos`, …).
+    #[serde(flatten)]
+    pub common: Common,
+    /// `ProposedTransaction`: an object. Required.
+    #[serde(rename = "ProposedTransaction")]
+    pub proposed_transaction: Value,
+    /// When it expires (ledger time: seconds since 2000-01-01) (`Expiration`: a number). Required.
+    #[serde(rename = "Expiration")]
+    pub expiration: u32,
+}
+
+impl TransactionProposalCreate {
+    /// `"TransactionProposalCreate"`.
+    pub const TRANSACTION_TYPE: &'static str = "TransactionProposalCreate";
+
+    /// A `TransactionProposalCreate` from `account` with its required fields; everything else unset.
+    ///
+    /// ```
+    /// # use xrpl_core::transaction::models::TransactionProposalCreate;
+    /// let proposed_transaction = serde_json::json!({
+    ///     "TransactionType": "Payment", "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "Destination": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
+    ///     "Amount": "1000000", "Fee": "12", "Sequence": 0, "TicketSequence": 7,
+    ///     "SigningPubKey": "",
+    /// });
+    /// let tx = TransactionProposalCreate::new(
+    ///     "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    ///     proposed_transaction,
+    ///     843_322_252,
+    /// );
+    /// assert_eq!(tx.expiration, 843_322_252);
+    /// assert!(tx.common.fee.is_none()); // as are Fee, Sequence, …: autofill sets them
+    /// ```
+    pub fn new(account: impl Into<String>, proposed_transaction: Value, expiration: u32) -> Self {
+        Self {
+            common: Common::new(account),
+            proposed_transaction,
+            expiration,
+        }
+    }
+}
+
+impl TxModel for TransactionProposalCreate {
+    const TRANSACTION_TYPE: &'static str = "TransactionProposalCreate";
+    type Flags = UniversalFlags;
+    fn common(&self) -> &Common {
+        &self.common
+    }
+    fn common_mut(&mut self) -> &mut Common {
+        &mut self.common
+    }
+}
+
+impl From<TransactionProposalCreate> for Tx {
+    fn from(tx: TransactionProposalCreate) -> Self {
+        Tx::TransactionProposalCreate(tx)
     }
 }
 
@@ -9527,12 +10063,12 @@ impl From<XChainModifyBridge> for Tx {
     }
 }
 
-/// Every transaction type rippled 3.4.1 defines, by `TransactionType`.
+/// Every transaction type rippled 3.5.0 defines, by `TransactionType`.
 ///
 /// ```
 /// use xrpl_core::transaction::models::NAMES;
 ///
-/// assert_eq!(NAMES.len(), 82);
+/// assert_eq!(NAMES.len(), 86);
 /// assert!(NAMES.contains(&"Payment"));
 /// ```
 pub const NAMES: &[&str] = &[
@@ -9553,7 +10089,9 @@ pub const NAMES: &[&str] = &[
     "ConfidentialMPTClawback",
     "ConfidentialMPTConvert",
     "ConfidentialMPTConvertBack",
+    "ConfidentialMPTHolderKeyUpdate",
     "ConfidentialMPTMergeInbox",
+    "ConfidentialMPTMirrorUpdate",
     "ConfidentialMPTSend",
     "CredentialAccept",
     "CredentialCreate",
@@ -9602,6 +10140,8 @@ pub const NAMES: &[&str] = &[
     "SponsorshipSet",
     "SponsorshipTransfer",
     "TicketCreate",
+    "TransactionProposalCancel",
+    "TransactionProposalCreate",
     "TrustSet",
     "UNLModify",
     "VaultClawback",
@@ -9640,7 +10180,9 @@ macro_rules! each_transaction_type {
             ConfidentialMPTClawback,
             ConfidentialMPTConvert,
             ConfidentialMPTConvertBack,
+            ConfidentialMPTHolderKeyUpdate,
             ConfidentialMPTMergeInbox,
+            ConfidentialMPTMirrorUpdate,
             ConfidentialMPTSend,
             CredentialAccept,
             CredentialCreate,
@@ -9689,6 +10231,8 @@ macro_rules! each_transaction_type {
             SponsorshipSet,
             SponsorshipTransfer,
             TicketCreate,
+            TransactionProposalCancel,
+            TransactionProposalCreate,
             TrustSet,
             UNLModify,
             VaultClawback,

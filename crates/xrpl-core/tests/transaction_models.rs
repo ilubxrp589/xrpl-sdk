@@ -59,7 +59,7 @@ fn real_transactions_round_trip_through_their_types() {
 
 #[test]
 fn every_type_rippled_defines_has_a_model() {
-    assert_eq!(NAMES.len(), 82);
+    assert_eq!(NAMES.len(), 86);
     for name in NAMES {
         let tx = Tx::from_value(
             serde_json::json!({"TransactionType": name, "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}),
@@ -129,7 +129,7 @@ fn every_type_encodes_as_rippled_signs_it() {
         );
         types.push(name);
     }
-    assert_eq!(types.len(), 79, "every type but the 3 pseudo-transactions");
+    assert_eq!(types.len(), 83, "every type but the 3 pseudo-transactions");
 }
 
 /// Between them, the two checks above cover every type `rippled` defines.

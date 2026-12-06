@@ -47,23 +47,30 @@ fn rfc1751_matches_wallet_propose() {
     }
 }
 
-/// `wallet_propose` wrote these words for this seed, but reading them back
-/// (as a `passphrase`) gives a different seed: `rippled`'s dictionary search
-/// misses `YOU`. This crate reads them as written.
+/// `wallet_propose` wrote these words for this seed. `rippled` 3.4.1 read
+/// them back (as a `passphrase`) as a different seed, its dictionary search
+/// missing `YOU`; 3.5.0 reads them as written, as this crate always has.
 #[test]
-fn rfc1751_reads_the_word_rippled_misses() {
+fn rfc1751_reads_the_word_rippled_3_4_1_missed() {
     let file = vectors();
     let case = &file["you_case"];
     let words = case["master_key"].as_str().unwrap();
     assert!(words.split(' ').any(|w| w == "YOU"));
-    assert_eq!(case["rippled_reads_back"], false);
     let seed = Seed::from_rfc1751(words, KeyType::Secp256k1).unwrap();
-    assert_eq!(
-        hex::encode_upper(seed.as_bytes()),
-        case["seed_hex"].as_str().unwrap()
-    );
+    let ours = hex::encode_upper(seed.as_bytes());
+    assert_eq!(ours, case["seed_hex"].as_str().unwrap());
+    assert_eq!(case["rippled_3_4_1_reads_back"], false);
     assert_ne!(
-        case["seed_hex"].as_str().unwrap(),
-        case["rippled_answer"]["master_seed_hex"].as_str().unwrap()
+        ours,
+        case["rippled_3_4_1_answer"]["master_seed_hex"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(case["rippled_3_5_0_reads_back"], true);
+    assert_eq!(
+        ours,
+        case["rippled_3_5_0_answer"]["master_seed_hex"]
+            .as_str()
+            .unwrap()
     );
 }

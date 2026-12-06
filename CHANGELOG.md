@@ -7,6 +7,116 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
+## [v0.9.0] (2026-12-05)
+
+`rippled` 3.5.0. The codec, the typed transactions and the typed ledger
+entries follow 3.5.0's definitions, and the SDK follows the 3.5.0 rules a
+client meets: what transactions cost, which keys and signer objects the
+`fixCleanup3_5_0` amendment refuses, and paged `account_currencies` and
+`noripple_check`. One fix matters now: a multi-signed `BatchSigner` no longer
+carries an empty `SigningPubKey`, which `rippled` refuses once
+`fixCleanup3_5_0` is enabled (it is on Devnet). Three changes break the API
+(below), so update the requirement to `"0.9"`.
+
+### Security
+- **[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+  (`curve25519-dalek`):** `ed25519-dalek` 3 on `curve25519-dalek` 5.1.0. The
+  advisory's AVX-512 bug reached 0.8.x only when built with a nightly
+  compiler on a CPU with AVX-512 IFMA, where Ed25519 verification could
+  report a valid signature under an attacker-chosen key as invalid (see
+  SECURITY.md). Signatures are unchanged.
+
+### Fixed
+- **A multi-signed `BatchSigner` leaves `SigningPubKey` out.**
+  `batch::multisigned_batch_signer` wrote it as `""`; under
+  `fixCleanup3_5_0`, `rippled` refuses that (`temBAD_SIGNATURE`) for a
+  `BatchSigner`, `SponsorSignature` or `CounterpartySignature` with
+  `Signers`, and every version accepts the field left out. On Devnet
+  (`rippled` 3.5.0-rc6, amendment enabled), on 2026-12-05, a two-account
+  `Batch` whose second account approved through its signer list was refused
+  with the empty field and applied without it (both inner transactions
+  `tesSUCCESS`); on Testnet (3.5.0-rc6, amendment not enabled, as on
+  mainnet), the form without it applied too. A `BatchSigner` read with an
+  empty one keeps it, so a recorded batch keeps its bytes and ID, and
+  `verify_batch_signers` checks the signatures of both forms (it applies no
+  amendment rules). The SDK's multi-signed `CounterpartySignature` never had
+  the field.
+- **A failed `autofill` of a `Batch` leaves it as it was.** An error while
+  numbering its inner transactions or pricing it (now also: no gas price
+  for an inner `EscrowFinish` with `Gas`) left the outer fields and some
+  inner `Sequence`s filled in.
+- **An end-of-object marker in a top-level object is refused**, last byte
+  included, as `rippled` 3.5.0 refuses it. 3.4.1 read one as the last byte,
+  and so did the decoder.
+
+### Added
+- **`rippled` 3.5.0's definitions** (hash `E4538EC5…`): the transaction types
+  `TransactionProposalCreate` and `TransactionProposalCancel` (the `Cosign`
+  amendment), `ConfidentialMPTHolderKeyUpdate` and
+  `ConfidentialMPTMirrorUpdate` (`ConfidentialMPTKeyRotation`); the
+  `TransactionProposal` ledger entry; 19 fields, among them `Bytecode`, `Gas`,
+  `GasLimit`, `GasPrice` and `BytecodeSizeLimit` (`SmartEscrow`),
+  `AssetsDeployed` and `YieldUnrealized` on `Vault`, `DomainID` on
+  `LoanBrokerSet` and `LoanBroker` (`LendingProtocolV1_2`); the flags
+  `tfLoanBrokerPrivate` / `lsfLoanBrokerPrivate`, `tfHolderKeyRotation`,
+  `tfHolderKeyRecovery` and `tfCancelRecovery`; and 8 result codes
+  (`tecOUT_OF_GAS`, `terTICKET_RESERVED`, …). These amendments are not
+  supported by `rippled` 3.5.0, so no network can enable them with it; the
+  SDK encodes and signs them as 3.5.0 does. `rippled` 3.5.0 signed an
+  example of each of the 83 non-pseudo transaction types (offline `sign`),
+  and each encodes to its exact `tx_blob`.
+- **`hashes::keylet::transaction_proposal(target, ticket_sequence)`**: the ID
+  of a `TransactionProposal`.
+- **3.5.0's transaction costs.** An `EscrowCreate` with a `Bytecode` of *n*
+  bytes costs 9 more base fees and 5 × *n* drops; an `EscrowFinish` with
+  `Gas` (a number or a decimal string) costs its allowance at the ledger's
+  gas price (millionths of a drop per unit), rounded up; `ConfidentialMPTHolderKeyUpdate` and
+  `ConfidentialMPTMirrorUpdate` cost 9 more base fees, like the other
+  Confidential MPT types. `TransactionCost` gains `extra_drops`, `gas` and
+  `gas_drops(gas_price)`, and autofill prices both, scaling the drops as it
+  scales a base fee and reading the gas price from `server_state`. Without
+  a gas price (no network has `SmartEscrow`), autofill refuses to price
+  `Gas` instead of underpricing it.
+- **`crypto::ed25519::is_weak_public_key`**: the keys `rippled` 3.5.0 refuses
+  once `fixCleanup3_5_0` is enabled (`isWeakEd25519Key`: ten small-order
+  encodings, and any `y` that is not reduced). Ed25519 verification, and so
+  `verify_transaction`, refuses them. Keys derived from a seed are never weak.
+- **`account_currencies` and `noripple_check` take `limit` and `marker`**,
+  and their results carry them: `rippled` 3.5.0 pages both (at most 10,000
+  owner directory entries a page). `Client::account_currencies` follows the
+  pages on the first answer's ledger and returns their currencies merged,
+  sorted and without repeats; older servers answer in one page, as before.
+- **`gas_limit`, `bytecode_size_limit` and `gas_price`** on `server_info`'s
+  and `server_state`'s validated ledger, the ledger stream and validations
+  (fee votes): what 3.5.0 reports once `SmartEscrow` is enabled.
+
+### Changed (breaking)
+- **`TransactionCost` is `#[non_exhaustive]`**, with the new `extra_drops`
+  and `gas`: build one with `TransactionCost::new(base_fees, owner_reserves)`
+  (and `with_extra_drops`, `with_gas`) instead of a struct literal. `drops()`
+  includes `extra_drops`; add `gas_drops(gas_price)` when `gas` is not 0.
+- **`BatchSigner.signing_pub_key` is `Option<String>`** (was `String`):
+  `None` for a multi-signed one, which leaves the field out (above);
+  `BatchSigner::new` sets it.
+- **`LoanBroker.flags` is `LoanBrokerFlags`** (was `u32`), and
+  `LoanBrokerSet`'s flags type is `LoanBrokerSetFlags` (was
+  `UniversalFlags`): 3.5.0 defines the first loan broker flag.
+  `u32::from(flags)` gives the number.
+
+### Changed
+- `EscrowCreate`'s fields are in 3.5.0's order (`DestinationTag` after
+  `Destination`), so its JSON lists them in that order; its bytes are the
+  same.
+- `rippled` 3.5.0 reads RFC 1751 words containing `YOU` as written, as this
+  SDK always has; the key backup test now records both versions' answers.
+- `docs/PARITY.md` is now against 3.5.0. Every `simulate` table recorded on
+  3.4.1 was re-run on 3.5.0 (same answers, but for the end-of-object marker
+  above). Corrected: `rippled` reads a token value of 2^63 to 2^64 - 1
+  wrapped to a negative value (XRPLF/rippled#8188), where the parity report
+  said it refused it; the SDK writes the value given. New: `rippled`'s
+  `sign` and `submit` checks the SDK does not repeat (array element names,
+  empty path steps, memo characters), and path steps naming `ACCOUNT_ZERO`.
+
 ## [v0.8.3] (2026-11-24)
 
 Lending (XLS-66) and vaults (XLS-65): the counterparty's signature on a
@@ -1115,7 +1225,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...HEAD
+[v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3
 [v0.8.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.1...v0.8.2
 [v0.8.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.0...v0.8.1

@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! halcyon-xrpl-core = "0.8"   # imported as `xrpl_core`
+//! halcyon-xrpl-core = "0.9"   # imported as `xrpl_core`
 //! ```
 //!
 //! ## Modules
@@ -17,10 +17,10 @@
 //! |---|---|
 //! | [`address`] | classic addresses, X-addresses (XLS-5d), seeds: base58check with XRPL's alphabet |
 //! | [`crypto`] | Ed25519 and secp256k1 keys from seeds; signing exactly as `rippled` verifies; payment channel claims |
-//! | [`codec`] | JSON ↔ binary for transactions and ledger entries, driven by `rippled` 3.4.1's definitions |
+//! | [`codec`] | JSON ↔ binary for transactions and ledger entries, driven by `rippled` 3.5.0's definitions |
 //! | [`hashes`] | transaction IDs, and [`hashes::keylet`]: the ID of every kind of ledger entry |
-//! | [`types`] | [`Amount`] (XRP, token, MPT), [`AccountId`], [`Currency`], hashes, and [`LedgerObject`]: all 31 ledger entry types, typed |
-//! | [`transaction`] | [`transaction::models`]: a typed struct for each of `rippled`'s 82 transaction types, with its flags; [`transaction::batch`]: `Batch` (XLS-56); [`transaction::loan`]: co-signing a `LoanSet` (XLS-66); [`transaction::cost`]: what `rippled` charges |
+//! | [`types`] | [`Amount`] (XRP, token, MPT), [`AccountId`], [`Currency`], hashes, and [`LedgerObject`]: all 32 ledger entry types, typed |
+//! | [`transaction`] | [`transaction::models`]: a typed struct for each of `rippled`'s 86 transaction types, with its flags; [`transaction::batch`]: `Batch` (XLS-56); [`transaction::loan`]: co-signing a `LoanSet` (XLS-66); [`transaction::cost`]: what `rippled` charges |
 //! | [`utils`] | XRP ↔ drops, ledger time, text ↔ hex, rates, NFTokenIDs, balance changes, reserves |
 //! | [`error`] | [`CoreError`] |
 //!
@@ -107,8 +107,8 @@
 //!
 //! ## Typed transactions
 //!
-//! [`transaction::models`] has a struct for each of the 82 transaction types
-//! `rippled` 3.4.1 defines, generated from its own definitions: every field
+//! [`transaction::models`] has a struct for each of the 86 transaction types
+//! `rippled` 3.5.0 defines, generated from its own definitions: every field
 //! under `rippled`'s name, `new` with the required ones and `with_…` for
 //! the rest, and its flags as a typed set ([`flags`]).
 //! [`transaction::models::Tx`] parses any transaction strictly (a
@@ -144,7 +144,7 @@
 //! `std` feature (on by default).
 //!
 //! ```toml
-//! halcyon-xrpl-core = { version = "0.8", default-features = false }
+//! halcyon-xrpl-core = { version = "0.9", default-features = false }
 //! ```
 //!
 //! ## How it is checked
@@ -155,14 +155,14 @@
 //! of the XRPL codec test suite. Every transaction type is checked against
 //! `rippled`: 186 real transactions (51 types) round-trip through their typed
 //! models to the same bytes and ID, and an example of each of the other types,
-//! signed by `rippled` 3.4.1, encodes to `rippled`'s exact `tx_blob`. Batch
+//! signed by `rippled` 3.5.0, encodes to `rippled`'s exact `tx_blob`. Batch
 //! signatures verify against real batches `rippled` accepted, and loan
 //! counterparty signatures against a sample of 60 `LoanSet`s applied on Devnet.
 //! Ledger entry IDs match real mainnet entries
 //! and a live Testnet run. The utilities pass xrpl.js's own fixtures.
 //!
 //! Where the format has edge cases (`Number`, amounts, token values, payment paths), each case
-//! was put to `rippled` 3.4.1 itself, and the codec reads, writes and refuses what `rippled`
+//! was put to `rippled` itself (3.4.1, and again on 3.5.0), and the codec reads, writes and refuses what `rippled`
 //! does; the few deliberate differences (each safer than `rippled`'s JSON reader) are listed in
 //! the parity report. A field name `rippled` does not define, or an integer too large for its
 //! field, is an error, never dropped or wrapped.

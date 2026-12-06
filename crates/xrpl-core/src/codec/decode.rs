@@ -149,14 +149,16 @@ fn decode_fields(
         let (field_id, header_len) = FieldId::decode(remaining)?;
         pos += header_len;
 
-        // The end markers, as rippled's STObject::set treats them.
+        // The end markers, as rippled's STObject::set treats them. Since
+        // 3.5.0 rippled refuses an end-of-object marker in a top-level
+        // object anywhere, last byte included ("Illegal end-of-object
+        // marker in top-level object"); 3.4.1 stopped there and ignored the
+        // rest.
         match (field_id.type_code, field_id.field_code) {
-            (14, 1) if is_inner || pos == bytes.len() => return Ok((obj, pos)),
+            (14, 1) if is_inner => return Ok((obj, pos)),
             (14, 1) => {
-                // rippled stops reading here and ignores the rest, which
-                // would silently drop fields; refuse instead.
                 return Err(CoreError::CodecError(
-                    "bytes follow the transaction's end-of-object marker".to_string(),
+                    "an end-of-object marker in a top-level object; rippled refuses it".to_string(),
                 ));
             }
             (15, 1) => {
@@ -811,8 +813,10 @@ mod tests {
     use crate::codec::encode_transaction_json;
     use serde_json::json;
 
-    /// Objects and arrays as rippled 3.4.1 reads them (`simulate` of a
-    /// Payment with these bytes): whether it read the transaction.
+    /// Objects and arrays as rippled reads them (`simulate` of a Payment
+    /// with these bytes): whether it read the transaction. Recorded on
+    /// 3.4.1 and re-checked on 3.5.0, which also refuses a final top-level
+    /// end-of-object marker that 3.4.1 read.
     #[test]
     fn reads_structure_as_rippled_does() {
         let (t, f, s, s2) = ("120000", "2200000000", "2400000001", "2400000002");
@@ -827,7 +831,7 @@ mod tests {
             ("base", base.clone(), true),
             ("fields out of order", format!("{t}{s}{f}{rest}"), true),
             ("a duplicate field", format!("{t}{f}{s}{s2}{rest}"), false),
-            ("end-of-object marker last", format!("{base}E1"), true),
+            ("end-of-object marker last", format!("{base}E1"), false),
             (
                 "end-of-array marker in the object",
                 format!("{base}F1"),
@@ -854,8 +858,8 @@ mod tests {
                 format!("{base}F961400000000000000005F1"),
                 false,
             ),
-            // rippled stops at the marker and ignores the rest (then misses
-            // Account); the SDK refuses instead of dropping fields.
+            // rippled 3.5.0 refuses a top-level end-of-object marker
+            // anywhere (3.4.1 stopped at it and ignored the rest).
             (
                 "end-of-object marker mid-way",
                 format!("{fee_and_before}E1{after_fee}"),
@@ -865,9 +869,11 @@ mod tests {
             let got = decode_transaction_binary(&hex::decode(&bytes).unwrap());
             assert_eq!(got.is_ok(), read, "{case}: {got:?}");
         }
-        let with_marker = decode_transaction_binary(&hex::decode(format!("{base}E1")).unwrap());
-        let plain = decode_transaction_binary(&hex::decode(&base).unwrap());
-        assert_eq!(with_marker.unwrap(), plain.unwrap());
+        // Blobs that end inside an inner object or array: rippled 3.5.0
+        // refuses them ("Missing end-of-object marker", "… end-of-array …").
+        for unterminated in [format!("{base}F9EA7D01AAE1"), format!("{base}F9EA7D01AA")] {
+            assert!(decode_transaction_binary(&hex::decode(&unterminated).unwrap()).is_err());
+        }
     }
 
     /// Issues as rippled 3.4.1 reads them (`simulate` of a VaultCreate whose

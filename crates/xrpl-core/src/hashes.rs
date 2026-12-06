@@ -373,6 +373,34 @@ pub mod keylet {
         account_seq(b'T', account, ticket_sequence)
     }
 
+    /// `TransactionProposal` (`rippled` 3.5.0, the `Cosign` amendment): the
+    /// proposal of a transaction for `target` to send with its Ticket
+    /// `ticket_sequence`. One proposal per Ticket, so the target's account and
+    /// the Ticket name it (`keylet::txProposal`, namespace `'y'`), not its
+    /// proposer.
+    ///
+    /// ```
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// // A proposal for rPT1Sjq2… to send with its Ticket 7.
+    /// let id = keylet::transaction_proposal("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", 7)?;
+    /// assert_eq!(id.to_string(), "F885B3235FF4C435D5D1FB690DCC24AF694B9401111D92B97A529742AE58713F");
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    ///
+    /// `Cosign` is not supported by `rippled` 3.5.0 (it cannot be enabled
+    /// with 3.5.0), and 3.5.0's `ledger_entry` has no way to ask for a
+    /// proposal by its parts; the ID here is `rippled`'s `indexHash('y',
+    /// target, ticket)`, the same layout as [`ticket`]'s.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidAddress`] (or `InvalidBase58`, `InvalidChecksum`)
+    /// if `target` is not a classic address.
+    pub fn transaction_proposal(target: &str, ticket_sequence: u32) -> Result<Hash256, CoreError> {
+        account_seq(b'y', target, ticket_sequence)
+    }
+
     /// `SignerList` (rippled only ever uses list 0).
     ///
     /// ```
@@ -1114,6 +1142,25 @@ mod tests {
 
     fn s(h: Hash256) -> String {
         h.to_string()
+    }
+
+    // rippled 3.5.0 keylet::txProposal = indexHash('y', target, ticket), computed
+    // independently (SHA-512Half of 0x0079 ‖ account ID ‖ ticket, big-endian).
+    #[test]
+    fn transaction_proposal_ids() {
+        assert_eq!(
+            s(
+                keylet::transaction_proposal("rs2a4RFPjW6P7zLJhKUwxBMMhGxNYMEU4M", 68747193)
+                    .unwrap()
+            ),
+            "7A1B804139E15B3F0C08D9854A2D47CE766A4720A06DA2D6CCBECFAAF9C5EDA1"
+        );
+        // Same account and number as a Ticket, another namespace: another ID.
+        assert_ne!(
+            keylet::transaction_proposal("rs2a4RFPjW6P7zLJhKUwxBMMhGxNYMEU4M", 68747193).unwrap(),
+            keylet::ticket("rs2a4RFPjW6P7zLJhKUwxBMMhGxNYMEU4M", 68747193).unwrap()
+        );
+        assert!(keylet::transaction_proposal("not an address", 7).is_err());
     }
 
     // The keylet cases of xrpl.js hashes.test.ts.

@@ -158,11 +158,15 @@ fn check_x_address_networks(tx: &Value, network_id: u32) -> Result<(), ClientErr
 /// [`Client::autofill_batch`] with the prices already known.
 async fn fill_batch<C: Client + ?Sized>(
     client: &C,
-    tx: &mut Value,
+    out: &mut Value,
     outer: &str,
     prices: Option<Prices>,
     outer_signers: u32,
 ) -> Result<(), ClientError> {
+    // Fill a copy, and change `out` only once everything is known: an error
+    // (a missing gas price, an account lookup) leaves the batch as it was.
+    let mut work = out.clone();
+    let tx = &mut work;
     let bad = |m: &str| ClientError::InvalidRequest(format!("Batch: {m}"));
     let outer_seq = tx
         .get("Sequence")
@@ -219,38 +223,44 @@ async fn fill_batch<C: Client + ?Sized>(
                 .base_fees
                 .saturating_add(u64::try_from(accounts).unwrap_or(u64::MAX));
         }
-        let total = capped_fee(prices.of(cost), client.max_fee_drops())?;
+        let total = capped_fee(prices.of(cost)?, client.max_fee_drops())?;
         if let Some(obj) = tx.as_object_mut() {
             obj.insert("Fee".into(), json!(total.to_string()));
         }
     }
+    *out = work;
     Ok(())
 }
 
 /// What autofill charges now, in drops: one base fee at the open-ledger fee,
-/// one owner reserve scaled the same way, and the extra base fees a
-/// `LoanSet`'s counterparty will add.
+/// one owner reserve and any drops on top scaled the same way, the gas
+/// price, and the extra base fees a `LoanSet`'s counterparty will add.
 #[derive(Debug, Clone, Copy)]
 struct Prices {
     base_fee: u64,
+    /// The unescalated base fee, to scale drops on top by.
+    base: Option<u64>,
     owner_reserve: u64,
+    gas_price: Option<u64>,
     extra_base_fees: u64,
 }
 
 impl Prices {
-    /// From the `fee` answer, the owner reserve (drops, when it is needed)
-    /// and the counterparty's signatures.
+    /// From the `fee` answer, the validated ledger's fees (when `cost` needs
+    /// them) and the counterparty's signatures.
     fn new(
         fee: &FeeResult,
-        reserve: Option<u64>,
+        cost: &xrpl_core::transaction::cost::TransactionCost,
+        ledger: LedgerFees,
         extra_base_fees: u64,
     ) -> Result<Self, ClientError> {
         let open = parse_drops("open_ledger_fee", &fee.drops.open_ledger_fee)?;
-        let base = match reserve {
-            Some(_) => Some(parse_drops("base_fee", &fee.drops.base_fee)?),
-            None => None,
+        let base = if ledger.reserve.is_some() || cost.extra_drops > 0 || cost.gas > 0 {
+            Some(parse_drops("base_fee", &fee.drops.base_fee)?)
+        } else {
+            None
         };
-        Self::from_parts(open, base, reserve, extra_base_fees)
+        Self::from_parts(open, base, ledger, extra_base_fees)
     }
 
     /// The open ledger's fee for a reference transaction prices one base
@@ -259,9 +269,10 @@ impl Prices {
     fn from_parts(
         open: u64,
         base: Option<u64>,
-        reserve: Option<u64>,
+        ledger: LedgerFees,
         extra_base_fees: u64,
     ) -> Result<Self, ClientError> {
+        let reserve = ledger.reserve;
         let owner_reserve = match (reserve, base) {
             (Some(_), Some(0)) => {
                 return Err(ClientError::UnexpectedResponse(
@@ -276,16 +287,51 @@ impl Prices {
         };
         Ok(Self {
             base_fee: open,
+            base,
             owner_reserve,
+            gas_price: ledger.gas_price,
             extra_base_fees,
         })
     }
 
-    /// The fee for a transaction of this cost.
-    fn of(&self, mut cost: xrpl_core::transaction::cost::TransactionCost) -> u64 {
-        cost.base_fees = cost.base_fees.saturating_add(self.extra_base_fees);
-        cost.drops(self.base_fee, self.owner_reserve)
+    /// The fee for a transaction of this cost: drops on top (bytecode, and
+    /// gas at the ledger's gas price) are scaled as one base fee is.
+    fn of(&self, cost: xrpl_core::transaction::cost::TransactionCost) -> Result<u64, ClientError> {
+        let fixed = cost
+            .base_fees
+            .saturating_add(self.extra_base_fees)
+            .saturating_mul(self.base_fee)
+            .saturating_add(cost.owner_reserves.saturating_mul(self.owner_reserve));
+        let mut drops = cost.extra_drops;
+        if cost.gas > 0 {
+            let price = self.gas_price.ok_or_else(|| {
+                ClientError::UnexpectedResponse(
+                    "server_state reports no gas price (SmartEscrow is not enabled), so this \
+                     transaction's Gas cannot be priced: set its Fee yourself"
+                        .into(),
+                )
+            })?;
+            drops = drops.saturating_add(cost.gas_drops(price));
+        }
+        if drops == 0 {
+            return Ok(fixed);
+        }
+        let base = self.base.filter(|b| *b > 0).ok_or_else(|| {
+            ClientError::UnexpectedResponse(
+                "base_fee is 0, so the open-ledger fee cannot be scaled".into(),
+            )
+        })?;
+        let scaled = (u128::from(drops) * u128::from(self.base_fee)).div_ceil(u128::from(base));
+        Ok(fixed.saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX)))
     }
+}
+
+/// The validated ledger's fees autofill may need: the owner reserve and
+/// the gas price, in drops and millionths of a drop.
+#[derive(Debug, Clone, Copy, Default)]
+struct LedgerFees {
+    reserve: Option<u64>,
+    gas_price: Option<u64>,
 }
 
 /// `value` (a field of the `fee` answer) as a whole number of drops.
@@ -295,22 +341,37 @@ fn parse_drops(name: &str, value: &str) -> Result<u64, ClientError> {
     })
 }
 
-/// The owner reserve of the server's validated ledger, in drops
-/// (`server_state`'s `validated_ledger.reserve_inc`).
-async fn owner_reserve_drops<C: Client + ?Sized>(client: &C) -> Result<u64, ClientError> {
-    client
+/// The fees of the server's validated ledger (`server_state`'s
+/// `validated_ledger`) that `cost` needs: its owner reserve (`reserve_inc`,
+/// drops) and its gas price (`gas_price`, reported once `SmartEscrow` is
+/// enabled). Asks nothing when `cost` needs neither.
+async fn ledger_fees<C: Client + ?Sized>(
+    client: &C,
+    cost: &xrpl_core::transaction::cost::TransactionCost,
+) -> Result<LedgerFees, ClientError> {
+    if cost.owner_reserves == 0 && cost.gas == 0 {
+        return Ok(LedgerFees::default());
+    }
+    let ledger = client
         .request(&ServerStateRequest {})
         .await?
         .state
-        .validated_ledger
-        .and_then(|l| l.reserve_inc)
-        .ok_or_else(|| {
+        .validated_ledger;
+    let reserve = if cost.owner_reserves > 0 {
+        Some(ledger.as_ref().and_then(|l| l.reserve_inc).ok_or_else(|| {
             ClientError::UnexpectedResponse(
                 "server_state has no validated ledger, so the owner reserve this \
                  transaction costs is unknown: set its Fee yourself"
                     .into(),
             )
-        })
+        })?)
+    } else {
+        None
+    };
+    Ok(LedgerFees {
+        reserve,
+        gas_price: ledger.and_then(|l| l.gas_price).map(u64::from),
+    })
 }
 
 /// How many signatures a `LoanSet`'s counterparty will add: the size of its
@@ -1198,7 +1259,13 @@ pub trait Client: Transport {
         }
     }
 
-    /// Get currencies an account can send or receive.
+    /// Get currencies an account can send or receive: every page, merged.
+    ///
+    /// `rippled` 3.5.0 pages `account_currencies` (at most 10,000 owner
+    /// directory entries a page); this follows `marker` on the ledger of the
+    /// first answer and merges the pages' currencies, sorted and without
+    /// repeats, as one answer (with no `marker`). Older servers answer in one
+    /// page.
     ///
     /// ```no_run
     /// # async fn run(client: impl xrpl_client::Client) -> Result<(), xrpl_client::ClientError> {
@@ -1213,18 +1280,46 @@ pub trait Client: Transport {
     /// # Errors
     ///
     /// [`ClientError::RpcError`] (`actNotFound`) for an account that does
-    /// not exist in that ledger, and the errors of [`Client::request`].
+    /// not exist in that ledger; [`ClientError::PaginationLimitReached`]
+    /// after [`MAX_PAGES`] pages; and the errors of [`Client::request`].
     fn account_currencies(
         &self,
         account: &str,
         ledger: LedgerIndex,
     ) -> impl Future<Output = Result<AccountCurrenciesResult, ClientError>> + MaybeSend {
         async move {
-            self.request(&AccountCurrenciesRequest {
-                account: account.into(),
-                ledger_index: ledger,
-            })
-            .await
+            let mut req = AccountCurrenciesRequest::new(account).with_ledger_index(ledger);
+            let mut result = self.request(&req).await?;
+            if result.marker.is_none() {
+                return Ok(result);
+            }
+            if let Some(index) = result.ledger_index.or(result.ledger_current_index) {
+                req.ledger_index = LedgerIndex::Index(index);
+            }
+            let mut receive: std::collections::BTreeSet<String> =
+                std::mem::take(&mut result.receive_currencies)
+                    .into_iter()
+                    .collect();
+            let mut send: std::collections::BTreeSet<String> =
+                std::mem::take(&mut result.send_currencies)
+                    .into_iter()
+                    .collect();
+            let mut pages = 1;
+            while let Some(marker) = result.marker.take() {
+                if pages >= MAX_PAGES {
+                    return Err(ClientError::PaginationLimitReached(MAX_PAGES));
+                }
+                req.marker = Some(marker);
+                let page = self.request(&req).await?;
+                receive.extend(page.receive_currencies);
+                send.extend(page.send_currencies);
+                result.marker = page.marker;
+                pages += 1;
+            }
+            result.receive_currencies = receive.into_iter().collect();
+            result.send_currencies = send.into_iter().collect();
+            result.limit = None;
+            Ok(result)
         }
     }
 
@@ -1579,11 +1674,10 @@ pub trait Client: Transport {
                 if !need_fee {
                     return Ok(None);
                 }
-                let reserve = async {
-                    if cost.is_some_and(|c| c.owner_reserves > 0) {
-                        owner_reserve_drops(self).await.map(Some)
-                    } else {
-                        Ok(None)
+                let ledger = async {
+                    match &cost {
+                        Some(cost) => ledger_fees(self, cost).await,
+                        None => Ok(LedgerFees::default()),
                     }
                 };
                 let counterparty = async {
@@ -1593,9 +1687,9 @@ pub trait Client: Transport {
                         Ok(0)
                     }
                 };
-                let (fee, reserve, counterparty) =
-                    futures::future::try_join3(self.fee(), reserve, counterparty).await?;
-                Ok(Some((fee, reserve, counterparty)))
+                let (fee, ledger, counterparty) =
+                    futures::future::try_join3(self.fee(), ledger, counterparty).await?;
+                Ok(Some((fee, ledger, counterparty)))
             };
             let lls_fut = async {
                 if need_lls {
@@ -1616,15 +1710,23 @@ pub trait Client: Transport {
             if let Some(id) = network_id {
                 check_x_address_networks(tx, id)?;
             }
-            let prices = fee_result
-                .map(|(fee, reserve, counterparty)| Prices::new(&fee, reserve, counterparty))
-                .transpose()?;
+            let prices = match (fee_result, &cost) {
+                (Some((fee, ledger, counterparty)), Some(cost)) => {
+                    Some(Prices::new(&fee, cost, ledger, counterparty)?)
+                }
+                _ => None,
+            };
             // Refuse a fee above the cap before changing anything.
             let fee = match (prices, cost) {
-                (Some(p), Some(c)) if !is_batch => Some(capped_fee(p.of(c), self.max_fee_drops())?),
+                (Some(p), Some(c)) if !is_batch => {
+                    Some(capped_fee(p.of(c)?, self.max_fee_drops())?)
+                }
                 _ => None,
             };
 
+            // A Batch is filled in two steps; on an error in the second, put
+            // it back as it was.
+            let original = is_batch.then(|| tx.clone());
             let obj = tx.as_object_mut().ok_or_else(|| {
                 ClientError::InvalidRequest("the transaction is not a JSON object".into())
             })?;
@@ -1647,7 +1749,11 @@ pub trait Client: Transport {
                 obj.insert("SigningPubKey".into(), json!(""));
             }
             if is_batch {
-                return fill_batch(self, tx, &account, prices, signers).await;
+                let filled = fill_batch(self, tx, &account, prices, signers).await;
+                if let (Err(_), Some(original)) = (&filled, original) {
+                    *tx = original;
+                }
+                return filled;
             }
             if let Some(fee) = fee {
                 obj.insert("Fee".into(), json!(fee.to_string()));
@@ -1725,22 +1831,18 @@ pub trait Client: Transport {
         async move {
             let prices = match open_ledger_fee {
                 Some(open) => {
-                    // An inner transaction that costs an owner reserve needs it,
-                    // scaled as the open-ledger fee is.
-                    let reserves =
-                        xrpl_core::transaction::cost::transaction_cost(tx, 0)?.owner_reserves;
-                    let (base, reserve) = if reserves > 0 {
-                        let (fee, reserve) =
-                            futures::future::try_join(self.fee(), owner_reserve_drops(self))
-                                .await?;
-                        (
-                            Some(parse_drops("base_fee", &fee.drops.base_fee)?),
-                            Some(reserve),
-                        )
+                    // An inner transaction that costs an owner reserve, drops
+                    // or gas needs the unescalated base fee to scale them as
+                    // the open-ledger fee is, and the reserve or gas price.
+                    let cost = xrpl_core::transaction::cost::transaction_cost(tx, 0)?;
+                    if cost.owner_reserves > 0 || cost.extra_drops > 0 || cost.gas > 0 {
+                        let (fee, ledger) =
+                            futures::future::try_join(self.fee(), ledger_fees(self, &cost)).await?;
+                        let base = parse_drops("base_fee", &fee.drops.base_fee)?;
+                        Some(Prices::from_parts(open, Some(base), ledger, 0)?)
                     } else {
-                        (None, None)
-                    };
-                    Some(Prices::from_parts(open, base, reserve, 0)?)
+                        Some(Prices::from_parts(open, None, LedgerFees::default(), 0)?)
+                    }
                 }
                 None => None,
             };
@@ -2529,6 +2631,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_currencies_merges_rippled_3_5_pages() {
+        // rippled 3.5.0: the first page on the validated ledger 100, a second
+        // from the marker; a currency can repeat across pages.
+        let mock = Mock::default()
+            .reply(
+                "account_currencies",
+                json!({"receive_currencies": ["USD", "EUR"], "send_currencies": ["USD"],
+                       "ledger_index": 100, "validated": true, "limit": 2, "marker": "M1"}),
+            )
+            .reply(
+                "account_currencies",
+                json!({"receive_currencies": ["EUR", "BTC"], "send_currencies": [],
+                       "ledger_index": 100, "validated": true, "limit": 2}),
+            );
+        let all = mock
+            .account_currencies("rA", LedgerIndex::Validated)
+            .await
+            .unwrap();
+        assert_eq!(all.receive_currencies, ["BTC", "EUR", "USD"]);
+        assert_eq!(all.send_currencies, ["USD"]);
+        assert_eq!((all.marker, all.limit), (None, None));
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1["ledger_index"], "validated");
+        assert_eq!(
+            (&calls[1].1["ledger_index"], &calls[1].1["marker"]),
+            (&json!(100), &json!("M1"))
+        );
+        // An older server: one page, as it answered.
+        let one = Mock::default().reply(
+            "account_currencies",
+            json!({"receive_currencies": ["USD"], "send_currencies": ["USD"], "ledger_index": 7}),
+        );
+        let page = one
+            .account_currencies("rA", LedgerIndex::Validated)
+            .await
+            .unwrap();
+        assert_eq!(page.receive_currencies, ["USD"]);
+        assert_eq!(one.calls().len(), 1);
+    }
+
+    #[tokio::test]
     async fn request_all_stops_at_max_pages() {
         let mut mock = Mock::default();
         for _ in 0..MAX_PAGES {
@@ -3072,7 +3216,7 @@ mod tests {
         }
     }
 
-    /// The fee follows rippled 3.4.1's price for each type: one owner
+    /// The fee follows rippled 3.5.0's price for each type: one owner
     /// reserve for AccountDelete (scaled when the open ledger escalates),
     /// more base fees for an EscrowFinish with a fulfillment and for a
     /// Confidential MPT transaction. (AccountDelete was priced at one base
@@ -3125,6 +3269,34 @@ mod tests {
                 ..
             })
         ));
+        // rippled 3.5.0's SmartEscrow: 10 base fees and 5 drops a byte of
+        // Bytecode, the drops scaled as a base fee is (2.5 times at 25).
+        let mut create = tx("EscrowCreate");
+        create["Bytecode"] = json!("00".repeat(100));
+        let (fee, calls) = fee_of(mock("25"), create, 0).await;
+        assert_eq!(fee, (25 * 10 + 500 * 25 / 10).to_string());
+        assert!(!calls.contains(&"server_state".to_string()));
+        // Gas at the validated ledger's gas_price (millionths of a drop),
+        // rounded up: 3,000,000 gas at 1,500 = 4,500 drops, scaled 2.5 times.
+        let with_gas = |open: &str, gas_price: Option<u32>| {
+            let mut ledger = json!({"base_fee": 10, "reserve_base": 1_000_000, "reserve_inc": 200_000, "seq": 9});
+            if let Some(price) = gas_price {
+                ledger["gas_price"] = json!(price);
+            }
+            Mock::default()
+                .reply("fee", json!({"drops": {"base_fee": "10", "median_fee": "10", "minimum_fee": "10", "open_ledger_fee": open}}))
+                .reply("server_state", json!({"state": {"validated_ledger": ledger}}))
+        };
+        let mut finish = tx("EscrowFinish");
+        finish["Gas"] = json!(3_000_000);
+        let (fee, calls) = fee_of(with_gas("25", Some(1_500)), finish.clone(), 0).await;
+        assert_eq!(fee, (25 + 4_500 * 25 / 10).to_string());
+        assert!(calls.contains(&"server_state".to_string()));
+        // No gas price (SmartEscrow not enabled): refused, not underpriced.
+        let mut t = finish.clone();
+        let err = with_gas("10", None).autofill(&mut t).await.unwrap_err();
+        assert!(matches!(err, ClientError::UnexpectedResponse(_)), "{err}");
+        assert!(t.get("Fee").is_none());
     }
 
     /// A LoanSet is priced for its counterparty's signatures: the size of
@@ -3168,6 +3340,18 @@ mod tests {
         mock.autofill(&mut tx).await.unwrap();
         // 10 × (2 + 1 Payment) + one owner reserve.
         assert_eq!(tx["Fee"], "200030");
+        // An inner EscrowFinish with Gas and no gas price: refused, and the
+        // batch is left exactly as it was (no inner Sequence, no Fee).
+        let mock = Mock::default()
+            .reply("fee", json!({"drops": {"base_fee": "10", "median_fee": "10", "minimum_fee": "10", "open_ledger_fee": "10"}}))
+            .reply("server_state", json!({"state": {"validated_ledger": {"reserve_inc": 200_000}}}))
+            .reply("account_info", json!({"account_data": {"Account": ra, "Sequence": 6, "Balance": "1", "Flags": 0, "OwnerCount": 0}}));
+        let gas = json!({"RawTransaction": {"TransactionType": "EscrowFinish", "Account": ra, "Owner": ra, "OfferSequence": 1, "Gas": 1000}});
+        let mut tx = json!({"TransactionType": "Batch", "Account": ra, "Flags": 0x0001_0000, "LastLedgerSequence": 9, "NetworkID": 1,
+            "RawTransactions": [gas.clone(), inner("Payment", 8)]});
+        let before = tx.clone();
+        assert!(mock.autofill(&mut tx).await.is_err());
+        assert_eq!(tx, before);
     }
 
     /// A Ticket transaction's Sequence is 0; a network above 1024 gets its ID.
