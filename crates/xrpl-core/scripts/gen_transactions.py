@@ -205,6 +205,7 @@ TX_EXAMPLE = {
     "SignerListSet": {"set": ["SignerEntries"]},
     "SponsorshipSet": {"set": ["Sponsee"]},
     "SponsorshipTransfer": {"set": ["Sponsee"]},
+    "TransactionProposalCreate": {"values": {"ProposedTransaction": lambda: proposed_transaction()}},
     "TrustSet": {"set": ["LimitAmount"]},
     "UNLModify": {"account": ex.ACCOUNT_ZERO},
     "VaultClawback": {"values": {"Amount": lambda: usd("10", ex.A)},
@@ -222,6 +223,18 @@ TX_EXAMPLE = {
 
 
 INT_SUFFIX = {"UInt8": "u8", "UInt16": "u16", "UInt32": "u32", "Int32": "i32"}
+
+
+def proposed_transaction():
+    """TransactionProposalCreate's ProposedTransaction: the target's transaction, unsigned, with
+    an empty SigningPubKey, on a Ticket (Sequence 0)."""
+    var = "proposed_transaction"
+    bind = [f"let {var} = serde_json::json!({{",
+            f'    "TransactionType": "Payment", "Account": "{ex.B}", "Destination": "{ex.C}",',
+            '    "Amount": "1000000", "Fee": "12", "Sequence": 0, "TicketSequence": 7,',
+            '    "SigningPubKey": "",',
+            "});"]
+    return Sample(var, ('["TicketSequence"]', "7"), None, bind)
 
 
 def sample(n, name, addresses):
@@ -431,7 +444,7 @@ def flags_doc(type_name, n, consts):
 
 names = sorted(k for k in formats if k != "common")
 out = [
-    "// @generated from rippled 3.4.1's server_definitions (TRANSACTION_FORMATS, TRANSACTION_FLAGS,",
+    "// @generated from rippled 3.5.0's server_definitions (TRANSACTION_FORMATS, TRANSACTION_FLAGS,",
     "// ACCOUNT_SET_FLAGS) by crates/xrpl-core/scripts/gen_transactions.py. Do not edit; regenerate:",
     "//     python3 gen_transactions.py <server_definitions.json> <this file>",
     "// One struct per transaction type: the common fields in `common`, then the type's own fields as",
@@ -611,7 +624,7 @@ for n in names:
     out.append("    }")
     out.append("}")
     out.append("")
-out.append("/// Every transaction type rippled 3.4.1 defines, by `TransactionType`.")
+out.append("/// Every transaction type rippled 3.5.0 defines, by `TransactionType`.")
 out += ex.names_example("transaction::models", len(names), "Payment")
 out.append("pub const NAMES: &[&str] = &[" + ", ".join(f'"{n}"' for n in names) + "];")
 out.append("")

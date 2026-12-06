@@ -1,6 +1,6 @@
 //! `verify_transaction` against signatures the network and `rippled` made:
 //! every signed mainnet transaction in the corpus (single and multi-signed)
-//! and every transaction `rippled` 3.4.1 signed offline verifies, and none
+//! and every transaction `rippled` 3.5.0 signed offline verifies, and none
 //! verifies once a signed field changes. `sign_transaction` signs each of
 //! `rippled`'s transactions with the same key to the same signature, byte
 //! for byte.
@@ -37,7 +37,7 @@ fn every_real_signature_verifies() {
             single += 1;
         }
     }
-    assert_eq!((single, multi), (179 + 79, 2));
+    assert_eq!((single, multi), (179 + 83, 2));
 }
 
 /// secp256k1 signing is deterministic (RFC 6979 nonces, low S), in `rippled`
@@ -63,7 +63,7 @@ fn signs_every_transaction_as_rippled_does() {
         );
         signed += 1;
     }
-    assert_eq!(signed, 79);
+    assert_eq!(signed, 83);
 }
 
 #[test]
