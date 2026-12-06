@@ -7,7 +7,7 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
-## [v0.9.0] (unreleased)
+## [v0.9.0] (2026-12-05)
 
 `rippled` 3.5.0. The codec, the typed transactions and the typed ledger
 entries follow 3.5.0's definitions, and the SDK follows the 3.5.0 rules a
@@ -1225,7 +1225,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...HEAD
+[v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3
 [v0.8.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.1...v0.8.2
 [v0.8.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.0...v0.8.1
