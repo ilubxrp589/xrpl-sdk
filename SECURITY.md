@@ -79,6 +79,22 @@ This section states what the code does; each claim is covered by tests.
 
 ## Known advisories
 
+- **[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)**
+  (`curve25519-dalek`, published 2026-11-29): its AVX-512 backend can get
+  a scalar multiplication with an attacker-chosen point wrong.
+  - **Affected only on a nightly compiler and a CPU with AVX-512 IFMA:**
+    0.8.3 and older use `ed25519-dalek` 2 on `curve25519-dalek` 4.1.3,
+    which picks that backend at run time only when built with nightly. There
+    Ed25519 verification (`ed25519::verify`, `verify_transaction`) could
+    report a valid signature under an attacker-chosen key as invalid. Key
+    derivation and signing multiply the fixed base point, not a chosen one.
+    A build with a stable compiler, the SDK's minimum version included, is
+    not affected.
+  - **Fixed in 0.9.0,** which uses `ed25519-dalek` 3 on `curve25519-dalek`
+    5.1.0 or later. Signatures are the same as before. On 0.8.x with a
+    nightly compiler, build with
+    `RUSTFLAGS='--cfg curve25519_dalek_backend="serial"'`, the advisory's
+    workaround.
 - **[RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)**
   (`url`, published 2026-11-20): `Url::origin()` can overflow the stack on
   nested `blob:` URLs.

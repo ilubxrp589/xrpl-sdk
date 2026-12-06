@@ -18,6 +18,14 @@ carries an empty `SigningPubKey`, which `rippled` refuses once
 `fixCleanup3_5_0` is enabled (it is on Devnet). Three changes break the API
 (below), so update the requirement to `"0.9"`.
 
+### Security
+- **[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+  (`curve25519-dalek`):** `ed25519-dalek` 3 on `curve25519-dalek` 5.1.0. The
+  advisory's AVX-512 bug reached 0.8.x only when built with a nightly
+  compiler on a CPU with AVX-512 IFMA, where Ed25519 verification could
+  report a valid signature under an attacker-chosen key as invalid (see
+  SECURITY.md). Signatures are unchanged.
+
 ### Fixed
 - **A multi-signed `BatchSigner` leaves `SigningPubKey` out.**
   `batch::multisigned_batch_signer` wrote it as `""`; under
