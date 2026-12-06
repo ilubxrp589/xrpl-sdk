@@ -175,7 +175,7 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
     "LockedAmount",
 ];
 
-/// rippled 3.4.1's `server_definitions` result, as embedded in this crate.
+/// rippled 3.5.0's `server_definitions` result, as embedded in this crate.
 ///
 /// ```
 /// use xrpl_core::codec::definitions::DEFINITIONS_JSON;
@@ -318,7 +318,7 @@ pub fn permission_value_code(name: &str) -> Result<u32, CoreError> {
     )))
 }
 
-/// The code of a transaction result (engine result), as `rippled` 3.4.1
+/// The code of a transaction result (engine result), as `rippled` 3.5.0
 /// defines it: `tesSUCCESS` is 0, the `tec` codes (failed, in a ledger,
 /// fee charged) run from 100, and the others (never in a ledger) are
 /// negative.
@@ -344,7 +344,7 @@ pub fn transaction_result_code(name: &str) -> Result<i32, CoreError> {
 }
 
 /// The name of a transaction result code (`0` is `tesSUCCESS`), if `rippled`
-/// 3.4.1 defines one.
+/// 3.5.0 defines one.
 ///
 /// ```
 /// use xrpl_core::codec::definitions::transaction_result_name;

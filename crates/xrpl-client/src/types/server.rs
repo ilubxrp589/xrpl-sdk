@@ -308,6 +308,15 @@ pub struct ValidatedLedger {
     /// The reserve per owned object, in XRP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_inc_xrp: Option<f64>,
+    /// The most gas a smart escrow may use (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// The largest smart escrow `Bytecode`, in bytes (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytecode_size_limit: Option<u32>,
+    /// The price of gas, in millionths of a drop per unit (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
     /// The ledger's index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u32>,
@@ -598,6 +607,15 @@ pub struct StateLedger {
     /// The reserve per owned entry, in drops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_inc: Option<u64>,
+    /// The most gas a smart escrow may use (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// The largest smart escrow `Bytecode`, in bytes (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytecode_size_limit: Option<u32>,
+    /// The price of gas, in millionths of a drop per unit (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
     /// The ledger's index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u32>,
@@ -605,7 +623,7 @@ pub struct StateLedger {
 
 /// [`server_definitions`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/server-info-methods/server_definitions):
 /// the server's binary-format definitions: what `xrpl_core::codec` embeds
-/// from `rippled` 3.4.1, live from the server (compare `hash` to see if a
+/// from `rippled` 3.5.0, live from the server (compare `hash` to see if a
 /// server has new fields or types).
 ///
 /// ```

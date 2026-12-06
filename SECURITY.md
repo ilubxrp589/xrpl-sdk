@@ -4,9 +4,10 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.8.x   | Yes: security fixes are released as 0.8.x |
-| 0.7.x   | No: upgrade to 0.8 (the CHANGELOG says how to update for each change) |
-| 0.6.x and older | No: upgrade to 0.8 (0.6.0 fixed the issues listed in its CHANGELOG under "Security") |
+| 0.9.x   | Yes: security fixes are released as 0.9.x |
+| 0.8.x   | Security fixes only, until 2027-03-31; upgrade to 0.9 (the CHANGELOG says how) |
+| 0.7.x   | No: upgrade to 0.9 (the CHANGELOG says how to update for each change) |
+| 0.6.x and older | No: upgrade to 0.9 (0.6.0 fixed the issues listed in its CHANGELOG under "Security") |
 
 ## Reporting a vulnerability
 
@@ -64,7 +65,8 @@ This section states what the code does; each claim is covered by tests.
   are refused before decoding; the binary decoder limits nesting to 16
   levels and reads only canonical field headers.
 - The binary codec is fuzzed in CI (round trip, typed models, hashes,
-  utilities) and checked against `rippled` 3.4.1's own answers.
+  utilities) and checked against `rippled`'s own answers (3.4.1, re-run on
+  3.5.0).
 
 ### Code
 

@@ -20,7 +20,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! halcyon-xrpl-sdk = "0.8"
+//! halcyon-xrpl-sdk = "0.9"
 //! tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 //! serde_json = "1"
 //! ```
@@ -143,12 +143,12 @@
 //! ## Building transactions
 //!
 //! Transactions are `serde_json::Value`s in the same JSON `rippled` and
-//! xrpl.js use, so every one of the 83 transaction types in `rippled` 3.4.1
+//! xrpl.js use, so every one of the 86 transaction types in `rippled` 3.5.0
 //! works, including `Batch`, `DelegateSet`, `MPToken*`, `Credential*`,
 //! `Vault*` and `Loan*`. The codec refuses fields it does not know, as
 //! `rippled` does, instead of dropping them.
 //!
-//! Or use the typed models ([`models`]): a struct for each of the 82 types,
+//! Or use the typed models ([`models`]): a struct for each of the 86 types,
 //! generated from `rippled`'s definitions, with every field and every flag
 //! as a constant: `new` takes the required fields, `with_…` sets the others,
 //! and `validate` runs `rippled`'s checks that need no ledger (signing runs
@@ -501,8 +501,8 @@
 //! - **Cookbook**: every recipe runs end to end on Testnet before a release.
 //! - **Transaction models**: 186 real transactions (51 types) round-trip
 //!   through their typed models to the same JSON, bytes and ID; an example of
-//!   every other type, signed by `rippled` 3.4.1, encodes to its exact
-//!   `tx_blob`: all 82 types. Batch signatures verify against real batches,
+//!   every other type, signed by `rippled` 3.5.0, encodes to its exact
+//!   `tx_blob`: all 86 types. Batch signatures verify against real batches,
 //!   and loan counterparty signatures against 60 loans applied on Devnet.
 //! - **Utilities**: xrpl.js's own fixtures and expected results.
 //! - **Typed responses**: 45 responses (42 methods) recorded from `rippled`
@@ -520,7 +520,8 @@
 //!   the typed queries for what they made (channels, NFT offers, oracle prices,
 //!   MPT holders through Clio) must parse the answers.
 //! - **Edge cases of the format** (`Number`, amounts, token values, payment
-//!   paths): each was put to `rippled` 3.4.1 itself, and the codec reads,
+//!   paths): each was put to `rippled` itself (3.4.1, and again on 3.5.0),
+//!   and the codec reads,
 //!   writes and refuses what `rippled` does (the deliberate differences are in
 //!   the parity report).
 //! - **Ledger entry IDs**: every kind, including bridges, credential

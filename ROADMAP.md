@@ -99,9 +99,24 @@ One deliberate set of breaking changes, so that 1.0 can then stay stable:
 - [x] Features that gate code (`http`, `ws`, `wasm`), trimmed dependencies
 - [x] Apache-2.0 licence, with a NOTICE
 
+## 0.9: rippled 3.5.0
+
+- [x] `rippled` 3.5.0's definitions: 4 transaction types, 1 ledger entry type, 19 fields,
+      8 result codes, the private loan broker flags; an example of every type signed by 3.5.0
+- [x] `fixCleanup3_5_0`: a multi-signed `BatchSigner` without an empty `SigningPubKey`
+      (proved on Devnet), weak Ed25519 keys refused
+- [x] 3.5.0's costs (smart escrow bytecode and gas), autofill included; the
+      `TransactionProposal` ID; `account_currencies` and `noripple_check` paging
+- [x] Every `simulate` table re-run on 3.5.0; a top-level end-of-object marker refused, as
+      3.5.0 refuses it
+
 ## 1.0
 
-The 0.8 API, settled, with a stability promise: no breaking change without a major version.
+The 0.9 API, settled, with a stability promise: no breaking change without a major version.
+
+- [ ] A flags type for every transaction and ledger entry type, even one with no flags yet, so
+      a flag `rippled` adds later is not a breaking change (0.9 had to change
+      `LoanBroker.flags` from `u32` when 3.5.0 added the first loan broker flag)
 
 ## Ongoing
 

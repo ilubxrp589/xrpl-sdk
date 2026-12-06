@@ -208,6 +208,15 @@ pub struct LedgerEvent {
     /// The reserve per owned object, in drops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_inc: Option<u64>,
+    /// The most gas a smart escrow may use (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// The largest smart escrow `Bytecode`, in bytes (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytecode_size_limit: Option<u32>,
+    /// The price of gas, in millionths of a drop per unit (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
     /// The ledgers the server has, e.g. `"32570-107831520"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated_ledgers: Option<String>,
@@ -412,6 +421,15 @@ pub struct ValidationEvent {
     /// The reserve per owned entry, in drops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_inc: Option<u64>,
+    /// The validator's vote for the most gas a smart escrow may use (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// The validator's vote for the largest smart escrow `Bytecode`, in bytes (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytecode_size_limit: Option<u32>,
+    /// The validator's vote for the price of gas, in millionths of a drop per unit (`SmartEscrow`; only once it is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
     /// The validator's load fee vote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_fee: Option<u64>,

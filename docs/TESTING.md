@@ -2,7 +2,7 @@
 
 How the SDK is tested, where each test's data comes from, and how to run or
 refresh it. [PARITY.md](PARITY.md) lists what the tests establish against
-`rippled` 3.4.1, with the numbers.
+`rippled` 3.5.0, with the numbers.
 
 ## Running the tests
 
@@ -36,12 +36,12 @@ fixture records where it came from.
 
 | File | Contents | Source |
 |---|---|---|
-| `crates/xrpl-core/tests/fixtures/rippled_signed_transactions.jsonl` | One of each of the 79 user transaction types, every field filled, with `rippled`'s `tx_blob` and `hash` | `rippled` 3.4.1 `sign`, offline |
+| `crates/xrpl-core/tests/fixtures/rippled_signed_transactions.jsonl` | One of each of the 83 user transaction types, every field filled, with `rippled`'s `tx_blob` and `hash` | `rippled` 3.5.0 `sign`, offline |
 | `crates/xrpl-core/tests/fixtures/transactions.jsonl` | 186 transactions, 51 types, as validated | Mainnet and Testnet (`tx`) |
 | `crates/xrpl-core/tests/fixtures/mainnet_ledger_objects.jsonl` | 20 ledger entries, 15 types | Mainnet ledger #107827070 (`ledger_data`) |
 | `crates/xrpl-core/tests/fixtures/xrpljs/` | Transaction metadata and expected balance changes | xrpl.js's own test fixtures |
 | `tests/vectors/codec-fixtures.json` | 34 transactions and 261 ledger entries with their bytes | XRPLF codec fixtures (shared with xrpl.js) |
-| `crates/xrpl-core/src/codec/definitions.json` | Every type, field and result code | `rippled` 3.4.1 `server_definitions` |
+| `crates/xrpl-core/src/codec/definitions.json` | Every type, field and result code | `rippled` 3.5.0 `server_definitions` |
 | `crates/xrpl-client/tests/fixtures/rippled/` | 45 recorded responses: every public `rippled` and Clio method, some in two forms (binary, with options); API version 2 | `rippled` 3.4.1 on mainnet; Clio (`s2.ripple.com`) for Clio-only methods; Testnet for what the live test creates |
 | `crates/xrpl-client/tests/fixtures/streams/` | Messages of every stream kind, and `path_find` updates, API version 2 | `rippled` 3.4.1 on mainnet (WebSocket) |
 

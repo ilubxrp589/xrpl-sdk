@@ -1,5 +1,5 @@
 //! Typed transactions: a struct for each of the 82 transaction types in
-//! `rippled` 3.4.1, generated from its own definitions (`formats.rs`), and
+//! `rippled` 3.5.0, generated from its own definitions (`formats.rs`), and
 //! [`Tx`] over all of them.
 //!
 //! Each struct holds the fields every transaction has in [`Common`], then
@@ -714,9 +714,18 @@ pub struct BatchSigner {
     /// The account signing the batch (`Account`): one with an inner transaction in it.
     #[serde(rename = "Account")]
     pub account: String,
-    /// Hex; empty when `signers` is used.
-    #[serde(rename = "SigningPubKey")]
-    pub signing_pub_key: String,
+    /// The signing key, hex, for a single signature. `None` when `signers`
+    /// is used: once `fixCleanup3_5_0` is enabled, `rippled` refuses a
+    /// multi-signed `BatchSigner` whose `SigningPubKey` is present but empty
+    /// (`temBAD_SIGNATURE`), and every version accepts one without it. A
+    /// `BatchSigner` read with an empty one keeps it (`Some("")`), so a
+    /// recorded batch keeps its bytes and ID.
+    #[serde(
+        rename = "SigningPubKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signing_pub_key: Option<String>,
     /// The signature, hex (`TxnSignature`).
     #[serde(
         rename = "TxnSignature",
@@ -1098,13 +1107,13 @@ impl BatchSigner {
     ///
     /// let key = "ED01FA53FA5A7E77798F882ECE20B1ABC00BB358A9E55A202D0D0676BD0CE37A63";
     /// let signer = BatchSigner::new("rLUEXYuLiQptky37CqLcm9USQpPiz5rkpD", key);
-    /// assert_eq!(signer.signing_pub_key, key);
+    /// assert_eq!(signer.signing_pub_key.as_deref(), Some(key));
     /// assert!(signer.txn_signature.is_none() && signer.signers.is_none());
     /// ```
     pub fn new(account: impl Into<String>, signing_pub_key: impl Into<String>) -> Self {
         Self {
             account: account.into(),
-            signing_pub_key: signing_pub_key.into(),
+            signing_pub_key: Some(signing_pub_key.into()),
             txn_signature: None,
             signers: None,
         }
