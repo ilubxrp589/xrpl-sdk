@@ -2,9 +2,11 @@
 //! [`Keypair`] the way `rippled`'s `wallet_propose` does, for Ed25519 or
 //! secp256k1 (and, with the `pq` feature, ML-DSA-44: `KeyType::Dilithium`,
 //! the experimental post-quantum keys of `rippled`'s `xrplf/quantum` branch;
-//! see the `dilithium` module). [`Keypair::sign_signing_data`] signs as `rippled` verifies:
-//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44) over the
-//! data itself.
+//! see the `dilithium` module; with the `falcon` feature, Falcon-512:
+//! `KeyType::Falcon`, of XRPLF's `xrplf/falcon` branch and AlphaNet, see the
+//! `falcon` module). [`Keypair::sign_signing_data`] signs as `rippled` verifies:
+//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44 and
+//! Falcon-512) over the data itself.
 //! [`channel`] signs and verifies payment channel claims.
 //!
 //! A key can also come from the backups other wallets show:
@@ -33,6 +35,8 @@ pub mod dilithium;
 pub mod pq_key;
 /// Ed25519 keys and signatures.
 pub mod ed25519;
+#[cfg(feature = "falcon")]
+pub mod falcon;
 pub mod hd;
 pub mod mnemonic;
 pub mod rfc1751;

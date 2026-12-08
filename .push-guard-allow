@@ -51,3 +51,7 @@ seed": "FF38D4029F9AA035D85A61D7F5A85104A3638FFD3AA8784B7154E4E57667B677
 # XRPLF xrpl.js fixture seed (packages/ripple-keypairs/test/fixtures/dilithium.json @15368c0b5f),
 # in tests/vectors/dilithium_xrpljs.json and tests/dilithium_xrpljs.rs. A published test vector.
 ssTzt9thjP4Ss396aTL5kXHN2dCVn
+# XRPLF xrpl.js fixture seed (packages/ripple-keypairs/test/fixtures/falcon.json @3522e88f8f): the family
+# seed of entropy 00..0F, rippled's own Falcon test seed (Falcon.cpp testSeed). In
+# tests/vectors/falcon_xrpljs.json, tests/falcon*.rs and crypto/falcon.rs. A published test vector.
+sp6JdwovBCsiwnMhXuvZGZtPUoGVj

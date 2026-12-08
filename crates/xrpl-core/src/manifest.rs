@@ -19,11 +19,16 @@
 //!
 //! Both keys sign the same bytes, `"MAN\0"` ‖ the manifest without its two
 //! signature fields (which are not signing fields), each as it signs any XRPL
-//! data: secp256k1 over SHA-512Half of them, Ed25519 and ML-DSA-44 over the
-//! bytes themselves. A master key may be secp256k1, Ed25519 or (with the `pq`
-//! feature, where `Quantum` is enabled) ML-DSA-44; a validator's signing key
-//! secp256k1 or ML-DSA-44 (`KeyAlgorithm.h`, `isKeyAllowed`). The two keys
-//! must differ.
+//! data: secp256k1 over SHA-512Half of them, Ed25519, ML-DSA-44 and
+//! Falcon-512 over the bytes themselves. A master key may be secp256k1,
+//! Ed25519 or (with the `pq` feature, where `Quantum` is enabled) ML-DSA-44;
+//! a validator's signing key secp256k1 or ML-DSA-44 (`KeyAlgorithm.h`,
+//! `isKeyAllowed`). With the `falcon` feature, either key may also be a
+//! Falcon-512 key (where `QuantumFalcon` is enabled; Falcon may play every
+//! role, `key_algorithms.macro:54-64` of `xrplf/falcon`): two Falcon keys
+//! make a 3,144-byte manifest, 3,168 with a 22-byte `Domain`, the sizes of
+//! AlphaNet's list publisher and validator manifests. The two keys must
+//! differ.
 //!
 //! Under the `OnChainManifests` amendment of that branch, `submit
 //! {"manifest": <hex>}` puts a manifest on the ledger
@@ -91,6 +96,7 @@ pub fn manifest_signing_data(manifest: &Value) -> Result<Vec<u8>, CoreError> {
 ///
 /// With the `pq` feature either key may be an ML-DSA-44 key; the manifest
 /// then holds its full 1312 bytes (a manifest never holds a reference).
+/// With the `falcon` feature either may be a Falcon-512 key (897 bytes).
 ///
 /// ```
 /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -198,7 +204,8 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Value, CoreError> {
 /// version 0, a master key, a sequence, and either a revocation (no signing
 /// key, no `Signature`) or a different signing key with its `Signature`;
 /// both signatures over [`manifest_signing_data`]. Whether a key type is
-/// allowed under a ledger's rules (ML-DSA-44 needs `Quantum`) is not checked
+/// allowed under a ledger's rules (ML-DSA-44 needs `Quantum`, Falcon-512
+/// `QuantumFalcon`) is not checked
 /// here.
 ///
 /// ```

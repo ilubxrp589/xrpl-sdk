@@ -36,12 +36,16 @@ wasm = ["xrpl-core/wasm", "xrpl-client/wasm"]
 # Post-quantum keys: ML-DSA-44, `KeyType::Dilithium` (halcyon-xrpl-core's `pq`).
 # Experimental and off by default.
 pq = ["xrpl-core/pq", "xrpl-client/pq"]
+# Post-quantum keys: Falcon-512, `KeyType::Falcon` (halcyon-xrpl-core's
+# `falcon`). Experimental and off by default; it builds C code (PQClean's
+# falcon-padded-512, the code xrpld compiles), so it needs a C compiler.
+falcon = ["pq", "xrpl-core/falcon", "xrpl-client/falcon"]
 
 [lints]
 workspace = true
 
 [package.metadata.docs.rs]
-features = ["http", "ws", "pq"]
+features = ["http", "ws", "pq", "falcon"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 # The cookbook talks to Testnet (or mainnet) over HTTP, two over WebSocket.

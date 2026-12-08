@@ -64,6 +64,9 @@ ws = ["dep:tokio-tungstenite", "tokio/rt", "tokio/sync", "tokio/macros", "tokio/
 wasm = ["xrpl-core/wasm"]
 # Post-quantum keys: ML-DSA-44, `KeyType::Dilithium` (halcyon-xrpl-core's `pq`).
 pq = ["xrpl-core/pq"]
+# Post-quantum keys: Falcon-512, `KeyType::Falcon` (halcyon-xrpl-core's
+# `falcon`; builds C code).
+falcon = ["pq", "xrpl-core/falcon"]
 
 [lints]
 workspace = true

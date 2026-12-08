@@ -24,6 +24,11 @@
 //!   reference with no key change.
 //! - The **key hash** is SHA-512Half of the 1314-byte key form
 //!   (`makeValidatorReference`, `PQPublicKey.cpp:98-107`).
+//! - A Falcon-512 key (the `falcon` feature) has none of these forms: no
+//!   branch gives it a type byte (`xrplf/falcon` has no references at all;
+//!   AlphaNet's only type is UOV's), so it always travels in full, 897 bytes.
+//!   [`key_form`], [`key_id`], [`validator_reference`] and
+//!   [`AccountReference::new`] refuse it.
 //!
 //! # Signing by reference
 //!
@@ -331,7 +336,9 @@ pub fn is_validator_reference(bytes: &[u8]) -> bool {
 /// The account a transaction's signing key names, as `xrpld` reads it while
 /// `Quantum` is enabled (`signingKeyAccountID`, `PQPublicKey.cpp:56-64`):
 /// the key id of an account reference, or the account ID of a key the
-/// ledger takes (33 bytes starting `ED`, `02` or `03`, or 1312 bytes). Any
+/// ledger takes (33 bytes starting `ED`, `02` or `03`, or 1312 bytes; with
+/// the `falcon` feature, also 897 bytes starting `09`, as AlphaNet's
+/// `signingKeyAccountID` takes any key its `publicKeyType` knows). Any
 /// other bytes, a key form and a validator reference among them, name no
 /// account.
 ///
@@ -355,6 +362,10 @@ pub fn signing_key_account_id(signing_key: &[u8]) -> Option<[u8; 20]> {
             Some(public_key_to_account_id(signing_key))
         }
         _ if signing_key.len() == PUBLIC_KEY_LEN => Some(public_key_to_account_id(signing_key)),
+        #[cfg(feature = "falcon")]
+        _ if super::falcon::is_public_key(signing_key) => {
+            Some(public_key_to_account_id(signing_key))
+        }
         _ => None,
     }
 }
