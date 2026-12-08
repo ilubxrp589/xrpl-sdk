@@ -1,0 +1,22 @@
+[package]
+name = "xrpl-uov-oracle"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Test-only oracle: pqov fac2ec1's reference C (OV-Ip, pkc), compiled with cc, against the SDK's UOV port"
+license = "Apache-2.0"
+
+# Not a member of the SDK's workspace (see the root Cargo.toml's `exclude`):
+# it needs a pqov checkout at fac2ec1 (PQOV_SRC), a C compiler and OpenSSL's
+# libcrypto, which no ordinary build of the SDK does. Run it with
+#   PQOV_SRC=/path/to/pqov cargo test --release --manifest-path uov-oracle/Cargo.toml
+
+[dependencies]
+xrpl-core = { package = "halcyon-xrpl-core", path = "../crates/xrpl-core", features = ["pq"] }
+
+[dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"
+
+[build-dependencies]
+cc = "1"

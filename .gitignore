@@ -15,3 +15,4 @@ fuzz/artifacts/
 CLAUDE.md
 **/CLAUDE.md
 __pycache__/
+uov-oracle/target/

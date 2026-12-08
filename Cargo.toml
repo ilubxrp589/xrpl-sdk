@@ -6,7 +6,7 @@ members = [
     "crates/xrpl-sdk",
     "crates/xrpl-cli",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "uov-oracle"]
 
 # The safety rules, enforced: no unsafe, and no unwrap/expect/unchecked
 # indexing in library code (test modules opt out explicitly). Every public
