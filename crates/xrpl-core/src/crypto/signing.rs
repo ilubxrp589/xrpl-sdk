@@ -308,6 +308,11 @@ pub struct Keypair {
     private_key: Vec<u8>,
     #[zeroize(skip)]
     public_key: Vec<u8>,
+    /// The key that verifies this key's signatures, when it is not
+    /// `public_key`: a UOV key's 46,593-byte key form (its public key is the
+    /// 21-byte reference).
+    #[zeroize(skip)]
+    verifying_key: Option<Vec<u8>>,
     #[zeroize(skip)]
     key_type: KeyType,
 }
@@ -332,20 +337,46 @@ impl Keypair {
     /// [`CoreError::KeyDerivationFailed`] only for a secp256k1 seed with no
     /// valid key, which has no real chance of happening (see
     /// [`secp256k1::derive_keypair`](super::secp256k1::derive_keypair)). An
-    /// Ed25519 seed always derives, and so does a dilithium seed (the `pq`
-    /// feature).
+    /// Ed25519 seed always derives, and so does a dilithium or a UOV seed
+    /// (the `pq` feature).
+    ///
+    /// A UOV seed derives as `xrpld`'s `generateKeyPair(KeyType::UOV, seed)`:
+    /// the 32-byte secret is SHA-512Half of the 16 bytes
+    /// (`uov::derive_seed`); the public key is the
+    /// 21-byte account reference `F1` ‖ key id, and the key form
+    /// (`F0 01` ‖ the 46,591-byte UOV public key) verifies its signatures
+    /// ([`SigningKey::verifying_key`]).
     pub fn from_seed(seed: &Seed) -> Result<Self, CoreError> {
         let (mut private_key, public_key) = match seed.key_type {
             KeyType::Ed25519 => super::ed25519::derive_keypair(&seed.bytes)?,
             KeyType::Secp256k1 => super::secp256k1::derive_keypair(&seed.bytes)?,
             #[cfg(feature = "pq")]
             KeyType::Dilithium => super::dilithium::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "pq")]
+            KeyType::Uov => {
+                let (secret, public_key) = super::uov::derive_keypair(&seed.bytes);
+                return Self::uov(secret, &public_key);
+            }
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
             private_key: core::mem::take(&mut *private_key),
             public_key,
+            verifying_key: None,
             key_type: seed.key_type,
+        })
+    }
+
+    /// A UOV keypair: the 32-byte `secret` and its 46,591-byte public key.
+    #[cfg(feature = "pq")]
+    fn uov(mut secret: Zeroizing<Vec<u8>>, public_key: &[u8]) -> Result<Self, CoreError> {
+        let form = super::pq_key::key_form(public_key)?;
+        let reference = super::pq_key::account_reference(&super::pq_key::key_id(&form)?);
+        Ok(Self {
+            private_key: core::mem::take(&mut *secret),
+            public_key: reference.to_vec(),
+            verifying_key: Some(form),
+            key_type: KeyType::Uov,
         })
     }
 
@@ -378,8 +409,9 @@ impl Keypair {
         path.derive(mnemonic.to_seed(passphrase).as_slice())
     }
 
-    /// A keypair from a secret key (32 bytes; 2560 for a dilithium key, with
-    /// the `pq` feature); the public key is derived from it.
+    /// A keypair from a secret key (32 bytes; with the `pq` feature, 2560 for
+    /// a dilithium key, and for a UOV key its 32-byte seed); the public key
+    /// is derived from it.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -404,17 +436,25 @@ impl Keypair {
             KeyType::Secp256k1 => super::secp256k1::public_key(private_key)?,
             #[cfg(feature = "pq")]
             KeyType::Dilithium => super::dilithium::public_key(private_key)?,
+            #[cfg(feature = "pq")]
+            KeyType::Uov => {
+                let public_key = super::uov::public_key(private_key)?;
+                return Self::uov(Zeroizing::new(private_key.to_vec()), &public_key);
+            }
         };
         Ok(Self {
             private_key: private_key.to_vec(),
             public_key,
+            verifying_key: None,
             key_type,
         })
     }
 
     /// The public key as it appears on the ledger: 33 bytes (0xED + point
     /// for Ed25519, compressed for secp256k1; with the `pq` feature, the
-    /// raw 1312 bytes of a dilithium key).
+    /// raw 1312 bytes of a dilithium key, and for a UOV key the 21-byte
+    /// account reference `F1` ‖ key id, which a transaction carries in place
+    /// of the key).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -430,8 +470,25 @@ impl Keypair {
         &self.public_key
     }
 
+    /// The key that verifies this key's signatures: [`public_key`](Self::public_key)
+    /// itself, except for a UOV key (the `pq` feature), whose public key is a
+    /// reference and whose signatures verify with its 46,593-byte key form
+    /// `F0 01` ‖ the UOV public key: the bytes a `PQKeySet` publishes and a
+    /// manifest holds.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::{Keypair, Seed};
+    ///
+    /// let keys = Keypair::from_seed(&Seed::from_base58("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?)?;
+    /// assert_eq!(keys.verifying_key(), keys.public_key());
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    pub fn verifying_key(&self) -> &[u8] {
+        self.verifying_key.as_deref().unwrap_or(&self.public_key)
+    }
+
     /// The secret key: 32 bytes (2560 for a dilithium key, with the `pq`
-    /// feature). Treat it as you treat the seed.
+    /// feature; a UOV key's 32-byte seed). Treat it as you treat the seed.
     ///
     /// ```
     /// use xrpl_core::crypto::{ed25519, Keypair, Seed};
@@ -459,7 +516,9 @@ impl Keypair {
     }
 
     /// Derive the 20-byte account ID from the public key.
-    /// account_id = RIPEMD160(SHA256(public_key))
+    /// account_id = RIPEMD160(SHA256(public_key)); for a UOV key (the `pq`
+    /// feature), the key id its reference carries (`calcAccountID` of an
+    /// `F1` reference, `AccountID.cpp:154-155` at the 12-05 `xrplf/uov` pin).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -471,7 +530,7 @@ impl Keypair {
     /// # Ok::<(), xrpl_core::CoreError>(())
     /// ```
     pub fn account_id(&self) -> AccountId {
-        AccountId::from_bytes(public_key_to_account_id(&self.public_key))
+        AccountId::from_public_key(&self.public_key)
     }
 
     /// Get the classic address (base58check encoded account ID).
@@ -525,6 +584,13 @@ impl Keypair {
                 "ML-DSA-44 (dilithium) signing is hedged: it needs the operating system's \
                  random source (the `std` feature)",
             ))),
+            #[cfg(all(feature = "pq", feature = "std"))]
+            KeyType::Uov => super::uov::sign(&self.private_key, message),
+            #[cfg(all(feature = "pq", not(feature = "std")))]
+            KeyType::Uov => Err(CoreError::SigningFailed(String::from(
+                "UOV signing draws a random salt: it needs the operating system's random \
+                 source (the `std` feature)",
+            ))),
         }
     }
 
@@ -547,7 +613,7 @@ impl Keypair {
     /// not DER. For an Ed25519 key (and a dilithium key, with the `pq`
     /// feature), a malformed signature is `Ok(false)`.
     pub fn verify_message(&self, message: &[u8], signature: &[u8]) -> Result<bool, CoreError> {
-        verify_signing_data(&self.public_key, message, signature)
+        verify_signing_data(self.verifying_key(), message, signature)
     }
 
     /// Sign XRPL signing data (a hash prefix plus serialized fields) the way
@@ -594,7 +660,11 @@ impl fmt::Debug for Keypair {
 /// key, whatever its first byte, as `rippled`'s `publicKeyType` reads it
 /// (by length); its signature is over the data itself
 /// (`dilithium::verify`: pure ML-DSA, empty
-/// context, exactly 2420 bytes).
+/// context, exactly 2420 bytes). A UOV key is given as its 46,593-byte key
+/// form `F0 01` ‖ key (how a manifest holds it, and what a reference
+/// resolves to); its signature is over the data itself too (`uov::verify`,
+/// exactly 135 bytes). Neither form of reference (`F1`, `F2`) verifies
+/// anything by itself: it names a key held elsewhere.
 ///
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
@@ -630,6 +700,10 @@ pub fn verify_signing_data(
     #[cfg(feature = "pq")]
     if public_key.len() == super::dilithium::PUBLIC_KEY_LEN {
         return super::dilithium::verify(public_key, data, signature);
+    }
+    #[cfg(feature = "pq")]
+    if super::pq_key::key_form_type(public_key) == Some(super::pq_key::UOV_IP) {
+        return super::uov::verify(public_key.get(2..).unwrap_or_default(), data, signature);
     }
     if public_key.first() == Some(&0xED) {
         super::ed25519::verify(public_key, data, signature)

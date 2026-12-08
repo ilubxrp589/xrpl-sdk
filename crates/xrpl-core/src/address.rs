@@ -437,8 +437,8 @@ pub fn classic_to_x_address(
 }
 
 /// The signature scheme of a key. Written as `rippled`'s `key_type` writes
-/// it (`"ed25519"`, `"secp256k1"`, and with the `pq` feature `"dilithium"`):
-/// by `Display`, `FromStr` and serde.
+/// it (`"ed25519"`, `"secp256k1"`, and with the `pq` feature `"dilithium"`
+/// and `"uov"`): by `Display`, `FromStr` and serde.
 ///
 /// ```
 /// use xrpl_core::address::KeyType;
@@ -473,6 +473,29 @@ pub enum KeyType {
     /// ```
     #[cfg(feature = "pq")]
     Dilithium,
+    /// UOV (OV-Ip with a compressed public key, pqov round 3 at `fac2ec1`),
+    /// the post-quantum scheme XRPLF's UOV branches of `xrpld` call `uov`
+    /// (`KeyType::UOV = 4`, `KeyType.h` at `xrplf/alphanet-uov-falcon`
+    /// `8b755aec22`; internal, never on the wire). A ledger takes these keys
+    /// only where the `QuantumUOV` amendment is enabled (AlphaNet). Needs the
+    /// `pq` feature; see [`crypto::uov`](crate::crypto::uov).
+    ///
+    /// The 32-byte UOV seed is SHA-512Half of an ordinary `s…` seed's 16 bytes
+    /// (the secp256k1 prefix, `0x21`), so the seed is always given with its
+    /// key type, as for dilithium. A UOV key signs **by reference**: its
+    /// public key is the 21-byte account reference `F1` ‖ key id, and its
+    /// address the key id's.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("uov".parse::<KeyType>()?, KeyType::Uov);
+    /// assert_eq!(KeyType::Uov.to_string(), "uov");
+    /// assert_eq!(serde_json::to_string(&KeyType::Uov)?, r#""uov""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "pq")]
+    Uov,
 }
 
 impl core::fmt::Display for KeyType {
@@ -482,6 +505,8 @@ impl core::fmt::Display for KeyType {
             KeyType::Secp256k1 => "secp256k1",
             #[cfg(feature = "pq")]
             KeyType::Dilithium => "dilithium",
+            #[cfg(feature = "pq")]
+            KeyType::Uov => "uov",
         })
     }
 }
@@ -490,7 +515,7 @@ impl core::str::FromStr for KeyType {
     type Err = CoreError;
 
     /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
-    /// `"dilithium"`), in any case.
+    /// `"dilithium"` and `"uov"`), in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
@@ -502,7 +527,11 @@ impl core::str::FromStr for KeyType {
                 return Ok(KeyType::Dilithium);
             }
             #[cfg(feature = "pq")]
-            const EXPECTED: &str = "\"ed25519\", \"secp256k1\" or \"dilithium\"";
+            if s.eq_ignore_ascii_case("uov") {
+                return Ok(KeyType::Uov);
+            }
+            #[cfg(feature = "pq")]
+            const EXPECTED: &str = "\"ed25519\", \"secp256k1\", \"dilithium\" or \"uov\"";
             #[cfg(not(feature = "pq"))]
             const EXPECTED: &str = "\"ed25519\" or \"secp256k1\"";
             Err(CoreError::ValidationError(format!(
@@ -533,9 +562,9 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
     let prefix: &[u8] = match key_type {
         KeyType::Ed25519 => &[0x01, 0xE1, 0x4B],
         KeyType::Secp256k1 => &[0x21],
-        // rippled's Seed.cpp has no dilithium seed: a family seed it is.
+        // rippled's Seed.cpp has no dilithium or UOV seed: a family seed it is.
         #[cfg(feature = "pq")]
-        KeyType::Dilithium => &[0x21],
+        KeyType::Dilithium | KeyType::Uov => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.

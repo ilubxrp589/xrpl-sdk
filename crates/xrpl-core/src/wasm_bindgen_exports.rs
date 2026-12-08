@@ -276,7 +276,9 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         // own), so this arm is never taken here; it signs as the key pair
         // does (ML-DSA-44 over the message itself).
         #[cfg(feature = "pq")]
-        crate::address::KeyType::Dilithium => keypair.sign_message(&message),
+        crate::address::KeyType::Dilithium | crate::address::KeyType::Uov => {
+            keypair.sign_message(&message)
+        }
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))

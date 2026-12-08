@@ -3,7 +3,8 @@
 //! the ledger takes verifies directly; with the `pq` feature, a 21-byte
 //! account reference is resolved first, through the key a `PQKeySet` carries
 //! or a lookup of `PQPublicKey` entries, and one that cannot be resolved is
-//! recorded, not refused.
+//! recorded, not refused. A key form or a validator reference as a signing
+//! key verifies nothing (`temBAD_SIGNATURE` in `xrpld`).
 
 use super::verify_signing_data;
 use crate::CoreError;
@@ -13,8 +14,9 @@ use crate::CoreError;
 pub(crate) struct Verifier<'a> {
     #[cfg(feature = "pq")]
     lookup: Option<&'a dyn super::pq_key::PqKeyLookup>,
-    /// The key id and the key a publishing `PQKeySet` carries: a reference
-    /// to it is verified with that key, with no lookup (`STTx.cpp:476-477`).
+    /// The key id and the verifying key of the key a publishing `PQKeySet`
+    /// carries: a reference to it is verified with that key, with no lookup
+    /// (`STTx.cpp:476-477`).
     #[cfg(feature = "pq")]
     own: Option<([u8; 20], Vec<u8>)>,
     /// The key ids of the references no key was found for, in order.
@@ -39,9 +41,10 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// A verifier for `tx`: the key it publishes if it is a `PQKeySet` with
-    /// a well-formed `PQPublicKey` (`publishedPqKeyID`, `STTx.cpp:386-396`),
-    /// and `lookup` for any other reference.
+    /// A verifier for `tx`: the key it publishes if it is the active
+    /// profile's key-publishing transaction with a well-formed key form
+    /// (`publishedPqKeyID`, `STTx.cpp:386-396` at `683bd971f0`), and `lookup`
+    /// for any other reference.
     #[cfg(feature = "pq")]
     pub(crate) fn for_transaction(
         tx: &serde_json::Value,
@@ -49,10 +52,8 @@ impl<'a> Verifier<'a> {
     ) -> Self {
         let mut verifier = Self::plain();
         verifier.lookup = lookup;
-        verifier.own = published_key(tx).map(|key| {
-            let id = super::signing::public_key_to_account_id(&key);
-            (id, key)
-        });
+        verifier.own =
+            published_key(tx).and_then(|key| Some((super::pq_key::key_id(&key).ok()?, key)));
         verifier
     }
 
@@ -90,11 +91,24 @@ impl<'a> Verifier<'a> {
                 return Ok(true);
             };
             // The ledger, or whoever answered the lookup, is not trusted: the
-            // key must be one the key id names (STTx.cpp:484-488).
-            return match entry.key_for(&id) {
-                Some(raw) => verify_signing_data(raw, data, signature),
+            // key must be one the key id names (STTx.cpp:484-488), and of
+            // the type the network publishes.
+            let wanted = crate::codec::definitions::Profile::active()
+                .map(crate::codec::definitions::Profile::published_key_type);
+            if wanted != Some(entry.key_type) {
+                return Ok(false);
+            }
+            return match entry.verifying_key_for(&id) {
+                Some(verifying_key) => verify_signing_data(&verifying_key, data, signature),
                 None => Ok(false),
             };
+        }
+        // A key form, or a validator reference, is not a signing key
+        // (`preflightCheckSigningKey`: temBAD_SIGNATURE).
+        #[cfg(feature = "pq")]
+        if super::pq_key::key_form_type(key).is_some() || super::pq_key::is_validator_reference(key)
+        {
+            return Ok(false);
         }
         verify_signing_data(key, data, signature)
     }
@@ -137,13 +151,24 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// The 1312-byte key a `PQKeySet` publishes, if `tx` is one with a
-/// well-formed key form in `PQPublicKey`.
+/// The verifying key of the key `tx` publishes, if `tx` is the active
+/// profile's key-publishing transaction (`PQKeySet`, or `PublicKeySet` on
+/// `xrplf/uov`) with a well-formed key form of the type that profile
+/// publishes: an ML-DSA-44 key's 1312 bytes, or a UOV key form.
 #[cfg(feature = "pq")]
 pub(crate) fn published_key(tx: &serde_json::Value) -> Option<Vec<u8>> {
-    if tx.get("TransactionType").and_then(serde_json::Value::as_str) != Some("PQKeySet") {
+    let profile = crate::codec::definitions::Profile::active()?;
+    let names = profile.key_publishing();
+    if tx
+        .get("TransactionType")
+        .and_then(serde_json::Value::as_str)
+        != Some(names.transaction)
+    {
         return None;
     }
-    let form = hex::decode(tx.get("PQPublicKey")?.as_str()?).ok()?;
-    super::pq_key::key_form_public_key(&form).map(<[u8]>::to_vec)
+    let form = hex::decode(tx.get(names.key_field)?.as_str()?).ok()?;
+    if super::pq_key::key_form_type(&form)? != profile.published_key_type() {
+        return None;
+    }
+    super::pq_key::key_form_verifying_key(&form).map(<[u8]>::to_vec)
 }

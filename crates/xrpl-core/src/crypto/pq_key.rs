@@ -61,6 +61,33 @@
 //! owner deletes an entry, every account that signs with that reference gets
 //! `terNO_PQ_KEY` until someone publishes the key again.
 //!
+//! # UOV
+//!
+//! XRPLF's UOV branches use the same three forms for UOV keys (OV-Ip with a
+//! compressed public key, [`uov`](super::uov)), with type byte [`UOV_IP`]
+//! (`0x01`). AlphaNet runs them (`xrplf/alphanet-uov-falcon` @`8b755aec22`,
+//! `PQPublicKey.{h,cpp}`), and so does the develop-track `xrplf/uov`
+//! @`666fc1d9d2` (`UOVKey.{h,cpp}`). Two rules differ from ML-DSA-44's:
+//!
+//! | | ML-DSA-44 (`xrplf/quantum`) | UOV (AlphaNet, `xrplf/uov`) |
+//! |---|---|---|
+//! | key form | `F0 02` ‖ 1312 bytes (1314) | `F0 01` ‖ 46,591 bytes ([`UOV_KEY_FORM_LEN`], 46,593) |
+//! | key id | RIPEMD-160(SHA-256(the **raw** key)): the key's own account ID | RIPEMD-160(SHA-256(the **key form**)) (`calcAccountID(inlineKey)`, `PQPublicKey.cpp:414-421` at `8b755aec22`; `UOVKey.cpp:315-330` at `666fc1d9d2`) |
+//! | signs as | the raw key, or by reference (optional) | **only** by reference: the key form is never a `SigningPubKey` (`temBAD_SIGNATURE`) |
+//! | validator reference | optional shorthand in proposals and validations | the validator's identity: lists, `[validators]`, NegativeUNL, its manifest's ledger keys |
+//!
+//! The key hash is SHA-512Half of the key form for both (`calcKeyHash`,
+//! `PQPublicKey.cpp:423-427` at `8b755aec22`). A UOV account's address is the
+//! `r…` address of its key id; the account of a UOV validator reference (and
+//! the NodeID of a UOV validator) is RIPEMD-160(SHA-256) of the 33 bytes, as
+//! for any key ([`public_key_to_account_id`]). A UOV key has no base58 form
+//! (`parseBase58<PublicKey>` refuses every UOV form); references are written
+//! as hex.
+//!
+//! A [`Keypair`](super::Keypair) of [`KeyType::Uov`](crate::address::KeyType::Uov)
+//! signs by reference as it is: its public key is the 21-byte reference and
+//! its [`verifying_key`](SigningKey::verifying_key) the key form.
+//!
 //! ```
 //! use xrpl_core::crypto::pq_key::{self, AccountReference};
 //! use xrpl_core::crypto::{sign_transaction, KeyType, Keypair, Seed};
@@ -157,6 +184,38 @@ pub const VALIDATOR_REFERENCE_LEN: usize = 33;
 /// ```
 pub const QUANTUM: &str = "Quantum";
 
+/// The type byte of UOV (OV-Ip, compressed public key) in a key form and in
+/// a `PQPublicKey` entry's `PQPublicKeyType` (`pq::KeyType::UovIp`,
+/// `PQPublicKey.h:80` at `xrplf/alphanet-uov-falcon` `8b755aec22`;
+/// `uov::ParameterSet::UovIp`, `UOVKey.h:58` at `xrplf/uov` `666fc1d9d2`).
+///
+/// ```
+/// assert_eq!(xrpl_core::crypto::pq_key::UOV_IP, 0x01);
+/// ```
+pub const UOV_IP: u8 = 0x01;
+
+/// The length of a UOV key form: `F0`, the type byte `01` and the 46,591-byte
+/// compressed public key. Its length prefix in a transaction is `F1 85 40`.
+///
+/// ```
+/// assert_eq!(xrpl_core::crypto::pq_key::UOV_KEY_FORM_LEN, 46_593);
+/// ```
+pub const UOV_KEY_FORM_LEN: usize = 2 + super::uov::PUBLIC_KEY_LEN;
+
+/// The amendment that lets UOV keys sign, and with them a UOV `PQKeySet` (or
+/// `PublicKeySet`) and UOV validator keys (`featureQuantumUOV`,
+/// `features.macro:18` at `8b755aec22` and at `666fc1d9d2`; `DefaultNo`).
+/// Enabled on AlphaNet.
+///
+/// ```
+/// use xrpl_core::crypto::pq_key::QUANTUM_UOV;
+/// use xrpl_core::hashes::amendment_id;
+///
+/// assert_eq!(amendment_id(QUANTUM_UOV).to_string(),
+///     "B397C96A6B1C48824278F0D850D0A8C28CFDCFB0C6CB1225E29B2853674D542C");
+/// ```
+pub const QUANTUM_UOV: &str = "QuantumUOV";
+
 /// The amendment of `SetManifest` and the `Manifest` ledger entry
 /// (`features.macro:19` at `683bd971f0`; `DefaultNo`).
 ///
@@ -169,9 +228,13 @@ pub const QUANTUM: &str = "Quantum";
 /// ```
 pub const ON_CHAIN_MANIFESTS: &str = "OnChainManifests";
 
-/// The 1314-byte key form of an ML-DSA-44 public key: `F0 02` ‖ the key
-/// (`makeKeyForm`, `PQPublicKey.cpp:77-86`). Only a `PQKeySet`'s
-/// `PQPublicKey` field carries it.
+/// The key form of a post-quantum public key: `F0` ‖ type ‖ the key
+/// (`makeKeyForm`, `PQPublicKey.cpp:77-86` at `683bd971f0`; `makeInlineKey`,
+/// `PQPublicKey.cpp:429-437` at `8b755aec22`). A 1312-byte ML-DSA-44 key
+/// gives the 1314-byte form `F0 02` ‖ key; a 46,591-byte UOV public key the
+/// 46,593-byte form `F0 01` ‖ key. A well-formed key form is returned as it
+/// is. Only a `PQKeySet`'s `PQPublicKey` field (and, for UOV, a manifest)
+/// carries one.
 ///
 /// ```
 /// use xrpl_core::crypto::pq_key;
@@ -182,19 +245,88 @@ pub const ON_CHAIN_MANIFESTS: &str = "OnChainManifests";
 /// assert_eq!(form.len(), 1314);
 /// assert_eq!(form[..2], [0xF0, 0x02]);
 /// assert_eq!(pq_key::key_form_public_key(&form), Some(keys.public_key()));
+/// // A UOV public key.
+/// let uov = pq_key::key_form(&[9u8; 46_591])?;
+/// assert_eq!((uov.len(), uov[0], uov[1]), (46_593, 0xF0, 0x01));
+/// assert_eq!(pq_key::key_form(&uov)?, uov); // already a key form
 /// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidKeyLength`] unless `public_key` is 1312 bytes.
+/// [`CoreError::InvalidKeyLength`] unless `public_key` is 1312 bytes (an
+/// ML-DSA-44 key) or 46,591 (a UOV key), or one of their key forms.
 pub fn key_form(public_key: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let public_key = ml_dsa_44_key(public_key)?;
-    let mut form = Vec::with_capacity(KEY_FORM_LEN);
+    if key_form_type(public_key).is_some() {
+        return Ok(public_key.to_vec());
+    }
+    let key_type = match public_key.len() {
+        PUBLIC_KEY_LEN => ML_DSA_44,
+        super::uov::PUBLIC_KEY_LEN => UOV_IP,
+        got => {
+            return Err(CoreError::InvalidKeyLength {
+                expected: PUBLIC_KEY_LEN,
+                got,
+            })
+        }
+    };
+    let mut form = Vec::with_capacity(2 + public_key.len());
     form.push(KEY_FORM_PREFIX);
-    form.push(ML_DSA_44);
+    form.push(key_type);
     form.extend_from_slice(public_key);
     Ok(form)
+}
+
+/// The type of a well-formed key form: [`ML_DSA_44`] for `F0 02` and 1312
+/// bytes, [`UOV_IP`] for `F0 01` and 46,591 bytes; `None` for anything else
+/// (`inlineKeyType`, `PQPublicKey.cpp:374-382` at `8b755aec22`, which knows
+/// UOV only; `keyFormParameterSet` at `683bd971f0`, which knows ML-DSA-44
+/// only).
+///
+/// ```
+/// use xrpl_core::crypto::pq_key::{key_form_type, ML_DSA_44, UOV_IP};
+///
+/// let mut form = vec![0xF0, 0x01];
+/// form.extend([5u8; 46_591]);
+/// assert_eq!(key_form_type(&form), Some(UOV_IP));
+/// form.pop();
+/// assert_eq!(key_form_type(&form), None); // one byte short
+/// let mut form = vec![0xF0, 0x02];
+/// form.extend([5u8; 1312]);
+/// assert_eq!(key_form_type(&form), Some(ML_DSA_44));
+/// ```
+#[must_use]
+pub fn key_form_type(key_form: &[u8]) -> Option<u8> {
+    match key_form {
+        [KEY_FORM_PREFIX, ML_DSA_44, key @ ..] if key.len() == PUBLIC_KEY_LEN => Some(ML_DSA_44),
+        [KEY_FORM_PREFIX, UOV_IP, key @ ..] if key.len() == super::uov::PUBLIC_KEY_LEN => {
+            Some(UOV_IP)
+        }
+        _ => None,
+    }
+}
+
+/// The key that verifies signatures by the key a well-formed key form
+/// holds, as the SDK's verification takes it: an ML-DSA-44 key form's 1312
+/// raw bytes, or a UOV key form itself (a UOV key verifies only as its key
+/// form; see `verify_signing_data`). `None` for anything that is not a key
+/// form.
+///
+/// ```
+/// use xrpl_core::crypto::pq_key::{key_form, key_form_verifying_key};
+///
+/// let ml_dsa = key_form(&[3u8; 1312])?;
+/// assert_eq!(key_form_verifying_key(&ml_dsa), Some(&[3u8; 1312][..]));
+/// let uov = key_form(&[3u8; 46_591])?;
+/// assert_eq!(key_form_verifying_key(&uov), Some(&uov[..]));
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[must_use]
+pub fn key_form_verifying_key(key_form: &[u8]) -> Option<&[u8]> {
+    match key_form_type(key_form)? {
+        ML_DSA_44 => key_form.get(2..),
+        _ => Some(key_form),
+    }
 }
 
 /// The 1312-byte public key of a well-formed key form: `F0`, the type byte
@@ -221,26 +353,44 @@ pub fn key_form_public_key(key_form: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// The key id of an ML-DSA-44 public key: RIPEMD-160(SHA-256(the 1312
-/// bytes)), without the key form's prefix (`calcKeyID`,
-/// `PQPublicKey.cpp:66-75`). It is the account ID of an account whose master
-/// key is that key, and the `PQPublicKey` entry of the key is keyed by it
+/// The key id of a post-quantum public key, by its algorithm's rule:
+///
+/// - ML-DSA-44 (a 1312-byte key, or its 1314-byte key form): RIPEMD-160(SHA-256(the
+///   1312 bytes)), without the key form's prefix (`calcKeyID`,
+///   `PQPublicKey.cpp:66-75` at `683bd971f0`): the account ID of an account
+///   whose master key is that key.
+/// - UOV (a 46,591-byte key, or its 46,593-byte key form): RIPEMD-160(SHA-256(the
+///   **key form**)), prefix included (`calcAccountID(inlineKey)`,
+///   `PQPublicKey.cpp:414-421` at `8b755aec22`; `calcKeyID`,
+///   `UOVKey.cpp:315-330` at `666fc1d9d2`).
+///
+/// The `PQPublicKey` entry of the key is keyed by it
 /// ([`keylet::pq_public_key`](crate::hashes::keylet::pq_public_key)).
 ///
 /// ```
 /// use xrpl_core::crypto::pq_key;
 /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
+/// use xrpl_core::crypto::signing::public_key_to_account_id;
 ///
 /// let keys = Keypair::from_seed(&Seed::from_bytes([7; 16], KeyType::Dilithium))?;
 /// assert_eq!(pq_key::key_id(keys.public_key())?, *keys.account_id().as_bytes());
+/// // A UOV key id hashes the key form, F0 01 included.
+/// let form = pq_key::key_form(&[1u8; 46_591])?;
+/// assert_eq!(pq_key::key_id(&form)?, public_key_to_account_id(&form));
+/// assert_eq!(pq_key::key_id(&form[2..])?, public_key_to_account_id(&form));
 /// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidKeyLength`] unless `public_key` is 1312 bytes.
+/// [`CoreError::InvalidKeyLength`] unless `public_key` is an ML-DSA-44 or a
+/// UOV public key or key form.
 pub fn key_id(public_key: &[u8]) -> Result<[u8; 20], CoreError> {
-    Ok(public_key_to_account_id(ml_dsa_44_key(public_key)?))
+    let form = key_form(public_key)?;
+    Ok(match key_form_type(&form) {
+        Some(ML_DSA_44) => public_key_to_account_id(form.get(2..).unwrap_or_default()),
+        _ => public_key_to_account_id(&form),
+    })
 }
 
 /// The 21-byte account reference to the key whose key id is `key_id`:
@@ -284,11 +434,13 @@ pub fn account_reference_key_id(reference: &[u8]) -> Option<[u8; 20]> {
     }
 }
 
-/// The 33-byte validator reference to an ML-DSA-44 key: `F2` ‖
-/// SHA-512Half(its 1314-byte key form) (`makeValidatorReference`,
-/// `PQPublicKey.cpp:98-107`). A validator writes it in place of its signing
-/// key in proposals and validations once its manifest is on the ledger
-/// (`OnChainManifests.cpp:61-87`); a transaction never carries one.
+/// The 33-byte validator reference to a post-quantum key: `F2` ‖
+/// SHA-512Half(its key form) (`makeValidatorReference`,
+/// `PQPublicKey.cpp:98-107` at `683bd971f0`; the same at `8b755aec22`,
+/// `PQPublicKey.h:255-258`). An ML-DSA-44 validator may write it in place of
+/// its signing key in proposals and validations once its manifest is on the
+/// ledger (`OnChainManifests.cpp:61-87` at `683bd971f0`); a UOV validator
+/// is always named by it. A transaction never carries one.
 ///
 /// ```
 /// use xrpl_core::crypto::{pq_key, sha512_half};
@@ -303,7 +455,7 @@ pub fn account_reference_key_id(reference: &[u8]) -> Option<[u8; 20]> {
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidKeyLength`] unless `public_key` is 1312 bytes.
+/// As [`key_form`].
 pub fn validator_reference(public_key: &[u8]) -> Result<[u8; VALIDATOR_REFERENCE_LEN], CoreError> {
     let hash = sha512_half(&key_form(public_key)?);
     let mut reference = [VALIDATOR_REFERENCE_PREFIX; VALIDATOR_REFERENCE_LEN];
@@ -392,8 +544,22 @@ impl PqPublicKeyEntry {
         }
     }
 
+    /// The entry of a UOV key (type [`UOV_IP`]): the 46,591-byte public key,
+    /// without the key form's prefix, as `PQPublicKeyData` holds it
+    /// (`ledger_entries.macro:661` at `8b755aec22`).
+    #[must_use]
+    pub fn uov(key: Vec<u8>) -> Self {
+        Self {
+            key_type: UOV_IP,
+            key,
+        }
+    }
+
     /// The entry from `xrpld`'s JSON of a `PQPublicKey` ledger entry (the
-    /// `node` of `ledger_entry`): its `PQPublicKeyType` and `PQPublicKeyData`.
+    /// `node` of `ledger_entry`): its `PQPublicKeyType` and `PQPublicKeyData`;
+    /// or of the same entry under `xrplf/uov`'s names (`PublishedKey`, with
+    /// `PublicKeyType` and `PublicKeyData`; `ledger_entries.macro:673-680`
+    /// at `666fc1d9d2`).
     ///
     /// ```
     /// use xrpl_core::crypto::pq_key::PqPublicKeyEntry;
@@ -413,19 +579,27 @@ impl PqPublicKeyEntry {
     #[cfg(feature = "std")]
     pub fn from_json(node: &serde_json::Value) -> Result<Self, CoreError> {
         let invalid = |m: &str| CoreError::ValidationError(format!("PQPublicKey entry: {m}"));
-        if node.get("LedgerEntryType").and_then(serde_json::Value::as_str) != Some("PQPublicKey")
+        let (type_field, data_field) = match node
+            .get("LedgerEntryType")
+            .and_then(serde_json::Value::as_str)
         {
-            return Err(invalid("LedgerEntryType is not PQPublicKey"));
-        }
+            Some("PQPublicKey") => ("PQPublicKeyType", "PQPublicKeyData"),
+            Some("PublishedKey") => ("PublicKeyType", "PublicKeyData"),
+            _ => {
+                return Err(invalid(
+                    "LedgerEntryType is not PQPublicKey (nor PublishedKey)",
+                ))
+            }
+        };
         let key_type = node
-            .get("PQPublicKeyType")
+            .get(type_field)
             .and_then(serde_json::Value::as_u64)
             .and_then(|t| u8::try_from(t).ok())
-            .ok_or_else(|| invalid("no PQPublicKeyType that fits a byte"))?;
+            .ok_or_else(|| invalid("no key type that fits a byte"))?;
         let data = node
-            .get("PQPublicKeyData")
+            .get(data_field)
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| invalid("no PQPublicKeyData"))?;
+            .ok_or_else(|| invalid("no key data"))?;
         let key = hex::decode(data).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
         Ok(Self { key_type, key })
     }
@@ -435,12 +609,47 @@ impl PqPublicKeyEntry {
     /// (`STTx.cpp:484-488`). `xrpld` checks this because whoever answered
     /// the lookup is not trusted; a signature by reference to an entry that
     /// fails it is invalid.
+    ///
+    /// This answers for ML-DSA-44 entries only, as it always did; a UOV
+    /// entry gives `None` here ([`verifying_key_for`](Self::verifying_key_for)
+    /// answers for both).
     #[must_use]
     pub fn key_for(&self, key_id: &[u8; 20]) -> Option<&[u8]> {
         (self.key_type == ML_DSA_44
             && self.key.len() == PUBLIC_KEY_LEN
             && public_key_to_account_id(&self.key) == *key_id)
             .then_some(self.key.as_slice())
+    }
+
+    /// The key that verifies signatures by reference to `key_id`, if this
+    /// entry is the one `key_id` names: for type [`ML_DSA_44`], its 1312
+    /// bytes, as [`key_for`](Self::key_for); for type [`UOV_IP`], its
+    /// key form `F0 01` ‖ the 46,591 bytes, whose [`key_id`] must be
+    /// `key_id` (`STTx.cpp:484-487` at the 12-05 `xrplf/uov` pin: "PQ key
+    /// reference does not match key"). Whoever answered the lookup is not
+    /// trusted; an entry that fails this makes the signature invalid.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::pq_key::{key_form, key_id, PqPublicKeyEntry};
+    ///
+    /// let key = vec![8u8; 46_591];
+    /// let entry = PqPublicKeyEntry::uov(key.clone());
+    /// let form = key_form(&key)?;
+    /// assert_eq!(entry.verifying_key_for(&key_id(&form)?), Some(form));
+    /// assert_eq!(entry.verifying_key_for(&[0; 20]), None);
+    /// assert_eq!(entry.key_for(&key_id(&key)?), None); // key_for is ML-DSA-44 only
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn verifying_key_for(&self, key_id: &[u8; 20]) -> Option<Vec<u8>> {
+        match self.key_type {
+            ML_DSA_44 => self.key_for(key_id).map(<[u8]>::to_vec),
+            UOV_IP if self.key.len() == super::uov::PUBLIC_KEY_LEN => {
+                let form = key_form(&self.key).ok()?;
+                (public_key_to_account_id(&form) == *key_id).then_some(form)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -467,8 +676,9 @@ impl<F: Fn(&[u8; 20]) -> Option<PqPublicKeyEntry>> PqKeyLookup for F {
     }
 }
 
-/// ML-DSA-44 keys you hold, as a [`PqKeyLookup`]: each answers for its own
-/// key id, as its `PQPublicKey` entry would.
+/// Post-quantum keys you hold, as a [`PqKeyLookup`]: each answers for its
+/// own key id, as its `PQPublicKey` entry would. ML-DSA-44 keys (1312 bytes)
+/// and UOV keys (46,591 bytes, or their 46,593-byte key forms).
 ///
 /// ```
 /// use xrpl_core::crypto::pq_key::{key_id, PqKeyLookup, PqKeys};
@@ -481,16 +691,36 @@ impl<F: Fn(&[u8; 20]) -> Option<PqPublicKeyEntry>> PqKeyLookup for F {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct PqKeys {
-    keys: Vec<([u8; 20], Vec<u8>)>,
+    keys: Vec<([u8; 20], PqPublicKeyEntry)>,
 }
 
 impl PqKeys {
-    /// The 1312-byte keys in `keys`; a key of another length is left out.
+    /// The keys in `keys`: 1312-byte ML-DSA-44 keys, and UOV keys (46,591
+    /// bytes) or UOV key forms (46,593); anything else is left out.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::pq_key::{key_form, key_id, PqKeyLookup, PqKeys, UOV_IP};
+    ///
+    /// let uov = vec![2u8; 46_591];
+    /// let keys = PqKeys::new([key_form(&uov)?]);
+    /// let entry = keys.pq_public_key(&key_id(&uov)?).expect("held");
+    /// assert_eq!((entry.key_type, entry.key), (UOV_IP, uov));
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
     pub fn new(keys: impl IntoIterator<Item = Vec<u8>>) -> Self {
         Self {
             keys: keys
                 .into_iter()
-                .filter_map(|key| Some((key_id(&key).ok()?, key)))
+                .filter_map(|key| {
+                    let form = key_form(&key).ok()?;
+                    let id = key_id(&form).ok()?;
+                    let raw = form.get(2..)?.to_vec();
+                    let entry = match key_form_type(&form)? {
+                        ML_DSA_44 => PqPublicKeyEntry::ml_dsa_44(raw),
+                        _ => PqPublicKeyEntry::uov(raw),
+                    };
+                    Some((id, entry))
+                })
                 .collect(),
         }
     }
@@ -501,19 +731,7 @@ impl PqKeyLookup for PqKeys {
         self.keys
             .iter()
             .find(|(id, _)| id == key_id)
-            .map(|(_, key)| PqPublicKeyEntry::ml_dsa_44(key.clone()))
-    }
-}
-
-/// `public_key` if it is 1312 bytes (an ML-DSA-44 key).
-fn ml_dsa_44_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
-    if public_key.len() == PUBLIC_KEY_LEN {
-        Ok(public_key)
-    } else {
-        Err(CoreError::InvalidKeyLength {
-            expected: PUBLIC_KEY_LEN,
-            got: public_key.len(),
-        })
+            .map(|(_, entry)| entry.clone())
     }
 }
 
@@ -557,7 +775,9 @@ pub struct AccountReference<K> {
 }
 
 impl<K: SigningKey> AccountReference<K> {
-    /// `key`, signing by the reference to its own public key.
+    /// `key`, signing by the reference to its own public key. A key that
+    /// already signs by reference (a UOV [`Keypair`](super::Keypair), whose
+    /// public key is the reference) keeps its reference.
     ///
     /// ```
     /// use xrpl_core::crypto::pq_key::AccountReference;
@@ -574,9 +794,20 @@ impl<K: SigningKey> AccountReference<K> {
     /// # Errors
     ///
     /// [`CoreError::InvalidKeyLength`] unless `key`'s public key is 1312
-    /// bytes (ML-DSA-44).
+    /// bytes (ML-DSA-44), or an account reference whose key's verifying key
+    /// (a UOV key form) has that key id.
     pub fn new(key: K) -> Result<Self, CoreError> {
-        let id = key_id(key.public_key())?;
+        let id = match account_reference_key_id(key.public_key()) {
+            Some(id) if key_id(key.verifying_key()).ok() == Some(id) => id,
+            Some(_) => {
+                return Err(CoreError::ValidationError(
+                    "the key's public key is an account reference that does not name its \
+                     verifying key"
+                        .into(),
+                ))
+            }
+            None => key_id(key.public_key())?,
+        };
         Ok(Self {
             key,
             reference: account_reference(&id),
@@ -616,7 +847,7 @@ impl<K: SigningKey> SigningKey for AccountReference<K> {
     }
 
     fn verifying_key(&self) -> &[u8] {
-        self.key.public_key()
+        self.key.verifying_key()
     }
 }
 

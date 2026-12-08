@@ -58,7 +58,16 @@ impl AccountId {
     /// assert_eq!(account.to_address(), "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1");
     /// # Ok::<(), xrpl_core::CoreError>(())
     /// ```
+    ///
+    /// With the `pq` feature, a 21-byte account reference (`F1` ‖ key id)
+    /// names the account of the key id it carries, as `xrpld`'s
+    /// `calcAccountID` reads one (`AccountID.cpp:154-155` at the 12-05
+    /// `xrplf/uov` pin): that is how a UOV key's account ID is written.
     pub fn from_public_key(public_key: &[u8]) -> Self {
+        #[cfg(feature = "pq")]
+        if let Some(id) = crate::crypto::pq_key::account_reference_key_id(public_key) {
+            return Self(id);
+        }
         Self(crate::crypto::signing::public_key_to_account_id(public_key))
     }
 

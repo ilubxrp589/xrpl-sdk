@@ -271,6 +271,10 @@ impl SigningKey for Keypair {
     fn sign_signing_data(&self, data: &[u8]) -> Result<Vec<u8>, CoreError> {
         Keypair::sign_signing_data(self, data)
     }
+
+    fn verifying_key(&self) -> &[u8] {
+        Keypair::verifying_key(self)
+    }
 }
 
 /// The key's public key, if it is one the XRP Ledger takes as a
@@ -304,10 +308,21 @@ fn checked_keys<'a>(
     let public_key = checked_public_key(public_key)?;
     #[cfg(feature = "pq")]
     if let Some(id) = super::pq_key::account_reference_key_id(public_key) {
-        if super::pq_key::key_id(verifying_key).ok() != Some(id) {
+        let names_it = match super::pq_key::key_form_type(verifying_key) {
+            // A UOV key verifies as its key form, whose key id hashes it.
+            Some(super::pq_key::UOV_IP) => super::pq_key::key_id(verifying_key).ok() == Some(id),
+            // An ML-DSA-44 key verifies as its 1312 raw bytes.
+            Some(_) => false,
+            None => {
+                verifying_key.len() == super::dilithium::PUBLIC_KEY_LEN
+                    && super::pq_key::key_id(verifying_key).ok() == Some(id)
+            }
+        };
+        if !names_it {
             return Err(CoreError::SigningKeyFailed(
                 "its public key is an account reference (F1 and a key id), but its verifying \
-                 key is not the 1312-byte ML-DSA-44 key whose key id the reference carries"
+                 key is not the key whose key id the reference carries (a 1312-byte ML-DSA-44 \
+                 key, or a UOV key form F0 01 and 46,591 bytes)"
                     .into(),
             ));
         }
