@@ -90,6 +90,9 @@
 //!                                            BatchSigners (UOV by reference), then the outer signature
 //! ... -- uov-manifest <master seed> <master key type> <signing seed> <sequence>
 //!                                            a validator manifest with a UOV signing key
+//! ... -- uov-validator-token <master seed> <master key type> <signing seed> <sequence>
+//!                                            an xrpld [validator_token] with a UOV signing
+//!                                            key ([validator_ephemeral_key_type] uov)
 //! ... -- uov-revoke   <master seed> <master key type>
 //! ... -- uov-envelope <manifest hex> <fee drops>   the canonical SetManifest envelope
 //! ... -- uov-manifest-entry '<Manifest node json>' the manifest rebuilt from a ledger copy
@@ -135,6 +138,32 @@
 //!                                            the blob with its TxnSignature broken that way
 //! ```
 //!
+//! `falcon-validator-token`, `falcon-manifest` and `falcon-revoke` carry no
+//! transaction, so nothing tells them the network: they report each
+//! `Manifest` entry index (`master_entry_index`, `signing_entry_index`) under
+//! develop's numbering (keylet space `'M'`) unless a numbering option below
+//! names AlphaNet's, which puts the entries in space `'&'`. Each answer says
+//! which (`"numbering"`).
+//!
+//! **Numbering options** (anywhere on the command line, before or after the
+//! command; without them nothing changes):
+//!
+//! ```text
+//! --network-id 24100                 AlphaNet itself: AlphaNet's numbering, bound to 24100
+//! --profile alphanet                 the same
+//! --profile alphanet --network-id N  a network that runs AlphaNet's code under its own ID
+//!                                    (a private network of xrpld built from
+//!                                    xrplf/alphanet-uov-falcon, e.g. 24199): AlphaNet's
+//!                                    numbering, every transaction carrying NetworkID N
+//! --profile develop                  develop's numbering (the default)
+//! ```
+//!
+//! With AlphaNet's numbering chosen, every command runs under it: the
+//! `uov-*` commands bound to N instead of 24100, the `falcon-*` commands
+//! whatever their transaction's `NetworkID`, and the others too. A
+//! `--network-id` other than 24100 needs `--profile alphanet`: an ID alone
+//! names no numbering.
+//!
 //! Falcon signing is randomized: each signature draws a 40-byte nonce and
 //! then a 48-byte sampler seed from the operating system. For a reproducible
 //! run, put `--random <hex>` right after the command: every Falcon signature
@@ -163,6 +192,62 @@ use xrpl_core::manifest;
 use xrpl_core::transaction::{batch, cost, pq_key_set};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+thread_local! {
+    /// The numbering the options chose for this run (None: each command's
+    /// own default). Per thread, so the tests can run side by side.
+    static CHOSEN: std::cell::RefCell<Option<Definitions>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The AlphaNet numbering the options chose (`--profile alphanet`,
+/// `--network-id 24100`), bound to its network; None without them.
+fn chosen() -> Option<Definitions> {
+    CHOSEN.with(|c| c.borrow().clone())
+}
+
+/// `args` without the numbering options, and the numbering they choose.
+fn numbering_options(args: &[String]) -> Result<(Vec<String>, Option<Definitions>)> {
+    let (mut rest, mut profile, mut network) = (Vec::new(), None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--profile" => {
+                profile = Some(
+                    it.next()
+                        .ok_or("--profile needs alphanet or develop")?
+                        .clone(),
+                )
+            }
+            "--network-id" => {
+                let id: u32 = it.next().ok_or("--network-id needs a number")?.parse()?;
+                network = Some(id);
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let alphanet = match profile.as_deref() {
+        Some("alphanet") => true,
+        Some("develop") => false,
+        Some(other) => return Err(format!("--profile is alphanet or develop, got {other}").into()),
+        None => network == Some(ALPHANET_NETWORK_ID),
+    };
+    let chosen = match (alphanet, network) {
+        (false, Some(id)) if id != ALPHANET_NETWORK_ID && profile.is_none() => {
+            return Err(format!(
+                "--network-id {id} names no numbering: add --profile alphanet for a network that \
+                 runs AlphaNet's code (or --profile develop)"
+            )
+            .into())
+        }
+        (false, Some(ALPHANET_NETWORK_ID)) => {
+            return Err("--profile develop with AlphaNet's --network-id 24100".into())
+        }
+        (false, _) => None,
+        (true, None | Some(ALPHANET_NETWORK_ID)) => Some(Definitions::alphanet().clone()),
+        (true, Some(id)) => Some(Definitions::alphanet().clone().for_network(id)),
+    };
+    Ok((rest, chosen))
+}
 
 fn keys_json(seed: &Seed) -> Result<Value> {
     let keys = Keypair::from_seed(seed)?;
@@ -695,6 +780,49 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
             let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
             manifest_json(&manifest::sign_manifest(&master, &signing, sequence, None)?)
         }
+        "uov-validator-token" => {
+            // xrpld reads [validator_token] as base64 of {"manifest": base64,
+            // "validation_secret_key": hex} (Manifest.cpp:398-438 at 8b755aec22). With
+            // [validator_ephemeral_key_type] uov the secret is the 32-byte UOV seed,
+            // SHA-512Half of the family seed's 16 bytes (seedFromFamilySeed,
+            // PQPublicKey.cpp:609-613), and xrpld checks that it makes the manifest's
+            // signing key (ValidatorKeys.cpp:109-158). The lab built these tokens by
+            // hand from `uov-manifest` on 8 December (privnet/uov_keys.py); xrpld took them.
+            let master = typed_keys(
+                &arg(args, 2, "master seed")?,
+                &arg(args, 3, "master key type")?,
+            )?;
+            let signing = uov_keys(&arg(args, 4, "signing seed")?)?;
+            let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
+            let bytes = manifest::sign_manifest(&master, &signing, sequence, None)?;
+            let token = json!({
+                "manifest": base64(&bytes),
+                "validation_secret_key": hex::encode_upper(signing.private_key()),
+            });
+            // How [validators] names the master: a UOV master by its 66-hex F2 reference
+            // (UOV has no base58 form), any other by its node-public token.
+            let validators_entry = if master.key_type() == KeyType::Uov {
+                json!(hex::encode_upper(manifest::manifest_key_name(
+                    master.verifying_key()
+                )))
+            } else {
+                json!(encode_key_token(KeyToken::NodePublic, master.public_key())?.as_str())
+            };
+            Ok(merged(
+                manifest_json(&bytes)?,
+                &json!({
+                    "validator_token": base64(token.to_string().as_bytes()),
+                    "validator_ephemeral_key_type": "uov",
+                    "validators_entry": validators_entry,
+                    "master_key_type": format!("{:?}", master.key_type()).to_lowercase(),
+                    "signing_validator_reference": hex::encode_upper(
+                        pq_key::validator_reference(signing.verifying_key())?
+                    ),
+                    "validation_secret_key_len": signing.private_key().len(),
+                    "validation_secret_key_sha256": sha256_hex(signing.private_key()),
+                }),
+            ))
+        }
         "uov-revoke" => {
             let master = typed_keys(
                 &arg(args, 2, "master seed")?,
@@ -715,7 +843,10 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
                 "Fee": fee.to_string(),
                 "SigningPubKey": "",
                 "TxnSignature": "",
-                "NetworkID": xrpl_core::codec::definitions::ALPHANET_NETWORK_ID,
+                // AlphaNet's, or the network the numbering options name.
+                "NetworkID": chosen()
+                    .and_then(|d| d.network_id())
+                    .unwrap_or(xrpl_core::codec::definitions::ALPHANET_NETWORK_ID),
                 "Manifest": manifest::decode_manifest(&bytes)?,
             });
             let blob = encode_transaction_json(&tx)?;
@@ -800,7 +931,7 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
         other => Err(format!(
             "unknown command {other}: uov-keygen | uov-derive | uov-sign | uov-msign | \
              uov-pqkeyset-a | uov-pqkeyset-b | uov-pqdelete | uov-fee | uov-verify | \
-             uov-forge-ref | uov-batch | uov-manifest | uov-revoke | uov-envelope | \
+             uov-forge-ref | uov-batch | uov-manifest | uov-validator-token | uov-revoke | uov-envelope | \
              uov-manifest-entry | uov-defs | uov-ledger-verify"
         )
         .into()),
@@ -924,18 +1055,33 @@ mod falcon_mode {
         typed_keys(seed, "falcon")
     }
 
-    /// The numbering a transaction's `NetworkID` asks for: AlphaNet's for
-    /// 24100, develop's otherwise.
-    fn numbering(tx: &Value) -> (&'static Definitions, &'static str) {
+    /// The numbering a transaction's `NetworkID` asks for: the one the
+    /// numbering options chose, else AlphaNet's for 24100 and develop's
+    /// otherwise. A command without a transaction passes `{}`.
+    fn numbering(tx: &Value) -> (Definitions, &'static str) {
+        if let Some(chosen) = super::chosen() {
+            return (chosen, "alphanet");
+        }
         let id = tx.get("NetworkID").and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         });
         if id == Some(u64::from(ALPHANET_NETWORK_ID)) {
-            (Definitions::alphanet(), "alphanet")
+            (Definitions::alphanet().clone(), "alphanet")
         } else {
-            (Definitions::develop(), "develop")
+            (Definitions::develop().clone(), "develop")
         }
+    }
+
+    /// A blob decoded under the chosen numbering, else develop's, then AlphaNet's
+    /// (a blob for AlphaNet, NetworkID 24100, decodes only under its numbering).
+    fn decode_any(blob: &[u8]) -> Result<Value> {
+        if let Some(chosen) = super::chosen() {
+            return Ok(chosen.decode(blob)?);
+        }
+        Ok(Definitions::develop()
+            .decode(blob)
+            .or_else(|_| Definitions::alphanet().decode(blob))?)
     }
 
     /// Run `f` under the numbering `tx` asks for, and say which.
@@ -1238,18 +1384,22 @@ mod falcon_mode {
                     "validation_secret_key": hex::encode_upper(signing.private_key()),
                 });
                 let master_name = manifest::manifest_key_name(master.verifying_key());
-                Ok(json!({
-                    "validator_token": base64(token.to_string().as_bytes()),
-                    "validator_key_type": "falcon",
-                    "manifest": hex::encode_upper(&bytes),
-                    "manifest_len": bytes.len(),
-                    "verify": manifest::verify_manifest(&bytes)?,
-                    "sequence": sequence,
-                    "master": public_json(&master)?,
-                    "signing": public_json(&signing)?,
-                    "master_entry_index": keylet::manifest(&master_name).to_string(),
-                    "signing_entry_index": keylet::manifest(signing.public_key()).to_string(),
-                }))
+                // The entry indexes under the numbering chosen (no transaction names a
+                // network here): 'M' on develop's, '&' on AlphaNet's.
+                in_numbering(&json!({}), || {
+                    Ok(json!({
+                        "validator_token": base64(token.to_string().as_bytes()),
+                        "validator_key_type": "falcon",
+                        "manifest": hex::encode_upper(&bytes),
+                        "manifest_len": bytes.len(),
+                        "verify": manifest::verify_manifest(&bytes)?,
+                        "sequence": sequence,
+                        "master": public_json(&master)?,
+                        "signing": public_json(&signing)?,
+                        "master_entry_index": keylet::manifest(&master_name).to_string(),
+                        "signing_entry_index": keylet::manifest(signing.public_key()).to_string(),
+                    }))
+                })
             }
             "falcon-manifest" => {
                 let master = typed_keys(
@@ -1259,26 +1409,25 @@ mod falcon_mode {
                 let signing = falcon_keys(&arg(args, 4, "signing seed")?)?;
                 let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
                 let domain = args.get(6).map(|_| arg(args, 6, "domain")).transpose()?;
-                manifest_json(&manifest::sign_manifest(
+                let bytes = manifest::sign_manifest(
                     &Signer::new(&master, stream),
                     &Signer::new(&signing, stream),
                     sequence,
                     domain.as_deref(),
-                )?)
+                )?;
+                in_numbering(&json!({}), || manifest_json(&bytes))
             }
             "falcon-revoke" => {
                 let master = typed_keys(
                     &arg(args, 2, "master seed")?,
                     &arg(args, 3, "master key type")?,
                 )?;
-                manifest_json(&manifest::revoke_master_key(&Signer::new(&master, stream))?)
+                let bytes = manifest::revoke_master_key(&Signer::new(&master, stream))?;
+                in_numbering(&json!({}), || manifest_json(&bytes))
             }
             "falcon-verify" => {
                 let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
-                // A blob for AlphaNet (NetworkID 24100) decodes only under its numbering.
-                let tx = Definitions::develop()
-                    .decode(&blob)
-                    .or_else(|_| Definitions::alphanet().decode(&blob))?;
+                let tx = decode_any(&blob)?;
                 in_numbering(&tx, || {
                     let key_len = hex_len(&tx, "SigningPubKey");
                     let check = verify_transaction_with_keys(&tx, &PqKeys::default())?;
@@ -1301,9 +1450,7 @@ mod falcon_mode {
             "falcon-forge" => {
                 let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
                 let kind = arg(args, 3, "forgery")?;
-                let tx = Definitions::develop()
-                    .decode(&blob)
-                    .or_else(|_| Definitions::alphanet().decode(&blob))?;
+                let tx = decode_any(&blob)?;
                 in_numbering(&tx.clone(), || forged(tx, &kind))
             }
             other => Err(format!(
@@ -1341,16 +1488,33 @@ fn is_alphanet(tx: &Value) -> bool {
     id == Some(u64::from(ALPHANET_NETWORK_ID))
 }
 
+/// One command line: the numbering options taken out, then the command.
 fn run(args: &[String]) -> Result<Value> {
+    let (args, chosen) = numbering_options(args)?;
+    CHOSEN.with(|c| *c.borrow_mut() = chosen);
+    let out = run_command(&args);
+    CHOSEN.with(|c| *c.borrow_mut() = None);
+    out
+}
+
+fn run_command(args: &[String]) -> Result<Value> {
     let cmd = arg(args, 1, "command")?;
+    let chosen = chosen();
     if cmd.starts_with("uov-") {
-        return Definitions::alphanet().scope(|| run_uov(&cmd, args));
+        return match &chosen {
+            Some(defs) => defs.scope(|| run_uov(&cmd, args)),
+            None => Definitions::alphanet().scope(|| run_uov(&cmd, args)),
+        };
     }
     if cmd.starts_with("falcon-") {
         #[cfg(feature = "falcon")]
         return falcon_mode::run(&cmd, args);
         #[cfg(not(feature = "falcon"))]
         return Err(format!("{cmd}: the Falcon commands need --features falcon").into());
+    }
+    // AlphaNet's numbering chosen by the options: every other command runs under it.
+    if let Some(defs) = &chosen {
+        return defs.scope(|| run_develop(&cmd, args));
     }
     // The drill commands and `sign`/`msign` encode a transaction with AlphaNet's
     // NetworkID under AlphaNet's numbering (develop's refuses it:
@@ -1709,6 +1873,325 @@ fn main() {
         Err(e) => {
             println!("{}", json!({ "error": e.to_string() }));
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    //! `cargo test -p halcyon-xrpl-core --features pq[,falcon] --example pq_referee`
+    use super::{run, Result};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256, Sha512};
+    use xrpl_core::codec::definitions::{Definitions, Profile};
+    use xrpl_core::crypto::{KeyType, Seed};
+    use xrpl_core::hashes::keylet;
+
+    /// One command line, as `main` would run it.
+    fn call(args: &[&str]) -> Result<Value> {
+        let mut argv = vec!["pq_referee".to_owned()];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        run(&argv)
+    }
+
+    fn ok(args: &[&str]) -> Value {
+        call(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    fn text(v: &Value, field: &str) -> String {
+        v[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {field} in {v}"))
+            .to_owned()
+    }
+
+    /// Standard base64 with padding, as xrpld's `base64Decode` reads a token.
+    fn unbase64(s: &str) -> Vec<u8> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        assert_eq!(s.len() % 4, 0, "padded to whole quanta");
+        let mut out = Vec::new();
+        for quantum in s.as_bytes().chunks(4) {
+            let mut n = 0u32;
+            let mut pad = 0;
+            for &c in quantum {
+                n <<= 6;
+                if c == b'=' {
+                    pad += 1;
+                } else {
+                    assert_eq!(pad, 0, "padding only at the end");
+                    n |= u32::try_from(ALPHABET.iter().position(|&a| a == c).expect("base64"))
+                        .expect("six bits");
+                }
+            }
+            let bytes = n.to_be_bytes();
+            out.extend_from_slice(&bytes[1..4 - pad]);
+        }
+        out
+    }
+
+    #[test]
+    fn uov_validator_token_is_the_token_xrpld_reads() {
+        let signing_seed = text(&ok(&["uov-keygen"]), "seed");
+        let signing = ok(&["uov-derive", &signing_seed]);
+        // The secret is the 32-byte UOV seed: SHA-512Half of the family seed's 16 bytes, derived here
+        // independently, as the lab's uov_keys.py derived it for the tokens xrpld took on 8 December.
+        let entropy = Seed::from_base58_with_type(&signing_seed, KeyType::Uov).expect("seed");
+        assert_eq!(entropy.as_bytes().len(), 16);
+        let secret = Sha512::digest(entropy.as_bytes())[..32].to_vec();
+        assert_eq!(
+            hex::encode_upper(Sha256::digest(&secret)),
+            text(&signing, "private_key_sha256")
+        );
+
+        let uov_master_seed = text(&ok(&["uov-keygen"]), "seed");
+        let uov_master = ok(&["uov-derive", &uov_master_seed]);
+        let classic_master_seed = text(&ok(&["uov-keygen"]), "seed");
+        let classic_master = ok(&["keys-as", &classic_master_seed, "ed25519"]);
+        for (master_seed, master_type, entry) in [
+            (
+                &uov_master_seed,
+                "uov",
+                text(&uov_master, "validator_reference"),
+            ),
+            (
+                &classic_master_seed,
+                "ed25519",
+                text(&classic_master, "node_public"),
+            ),
+        ] {
+            let t = ok(&[
+                "uov-validator-token",
+                master_seed,
+                master_type,
+                &signing_seed,
+                "1",
+            ]);
+            assert_eq!(
+                t["verify"],
+                json!(true),
+                "{master_type}: both signatures verify"
+            );
+            assert_eq!(t["validator_ephemeral_key_type"], "uov");
+            assert_eq!(t["sequence"], json!(1));
+            assert_eq!(
+                text(&t, "validators_entry"),
+                entry,
+                "{master_type}: how [validators] names it"
+            );
+            assert_eq!(
+                text(&t, "signing_key_name"),
+                text(&signing, "validator_reference")
+            );
+            assert_eq!(
+                text(&t, "signing_validator_reference"),
+                text(&signing, "validator_reference")
+            );
+            assert_eq!(t["validation_secret_key_len"], json!(32));
+
+            // The token: base64 of {"manifest": base64, "validation_secret_key": hex}, nothing else.
+            let token: Value = serde_json::from_slice(&unbase64(&text(&t, "validator_token")))
+                .expect("JSON inside");
+            let obj = token.as_object().expect("an object");
+            assert_eq!(obj.len(), 2, "{token}");
+            assert_eq!(
+                hex::encode_upper(unbase64(&text(&token, "manifest"))),
+                text(&t, "manifest")
+            );
+            assert_eq!(
+                text(&token, "validation_secret_key"),
+                hex::encode_upper(&secret)
+            );
+            // Compact, keys in this order: byte for byte the form uov_keys.py wrote.
+            let expected = format!(
+                "{{\"manifest\":\"{}\",\"validation_secret_key\":\"{}\"}}",
+                text(&token, "manifest"),
+                hex::encode_upper(&secret)
+            );
+            assert_eq!(unbase64(&text(&t, "validator_token")), expected.as_bytes());
+
+            // The Manifest entries sit in AlphaNet's keylet space ('&'), as on the ledger.
+            let master_name = hex::decode(text(&t, "master_key_name")).expect("hex");
+            let signing_name = hex::decode(text(&t, "signing_key_name")).expect("hex");
+            assert_eq!(
+                text(&t, "master_entry_index"),
+                keylet::manifest_in(Profile::AlphaNet, &master_name).to_string()
+            );
+            assert_eq!(
+                text(&t, "signing_entry_index"),
+                keylet::manifest_in(Profile::AlphaNet, &signing_name).to_string()
+            );
+            // The manifest uov-manifest makes for the same keys: the same keys and length (a UOV
+            // signature draws a fresh salt, so the signature bytes differ).
+            let m = ok(&["uov-manifest", master_seed, master_type, &signing_seed, "1"]);
+            for field in [
+                "master_key_name",
+                "signing_key_name",
+                "manifest_len",
+                "master_account",
+            ] {
+                assert_eq!(m[field], t[field], "{field}");
+            }
+        }
+        // The sequence is required.
+        assert!(call(&[
+            "uov-validator-token",
+            &uov_master_seed,
+            "uov",
+            &signing_seed
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "falcon")]
+    #[test]
+    fn falcon_manifest_entry_indexes_follow_the_numbering() {
+        use xrpl_core::manifest;
+        let master_seed = text(&ok(&["falcon-keygen"]), "seed");
+        let signing_seed = text(&ok(&["falcon-keygen"]), "seed");
+        let key = |seed: &str| {
+            hex::decode(text(&ok(&["falcon-derive", seed]), "public_key")).expect("hex")
+        };
+        let master_name = manifest::manifest_key_name(&key(&master_seed));
+        let signing_name = manifest::manifest_key_name(&key(&signing_seed));
+        let develop = keylet::manifest_in(Profile::Quantum, &master_name).to_string();
+        let alphanet = keylet::manifest_in(Profile::AlphaNet, &master_name).to_string();
+        assert_ne!(develop, alphanet, "'M' and '&' name different entries");
+        let cases: [(&[&str], Profile, &str); 5] = [
+            (&[], Profile::Quantum, "develop"),
+            (&["--profile", "develop"], Profile::Quantum, "develop"),
+            (&["--network-id", "24100"], Profile::AlphaNet, "alphanet"),
+            (&["--profile", "alphanet"], Profile::AlphaNet, "alphanet"),
+            (
+                &["--profile", "alphanet", "--network-id", "24199"],
+                Profile::AlphaNet,
+                "alphanet",
+            ),
+        ];
+        for (options, profile, numbering) in cases {
+            let with = |command: &[&str]| -> Value {
+                // The options go after the command here, before it in the second half.
+                let mut a: Vec<&str> = command.to_vec();
+                a.extend_from_slice(options);
+                let after = ok(&a);
+                let mut b: Vec<&str> = options.to_vec();
+                b.extend_from_slice(command);
+                assert_eq!(ok(&b)["master_entry_index"], after["master_entry_index"]);
+                after
+            };
+            let want_master = keylet::manifest_in(profile, &master_name).to_string();
+            let want_signing = keylet::manifest_in(profile, &signing_name).to_string();
+            let m = with(&[
+                "falcon-manifest",
+                &master_seed,
+                "falcon",
+                &signing_seed,
+                "1",
+            ]);
+            assert_eq!(
+                text(&m, "master_entry_index"),
+                want_master,
+                "falcon-manifest {options:?}"
+            );
+            assert_eq!(
+                text(&m, "signing_entry_index"),
+                want_signing,
+                "falcon-manifest {options:?}"
+            );
+            assert_eq!(m["numbering"], numbering);
+            assert_eq!(m["verify"], json!(true));
+            let r = with(&["falcon-revoke", &master_seed, "falcon"]);
+            assert_eq!(
+                text(&r, "master_entry_index"),
+                want_master,
+                "falcon-revoke {options:?}"
+            );
+            assert_eq!(r["numbering"], numbering);
+            let v = with(&[
+                "falcon-validator-token",
+                &master_seed,
+                "falcon",
+                &signing_seed,
+                "1",
+            ]);
+            assert_eq!(
+                text(&v, "master_entry_index"),
+                want_master,
+                "falcon-validator-token {options:?}"
+            );
+            assert_eq!(
+                text(&v, "signing_entry_index"),
+                want_signing,
+                "falcon-validator-token {options:?}"
+            );
+            assert_eq!(v["numbering"], numbering);
+        }
+    }
+
+    #[test]
+    fn a_private_network_that_runs_alphanet_code_under_its_own_id() {
+        // The options first, then the command: a private network of xrpld built from AlphaNet's code.
+        let on_net = |command: &[&str]| -> Value {
+            let mut a = vec!["--profile", "alphanet", "--network-id", "24199"];
+            a.extend_from_slice(command);
+            ok(&a)
+        };
+        let seed = text(&ok(&["uov-keygen"]), "seed");
+        let keys = ok(&["uov-derive", &seed]);
+        let pay = json!({"TransactionType": "Payment", "Account": text(&keys, "address"),
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1000000", "Fee": "10",
+            "Sequence": 5, "NetworkID": 24199})
+        .to_string();
+        // Without the options the UOV commands are bound to AlphaNet's 24100 and refuse another ID.
+        assert!(call(&["uov-sign", &seed, &pay]).is_err());
+        let s = on_net(&["uov-sign", &seed, &pay]);
+        assert_eq!(s["check_with_own_key"], "Valid");
+        assert_eq!(text(&s, "signing_pub_key"), text(&keys, "reference"));
+        let mine = Definitions::alphanet().clone().for_network(24199);
+        let blob = hex::decode(text(&s, "tx_blob")).expect("hex");
+        assert_eq!(
+            mine.decode(&blob).expect("decodes")["NetworkID"],
+            json!(24199)
+        );
+        // A PQKeySet under AlphaNet's numbers (242) for that network.
+        let fields = json!({"Account": text(&keys, "address"), "Sequence": 5, "Fee": "46603",
+            "Flags": 0, "NetworkID": 24199})
+        .to_string();
+        let p = on_net(&["uov-pqkeyset-a", &seed, &fields]);
+        assert!(text(&p, "tx_blob").starts_with("1200F2"), "PQKeySet 242");
+        assert_eq!(p["check_without_keys"], "Valid");
+        // The SetManifest envelope carries that network's ID.
+        let other = text(&ok(&["uov-keygen"]), "seed");
+        let m = ok(&["uov-manifest", &seed, "uov", &other, "1"]);
+        let e = on_net(&["uov-envelope", &text(&m, "manifest"), "100"]);
+        assert_eq!(e["tx_json"]["NetworkID"], json!(24199));
+        // Any other command too: a secp256k1 payment through sign-as.
+        let g = on_net(&[
+            "sign-as",
+            "snoPBrXtMeMyMHUVTgbuqAfg1SUTb",
+            "secp256k1",
+            &pay,
+        ]);
+        assert!(text(&g, "tx_blob").starts_with("120000"));
+        // An ID alone names no numbering; a bad profile, or develop with 24100, is refused.
+        assert!(call(&["--network-id", "24199", "uov-keygen"]).is_err());
+        assert!(call(&["--profile", "mainnet", "uov-keygen"]).is_err());
+        assert!(call(&[
+            "--profile",
+            "develop",
+            "--network-id",
+            "24100",
+            "uov-keygen"
+        ])
+        .is_err());
+        #[cfg(feature = "falcon")]
+        {
+            let f = text(&ok(&["falcon-keygen"]), "seed");
+            let address = text(&ok(&["falcon-derive", &f]), "address");
+            let fpay = pay.replace(&text(&keys, "address"), &address);
+            let fs = on_net(&["falcon-sign", &f, &fpay]);
+            assert_eq!(fs["numbering"], "alphanet");
+            assert_eq!(fs["verify"], json!(true));
         }
     }
 }
