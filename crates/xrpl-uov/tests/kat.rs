@@ -1,6 +1,6 @@
 //! UOV against pqov's own known answers: the whole NIST known-answer file of
 //! OV-Ip-pkc, `PQCsignKAT_278087.rsp` (100 entries), regenerated here byte for
-//! byte through the SDK and hashed.
+//! byte through this crate and hashed.
 //!
 //! pqov's `run_pqcgenkat.sh` builds `PQCgenKAT_sign` (NIST's generator,
 //! `nist-submission-project/PQCgenKAT_sign.c`) with `VARIANT=2 PARAM=3
@@ -20,8 +20,8 @@
 //!    (278,087 bytes, the expanded secret key), `smlen` and `sm` as upper-case
 //!    hex.
 //!
-//! This test does the same with the SDK's `uov::keypair`, `SecretKey::to_bytes`
-//! and `SecretKey::sign_with_salt`, verifies each signature with `uov::verify`
+//! This test does the same with this crate's `keypair`, `SecretKey::to_bytes`
+//! and `SecretKey::sign_with_salt`, verifies each signature with `verify`
 //! as `crypto_sign_open` does, and compares the SHA-256 of each entry with
 //! `tests/vectors/uov_kat_ip_pkc.json` (made from the `.rsp` pqov's own build
 //! wrote) and the SHA-256 of the whole text with pqov's `SHA256SUMS`. So it
@@ -32,14 +32,13 @@
 //! a debug build checks the first entries (`UOV_KAT_ENTRIES`, default 3;
 //! `all` for every one), a release build all 100 and the file digest.
 
-#![cfg(feature = "pq")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes256;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use xrpl_core::crypto::uov;
+use xrpl_uov as uov;
 
 /// `SHA256SUMS:5` of pqov `fac2ec1`: `<digest> 3 2 KAT/Ip-pkc`.
 const IP_PKC_RSP_SHA256: &str = "cf1de4ef6b4ec3476b36889b355423fa1dc01f18853d239fea5925028153f592";

@@ -1,0 +1,25 @@
+Halcyon XRPL SDK
+Copyright 2026 James Turner (https://github.com/ilubxrp589/xrpl-sdk)
+
+This product includes software developed by James Turner
+(https://github.com/ilubxrp589/xrpl-sdk).
+
+Under section 4(d) of the Apache License, Version 2.0, this NOTICE must be
+included with any redistribution of this software or of any work derived from
+it: in a NOTICE file distributed with the work, in its documentation, or in a
+display the work generates. Works that use, copy or modify this software are
+asked to credit James Turner, with a link to the repository above, in their
+README, documentation, credits or About section.
+
+-------------------------------------------------------------------------------
+Third-party work in this crate
+-------------------------------------------------------------------------------
+
+src/lib.rs
+  A port to Rust of the portable C code of pqov (https://github.com/pqov/pqov,
+  commit fac2ec1fe6d8ea508eab4b98eb5341e1eed930a4: src/ov.c, src/ov_keypair.c,
+  src/ov_keypair_computation.c, src/ov_publicmap.c, src/ref/blas_matrix_ref.c
+  and utils/utils_prng.c), the round-3 UOV submission's implementation, which
+  its authors license under CC0-1.0 or Apache-2.0. No pqov file is copied
+  into this crate. The data layout follows xrpl.js's ov.ts (XRPLF/xrpl.js,
+  branch xrplf/uov, commit 5feb115f75).

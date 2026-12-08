@@ -197,7 +197,7 @@ pub const QUANTUM: &str = "Quantum";
 /// ```
 /// assert_eq!(xrpl_core::crypto::pq_key::UOV_IP, 0x01);
 /// ```
-pub const UOV_IP: u8 = 0x01;
+pub const UOV_IP: u8 = xrpl_uov::KEY_FORM_TYPE;
 
 /// The length of a UOV key form: `F0`, the type byte `01` and the 46,591-byte
 /// compressed public key. Its length prefix in a transaction is `F1 85 40`.
@@ -205,7 +205,7 @@ pub const UOV_IP: u8 = 0x01;
 /// ```
 /// assert_eq!(xrpl_core::crypto::pq_key::UOV_KEY_FORM_LEN, 46_593);
 /// ```
-pub const UOV_KEY_FORM_LEN: usize = 2 + super::uov::PUBLIC_KEY_LEN;
+pub const UOV_KEY_FORM_LEN: usize = xrpl_uov::KEY_FORM_LEN;
 
 /// The amendment that lets UOV keys sign, and with them a UOV `PQKeySet` (or
 /// `PublicKeySet`) and UOV validator keys (`featureQuantumUOV`,

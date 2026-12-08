@@ -1,0 +1,36 @@
+[package]
+name = "halcyon-xrpl-uov"
+version = "0.8.3"
+edition = "2021"
+rust-version = "1.88"
+description = "UOV (OV-Ip, compressed public key) as the XRP Ledger's xrpld uses it: a safe-Rust, no_std port of pqov fac2ec1, checked byte for byte against pqov's known answers and reference C"
+license = "Apache-2.0"
+repository = "https://github.com/ilubxrp589/xrpl-sdk"
+authors = ["James Turner"]
+documentation = "https://docs.rs/halcyon-xrpl-uov"
+keywords = ["xrpl", "uov", "post-quantum", "signature", "no-std"]
+categories = ["cryptography", "cryptography::cryptocurrencies", "no-std"]
+
+[lib]
+name = "xrpl_uov"
+
+[dependencies]
+# AES-128-CTR expands a public key's P1 and P2 from its 16-byte seed, as
+# pqov's `prng_gen_publicinputs` does (public inputs only; the AES crate picks
+# AES-NI or ARMv8 AES at run time, else its constant-time software path).
+aes = { version = "0.8.4", default-features = false }
+ctr = { version = "0.9.2", default-features = false }
+# SHAKE256: the oil matrix, the target and the vinegar (`utils_hash.h`). The
+# same crate halcyon-xrpl-core's ML-DSA code builds on.
+shake = { version = "0.1", default-features = false }
+# SHA-512Half of a 16-byte XRPL family seed gives an account's 32-byte seed.
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# `std` for the examples' `?` on hex errors; the library itself stays no_std.
+hex = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

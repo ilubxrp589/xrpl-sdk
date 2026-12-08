@@ -6,6 +6,7 @@ members = [
     "crates/xrpl-sdk",
     "crates/xrpl-cli",
     "crates/xrpl-falcon",
+    "crates/xrpl-uov",
 ]
 exclude = ["fuzz", "uov-oracle"]
 

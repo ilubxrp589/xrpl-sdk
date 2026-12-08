@@ -396,11 +396,10 @@ dependencies = [
 name = "halcyon-xrpl-core"
 version = "0.8.3"
 dependencies = [
- "aes",
  "bs58",
- "ctr",
  "ecdsa",
  "ed25519-dalek",
+ "halcyon-xrpl-uov",
  "hex",
  "hmac 0.12.1",
  "k256",
@@ -414,6 +413,17 @@ dependencies = [
  "subtle",
  "thiserror",
  "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "halcyon-xrpl-uov"
+version = "0.8.3"
+dependencies = [
+ "aes",
+ "ctr",
+ "sha2 0.10.9",
+ "shake",
  "zeroize",
 ]
 
@@ -986,6 +996,7 @@ version = "0.0.1"
 dependencies = [
  "cc",
  "halcyon-xrpl-core",
+ "halcyon-xrpl-uov",
  "hex",
  "sha2 0.10.9",
 ]

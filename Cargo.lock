@@ -778,9 +778,7 @@ dependencies = [
 name = "halcyon-xrpl-core"
 version = "0.8.3"
 dependencies = [
- "aes",
  "bs58",
- "ctr",
  "ecdsa",
  "ed25519-dalek",
  "fips204",
@@ -788,6 +786,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "halcyon-xrpl-falcon",
+ "halcyon-xrpl-uov",
  "hex",
  "hmac 0.12.1",
  "js-sys",
@@ -829,6 +828,19 @@ dependencies = [
  "hex",
  "serde_json",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "halcyon-xrpl-uov"
+version = "0.8.3"
+dependencies = [
+ "aes",
+ "ctr",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "shake",
  "zeroize",
 ]
 

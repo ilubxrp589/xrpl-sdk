@@ -1,4 +1,4 @@
-//! A test-only oracle for the SDK's UOV port: pqov `fac2ec1`'s reference C
+//! A test-only oracle for the UOV port (`halcyon-xrpl-uov`): pqov `fac2ec1`'s reference C
 //! (OV-Ip, compressed public key), the code `xrpld` runs on a CPU without
 //! AVX2, compiled by `build.rs`. Safe wrappers over the C entry points of
 //! `csrc/oracle_shim.c`; every call holds one lock, because the shim hands

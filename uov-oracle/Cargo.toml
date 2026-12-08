@@ -3,7 +3,7 @@ name = "xrpl-uov-oracle"
 version = "0.0.1"
 edition = "2021"
 publish = false
-description = "Test-only oracle: pqov fac2ec1's reference C (OV-Ip, pkc), compiled with cc, against the SDK's UOV port"
+description = "Test-only oracle: pqov fac2ec1's reference C (OV-Ip, pkc), compiled with cc, against halcyon-xrpl-uov"
 license = "Apache-2.0"
 
 # Not a member of the SDK's workspace (see the root Cargo.toml's `exclude`):
@@ -12,6 +12,9 @@ license = "Apache-2.0"
 #   PQOV_SRC=/path/to/pqov cargo test --release --manifest-path uov-oracle/Cargo.toml
 
 [dependencies]
+# The port under test: the crate the SDK and the validator engine use.
+xrpl-uov = { package = "halcyon-xrpl-uov", path = "../crates/xrpl-uov" }
+# The SDK's face of it, for `crypto::uov::sign` (a fresh salt from the OS).
 xrpl-core = { package = "halcyon-xrpl-core", path = "../crates/xrpl-core", features = ["pq"] }
 
 [dev-dependencies]

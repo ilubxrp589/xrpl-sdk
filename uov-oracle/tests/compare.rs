@@ -1,4 +1,4 @@
-//! The SDK's UOV port against pqov fac2ec1's reference C, case by case, on
+//! The UOV port (`halcyon-xrpl-uov`) against pqov fac2ec1's reference C, case by case, on
 //! seeds, salts and messages drawn from a fixed SHA-256 stream (so a failure
 //! can be replayed): key generation (the compressed public key, and the
 //! expanded secret key byte for byte), signing with the same salt (the same
@@ -9,7 +9,7 @@
 //! build, 4 in a debug build). Run with `--nocapture` to see the counts.
 
 use sha2::{Digest, Sha256};
-use xrpl_core::crypto::uov;
+use xrpl_uov as uov;
 use xrpl_uov_oracle as oracle;
 
 /// A deterministic byte stream: SHA-256("uov-oracle" ‖ label ‖ counter).
@@ -123,8 +123,9 @@ fn keygen_sign_and_verify_agree_with_pqov() {
             "case {case}: we verify pqov's"
         );
 
-        // A random salt from the SDK's own `sign` verifies in pqov.
-        let fresh = uov::sign(&seed, &message).unwrap();
+        // A random salt from the SDK's `crypto::uov::sign` (the crate, with a
+        // salt from the operating system) verifies in pqov.
+        let fresh = xrpl_core::crypto::uov::sign(&seed, &message).unwrap();
         assert!(
             oracle::verify(&c_public, &message, &fresh),
             "case {case}: pqov verifies uov::sign"
