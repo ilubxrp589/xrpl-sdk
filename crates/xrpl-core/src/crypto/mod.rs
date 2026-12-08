@@ -29,6 +29,8 @@
 pub mod channel;
 #[cfg(feature = "pq")]
 pub mod dilithium;
+#[cfg(feature = "pq")]
+pub mod pq_key;
 /// Ed25519 keys and signatures.
 pub mod ed25519;
 pub mod hd;

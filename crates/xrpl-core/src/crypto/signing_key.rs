@@ -95,6 +95,25 @@ pub trait SigningKey {
     /// Whatever the key fails with; an error of your own goes in
     /// [`CoreError::SigningKeyFailed`] (`CoreError::SigningKeyFailed(e.into())`).
     fn sign_signing_data(&self, data: &[u8]) -> Result<Vec<u8>, CoreError>;
+
+    /// The public key that verifies this key's signatures. It is
+    /// [`public_key`](Self::public_key) itself (the default) for every key
+    /// except one that signs **by reference** (the `pq` feature): there
+    /// `public_key` is the 21-byte account reference `F1` ‖ key id that the
+    /// transaction carries, and this is the 1312-byte ML-DSA-44 key it names
+    /// (see `pq_key::AccountReference`). The signing functions check that the
+    /// reference names this key, and an async signature is verified with it.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::{Keypair, Seed, SigningKey};
+    ///
+    /// let keys = Keypair::from_seed(&Seed::from_base58("sp5fghtJtpUorTwvof1NpDXAzNwf5")?)?;
+    /// assert_eq!(SigningKey::verifying_key(&keys), SigningKey::public_key(&keys));
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    fn verifying_key(&self) -> &[u8] {
+        self.public_key()
+    }
 }
 
 /// A key that signs XRPL signing data asynchronously: a remote key (a cloud
@@ -208,6 +227,23 @@ pub trait AsyncSigningKey {
         &self,
         data: &[u8],
     ) -> impl Future<Output = Result<Vec<u8>, CoreError>> + MaybeSend;
+
+    /// The public key that verifies this key's signatures: see
+    /// [`SigningKey::verifying_key`]. A remote ML-DSA-44 key that signs by
+    /// reference (the `pq` feature) returns the 21-byte reference from
+    /// [`public_key`](Self::public_key) and its 1312-byte key here; its
+    /// signatures are verified with this key before they are used.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::{AsyncSigningKey, Keypair, Seed};
+    ///
+    /// let keys = Keypair::from_seed(&Seed::from_base58("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?)?;
+    /// assert_eq!(AsyncSigningKey::verifying_key(&keys), keys.public_key());
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    fn verifying_key(&self) -> &[u8] {
+        self.public_key()
+    }
 }
 
 impl<K: SigningKey + ?Sized> AsyncSigningKey for K {
@@ -221,6 +257,10 @@ impl<K: SigningKey + ?Sized> AsyncSigningKey for K {
     ) -> impl Future<Output = Result<Vec<u8>, CoreError>> + MaybeSend {
         core::future::ready(SigningKey::sign_signing_data(self, data))
     }
+
+    fn verifying_key(&self) -> &[u8] {
+        SigningKey::verifying_key(self)
+    }
 }
 
 impl SigningKey for Keypair {
@@ -233,18 +273,54 @@ impl SigningKey for Keypair {
     }
 }
 
-/// The key's public key, if it is one the XRP Ledger takes: 33 bytes,
-/// starting `0xED` (Ed25519) or `0x02` / `0x03` (secp256k1, compressed);
-/// with the `pq` feature, also 1312 bytes (ML-DSA-44, told by its length
-/// alone, as `rippled`'s `publicKeyType` does).
+/// The key's public key, if it is one the XRP Ledger takes as a
+/// `SigningPubKey`: 33 bytes, starting `0xED` (Ed25519) or `0x02` / `0x03`
+/// (secp256k1, compressed); with the `pq` feature, also 1312 bytes
+/// (ML-DSA-44, told by its length alone, as `rippled`'s `publicKeyType`
+/// does) or a 21-byte account reference `F1` ‖ key id (`xrpld`
+/// `xrplf/quantum` @`683bd971f0`, `PQPublicKey.cpp:50-54`). The 1314-byte key
+/// form and the 33-byte validator reference are not signing keys
+/// (`STTx.cpp:451-453`).
 #[cfg(feature = "std")]
 pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
     match public_key {
         [0xED | 0x02 | 0x03, ..] if public_key.len() == 33 => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if public_key.len() == super::dilithium::PUBLIC_KEY_LEN => Ok(public_key),
+        #[cfg(feature = "pq")]
+        _ if super::pq_key::account_reference_key_id(public_key).is_some() => Ok(public_key),
         _ => Err(CoreError::SigningKeyFailed(UNTAKEN_PUBLIC_KEY.into())),
     }
+}
+
+/// The key's public key (as [`checked_public_key`]) and the key that
+/// verifies its signatures: the same key, or, for an account reference, the
+/// 1312-byte ML-DSA-44 key whose key id the reference carries.
+#[cfg(feature = "std")]
+fn checked_keys<'a>(
+    public_key: &'a [u8],
+    verifying_key: &'a [u8],
+) -> Result<(&'a [u8], &'a [u8]), CoreError> {
+    let public_key = checked_public_key(public_key)?;
+    #[cfg(feature = "pq")]
+    if let Some(id) = super::pq_key::account_reference_key_id(public_key) {
+        if super::pq_key::key_id(verifying_key).ok() != Some(id) {
+            return Err(CoreError::SigningKeyFailed(
+                "its public key is an account reference (F1 and a key id), but its verifying \
+                 key is not the 1312-byte ML-DSA-44 key whose key id the reference carries"
+                    .into(),
+            ));
+        }
+        return Ok((public_key, verifying_key));
+    }
+    if verifying_key != public_key {
+        return Err(CoreError::SigningKeyFailed(
+            "its verifying key differs from its public key, which only a key that signs by \
+             reference (an ML-DSA-44 account reference) may do"
+                .into(),
+        ));
+    }
+    Ok((public_key, verifying_key))
 }
 
 /// Why [`checked_public_key`] refuses a key.
@@ -254,7 +330,8 @@ const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (
 #[cfg(all(feature = "std", feature = "pq"))]
 const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
                                   0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
-                                  (ML-DSA-44)";
+                                  (ML-DSA-44), nor a 21-byte account reference (F1 and a key \
+                                  id)";
 
 /// Whether `public_key` is a compressed secp256k1 key (33 bytes starting
 /// `0x02` or `0x03`), whose signatures are DER and must be low-S.
@@ -266,8 +343,8 @@ fn is_secp256k1(public_key: &[u8]) -> bool {
 /// A key's signature over `data`, made ready to use: a secp256k1 signature
 /// in the low-S form `rippled` requires (some KMS return a high S); an
 /// Ed25519 or ML-DSA-44 signature as it is. With `check`, it must also
-/// verify against `public_key` (`public_key` is one [`checked_public_key`]
-/// took).
+/// verify against `public_key`, the key's verifying key (one
+/// [`checked_keys`] took).
 #[cfg(feature = "std")]
 pub(crate) fn finished_signature(
     public_key: &[u8],
@@ -298,8 +375,8 @@ pub(crate) fn sign_with<K: SigningKey + ?Sized>(
     key: &K,
     data: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let public_key = checked_public_key(SigningKey::public_key(key))?;
-    finished_signature(public_key, data, key.sign_signing_data(data)?, false)
+    let (_, verifying_key) = checked_keys(SigningKey::public_key(key), key.verifying_key())?;
+    finished_signature(verifying_key, data, key.sign_signing_data(data)?, false)
 }
 
 /// Sign `data` with `key` (asynchronously): the finished signature, checked
@@ -309,9 +386,12 @@ pub(crate) async fn sign_with_async<K: AsyncSigningKey + ?Sized>(
     key: &K,
     data: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let public_key = checked_public_key(AsyncSigningKey::public_key(key))?;
+    let (_, verifying_key) = checked_keys(
+        AsyncSigningKey::public_key(key),
+        AsyncSigningKey::verifying_key(key),
+    )?;
     let signature = AsyncSigningKey::sign_signing_data(key, data).await?;
-    finished_signature(public_key, data, signature, true)
+    finished_signature(verifying_key, data, signature, true)
 }
 
 #[cfg(all(test, feature = "std"))]

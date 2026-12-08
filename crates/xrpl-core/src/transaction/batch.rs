@@ -403,9 +403,17 @@ pub async fn sign_batch_async<K: AsyncSigningKey + ?Sized>(
     sign_batch_as_async(batch, &account, key).await
 }
 
-/// The address of the account a public key is the master key of.
+/// The address of the account a public key is the master key of. With the
+/// `pq` feature, a 21-byte account reference names the account of its key
+/// id (`signingKeyAccountID`, `xrpld` `xrplf/quantum` @`683bd971f0`,
+/// `PQPublicKey.cpp:56-64`), which is the account whose master key the
+/// referenced key is.
 fn master_account(public_key: &[u8]) -> Result<String, CoreError> {
     let public_key = crate::crypto::signing_key::checked_public_key(public_key)?;
+    #[cfg(feature = "pq")]
+    if let Some(id) = crate::crypto::pq_key::account_reference_key_id(public_key) {
+        return Ok(AccountId::from_bytes(id).to_address());
+    }
     Ok(AccountId::from_bytes(public_key_to_account_id(public_key)).to_address())
 }
 

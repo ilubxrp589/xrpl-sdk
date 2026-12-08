@@ -918,6 +918,49 @@ pub mod keylet {
         Ok(index_hash(b'>', &[&id(sponsor)?, &id(sponsee)?]))
     }
 
+    /// The `PQPublicKey` entry of the post-quantum key whose key id is
+    /// `key_id` (XRPLF's `xrplf/quantum` branch at `683bd971f0`:
+    /// `keylet::pqPublicKey`, namespace `'k'`, `Indexes.cpp:120, 606-609`):
+    /// SHA-512Half(`00 6B` ‖ key id). The entry is keyed by the key, not by
+    /// the account that published it. For an ML-DSA-44 key the key id is
+    /// the key's account ID (`crypto::pq_key::key_id`).
+    ///
+    /// ```
+    /// use xrpl_core::crypto::sha512_half;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let key_id = [0xAB; 20];
+    /// let mut data = vec![0x00, 0x6B];
+    /// data.extend_from_slice(&key_id);
+    /// assert_eq!(keylet::pq_public_key(&key_id).0, sha512_half(&data));
+    /// ```
+    #[must_use]
+    pub fn pq_public_key(key_id: &[u8; 20]) -> Hash256 {
+        index_hash(b'k', &[key_id])
+    }
+
+    /// A `Manifest` entry (the `OnChainManifests` amendment of XRPLF's
+    /// `xrplf/quantum` branch at `683bd971f0`: `keylet::manifest`, namespace
+    /// `'M'`, `Indexes.cpp:119, 600-604`): SHA-512Half(`00 4D` ‖ the public
+    /// key's bytes). A validator's manifest is stored twice, at its master
+    /// key and at its current signing key (unless it is a revocation); for
+    /// an ML-DSA-44 key the bytes are the full 1312.
+    ///
+    /// ```
+    /// use xrpl_core::crypto::sha512_half;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let master = hex::decode("0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020")?;
+    /// let mut data = vec![0x00, 0x4D];
+    /// data.extend_from_slice(&master);
+    /// assert_eq!(keylet::manifest(&master).0, sha512_half(&data));
+    /// # Ok::<(), hex::FromHexError>(())
+    /// ```
+    #[must_use]
+    pub fn manifest(public_key: &[u8]) -> Hash256 {
+        index_hash(b'M', &[public_key])
+    }
+
     /// The base of the order book whose offers take `taker_pays` and give
     /// `taker_gets` (quality 0; offers at a quality are in
     /// [`book_directory`]), in the permissioned DEX `domain` if given, as
