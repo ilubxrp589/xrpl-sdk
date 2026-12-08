@@ -46,6 +46,35 @@ may break the API, and says so under "Changed (breaking)").
   - A crate that matches on `KeyType` without
     a wildcard arm does not build once any crate in its build turns on
     `pq`.
+- **XRPLF's `xrplf/quantum` at `683bd971f0` (catch-up 2, 2026-12-08).**
+  Checked against a standalone `xrpld` of that commit (the referee's checks
+  0, a–k). See `docs/post-quantum/catchup-2-2026-12-08.md`.
+  - The codec knows `PQKeySet` (96), `SetManifest` (97), the `PQPublicKey`
+    and `Manifest` ledger entries, their seven fields and six result codes
+    (not behind `pq`: nothing else changes).
+  - **WitnessSeparation**: `ledger::verify_ledger_response` verifies a
+    ledger that stores its transactions without their signatures, keying
+    each such leaf by the `hash` beside it (`LedgerTransaction` gains
+    `signatures_omitted`); `transaction_tree_hash_with_ids`,
+    `witness_separated_blob`, `signatures_omitted` and `WITNESS_SEPARATION`.
+    `verify_transaction` says when a transaction's signatures were omitted.
+  - **Signing by account reference** (`pq`): `crypto::pq_key` (the key
+    form, key id, `F1` and `F2` references, `AccountReference`, which makes
+    any signing function write the 21-byte reference), and
+    `crypto::verify_transaction_with_keys` with a `PqKeyLookup`, which
+    checks every signature object `xrpld` checks and reports an unresolved
+    reference as `SignatureCheck::Unresolved`.
+  - `SigningKey` and `AsyncSigningKey` gain `verifying_key()` (default: the
+    public key).
+  - `transaction::pq_key_set` (`pq`): publish a key with either proof, or
+    delete one; `cost::transaction_fee_drops` adds what a publishing
+    `PQKeySet` pays beyond whole base fees.
+  - `transaction::sponsor`: sign and verify a `SponsorSignature`.
+  - `manifest`: sign, revoke, decode and verify validator manifests.
+  - `keylet::pq_public_key` and `keylet::manifest`.
+  - `xrpl-client`: `pq_public_key` (`pq`), `manifest_entry`,
+    `submit_manifest`, `TxResult::signatures_omitted`; `autofill` prices a
+    publishing `PQKeySet`.
 
 ## [v0.8.3] (2026-11-24)
 

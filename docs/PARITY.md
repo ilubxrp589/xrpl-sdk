@@ -217,6 +217,23 @@ refused without the sequence).
     turn (two ways) fails; signatures of the wrong length, keys of the wrong
     length, signatures under the wrong key type, and a digest signature taken
     as a message signature (and the reverse) are refused.
+  - **`xrplf/quantum` at `683bd971f0`: references, `PQKeySet`,
+    WitnessSeparation, on-chain manifests** (catch-up 2, 2026-12-08;
+    `docs/post-quantum/catchup-2-2026-12-08.md`). The codec's new entries
+    are the `server_definitions` answer of an `xrpld` of that commit. 13 of
+    the 15 tests of its `PQPublicKey.cpp` pass with the same keys
+    (`tests/pq_references.rs`). Against that `xrpld`, standalone, with
+    `Quantum` and then also `WitnessSeparation` and `OnChainManifests`:
+    both `PQKeySet` proofs apply at exactly base + ⌊base × 1314 / 10⌋ drops
+    (one drop less is refused); payments signed by the 21-byte reference
+    apply as master key, regular key and multi-signer; a forged reference
+    signature and a forged `PQKeySignature` are refused, and a reference to
+    an unpublished key gives `terNO_PQ_KEY`; a delete by `PQKeyID` works for
+    the owner only; `submit {"manifest"}` of an SDK-made ML-DSA-44 manifest
+    writes both `Manifest` copies; and all 20 ledgers of the run verify
+    with `verify_ledger_response`, each stored blob byte-identical to the
+    SDK's `witness_separated_blob` of the submitted transaction
+    (`tests/witness_separation.rs`).
 
 ## 3. Hashes and IDs
 
