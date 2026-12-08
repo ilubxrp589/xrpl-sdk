@@ -161,6 +161,33 @@ may break the API, and says so under "Changed (breaking)").
     signatures `xrpld` refuses.
   - A crate that matches on `KeyType` without a wildcard arm does not build
     once any crate in its build turns on `falcon`.
+- **All three post-quantum algorithms in one build (2026-12-08).** ML-DSA-44,
+  UOV and Falcon-512 together: `--features falcon` (which turns on `pq`)
+  gives all five key types, and every surface tells them apart by length
+  and first byte (1312; `F0 01` ‖ 46,591; 897 starting `0x09`). Falcon is
+  the same under every numbering profile (it adds no transaction type,
+  field or entry) and signs under AlphaNet's numbers; a Falcon master key
+  may name a UOV signing key, a UOV master may not name a Falcon one, as
+  `xrpld`'s `manifestKeysEnabled`. See
+  `docs/post-quantum/algorithms-2026-12-08.md`.
+  - **A new crate, `halcyon-xrpl-uov`** (library `xrpl_uov`): the UOV
+    cryptography alone (OV-Ip key generation, signing with a given salt,
+    verification, the sizes, `derive_seed` and `keypair_from_xrpl_seed` for
+    XRPL family seeds, and reading a key form), safe Rust, `no_std` +
+    `alloc`, `forbid(unsafe_code)`, no codec and no dependency on
+    `halcyon-xrpl-core`, so a validator engine can use it alone, as it uses
+    `halcyon-xrpl-falcon`. pqov's known-answer test (`tests/kat.rs`) moved
+    with it. `halcyon-xrpl-core`'s `crypto::uov` is now built on it, with
+    the same public API, errors and documentation as before.
+  - The `pq_referee` example gained a Falcon mode (`--features falcon`):
+    `falcon-keygen`, `-derive`, `-sign`, `-msign`, `-multisign`, `-batch`,
+    `-claim`, `-validator-token`, `-manifest`, `-revoke`, `-verify` and
+    `-forge`, under the numbering a transaction's `NetworkID` asks for, with
+    `--random <hex>` for reproducible Falcon signatures; and the
+    private-network drill commands (`keys-as`, `sign-as`, `sign-raw`,
+    `multisign`, `encode`, `batch-signers`, `channel-claim`,
+    `validator-token`, `manifest-revoke`) of `pq/dilithium`, which take the
+    `uov` and `falcon` key types too.
 
 ### Changed
 - The `async` signing functions (`sign_transaction_async`,
@@ -174,6 +201,11 @@ may break the API, and says so under "Changed (breaking)").
 - `AccountId::from_public_key` of a 21-byte account reference is the key id
   it carries, as `xrpld`'s `calcAccountID` (with `pq`).
 - `KeyType` has a new variant with `pq`, `Uov`.
+- `KeyType` has a new variant with `falcon`, `Falcon`; with both, a key type
+  that does not parse is refused with a message naming all five.
+- `halcyon-xrpl-core`'s `pq` feature takes UOV's AES-128-CTR (`aes`, `ctr`)
+  through `halcyon-xrpl-uov` instead of directly; nothing else changes for a
+  user of the feature.
 
 ## [v0.8.3] (2026-11-24)
 

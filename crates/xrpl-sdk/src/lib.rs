@@ -478,7 +478,7 @@
 //! | | `wasm` | no | what every `wasm32-unknown-unknown` build (browser, Node.js, workers) needs: JavaScript's random source and bindings. On `wasm32`, `http` goes through `fetch` and `ws` through JavaScript's `WebSocket` |
 //! | `halcyon-xrpl-core` | `std` | yes | the codec, hashes, utilities and JSON support; without it, types and crypto only (`no_std` + `alloc`) |
 //! | | `wasm` | no | `wasm32-unknown-unknown` builds and the JavaScript bindings |
-//! | all three | `pq` | no | experimental post-quantum keys: ML-DSA-44 (FIPS 204), `KeyType::Dilithium`, and its key tokens, as `rippled`'s unreleased `xrplf/quantum` branch defines them (`ml-dsa`) |
+//! | all three | `pq` | no | experimental post-quantum keys: ML-DSA-44 (FIPS 204), `KeyType::Dilithium`, and its key tokens, as `rippled`'s unreleased `xrplf/quantum` branch defines them (`ml-dsa`); and UOV (OV-Ip, compressed public key), `KeyType::Uov`, as XRPLF's UOV branches and the AlphaNet test network define it (`halcyon-xrpl-uov`, safe Rust) |
 //! | all three | `falcon` | no | experimental post-quantum keys: Falcon-512 (round 3, padded signatures), `KeyType::Falcon`, as XRPLF's unreleased `xrplf/falcon` branch and the AlphaNet test network define them; turns on `pq`; builds C code (PQClean's falcon-padded-512 from liboqs 0.16.0, the code `xrpld` compiles, through `halcyon-xrpl-falcon`), so it needs a C compiler and does not build for `wasm32` |
 //!
 //! Without `http` and `ws` (`default-features = false`), the client part is
