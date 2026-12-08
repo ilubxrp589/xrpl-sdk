@@ -35,19 +35,57 @@
 //! Every seed is read as a dilithium seed (a family seed, `s…`; the key type
 //! travels apart from it, as in `xrpld`'s `key_type`). The keys are throwaway
 //! test keys.
+//!
+//! UOV under AlphaNet's numbers, for the referee's UOV suite against XRPLF's
+//! `xrplf/alphanet-uov-falcon` @`8b755aec22` (the post-quantum code AlphaNet
+//! runs). Each runs inside [`Definitions::alphanet`]'s scope, so every
+//! transaction carries `NetworkID` 24100 and the referee's `xrpld` runs with
+//! `[network_id] 24100`. Seeds are 16-byte family seeds (`s…`) read as UOV
+//! seeds, as `wallet_propose` and `validation_create` read them with
+//! `key_type: uov`; the 32-byte UOV seed is never printed (only its SHA-256):
+//!
+//! ```text
+//! ... -- uov-keygen                          a random seed and its UOV keys (public parts)
+//! ... -- uov-derive   <seed>                 the UOV keys of a seed
+//! ... -- uov-sign     <seed> '<tx json>'     single-sign by the 21-byte F1 reference
+//! ... -- uov-msign    <seed> '<tx json>'     a Signers entry by the F1 reference
+//! ... -- uov-pqkeyset-a <seed> '<tx json>'   PQKeySet 242 publishing the seed's key, proof (a)
+//! ... -- uov-pqkeyset-b <uov seed> <sender seed> <sender key type> '<tx json>'
+//!                                            PQKeySet from the sender, proof (b) PQKeySignature
+//! ... -- uov-pqdelete <seed> <key type> '<tx json>' <key id hex>
+//! ... -- uov-fee      <base fee drops> '<tx json>'
+//! ... -- uov-verify   <blob hex> ['<PQPublicKey node json>' ...]
+//!                                            decode, verify (references resolved by the nodes)
+//! ... -- uov-forge-ref <blob hex> <seed>     the blob with its SigningPubKey swapped for
+//!                                            another key's F1 reference (signature kept)
+//! ... -- uov-batch    <seed> <key type> '<batch json>' [<seed>:<key type>:<account> ...]
+//!                                            BatchSigners (UOV by reference), then the outer signature
+//! ... -- uov-manifest <master seed> <master key type> <signing seed> <sequence>
+//!                                            a validator manifest with a UOV signing key
+//! ... -- uov-revoke   <master seed> <master key type>
+//! ... -- uov-envelope <manifest hex> <fee drops>   the canonical SetManifest envelope
+//! ... -- uov-manifest-entry '<Manifest node json>' the manifest rebuilt from a ledger copy
+//! ... -- uov-defs     <server_definitions answer>  compared with the bundled AlphaNet set
+//! ... -- uov-ledger-verify <file>            verify_ledger_response, AlphaNet numbers
+//! ```
+//!
+//! An argument `@<path>` is read from that file (a manifest of two UOV keys
+//! is 186,948 hex digits, more than one command-line argument may hold).
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use xrpl_core::codec::definitions::{Definitions, ALPHANET_DEFINITIONS_JSON};
 use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
 use xrpl_core::crypto::pq_key::{self, AccountReference, PqKeys, PqPublicKeyEntry};
+use xrpl_core::crypto::signing::public_key_to_account_id;
 use xrpl_core::crypto::{
     dilithium, sign_for_multisigning, sign_transaction, verify_transaction,
     verify_transaction_with_keys, KeyType, Keypair, Seed, SignatureCheck,
 };
 use xrpl_core::hashes::{keylet, transaction_id};
-use xrpl_core::ledger::{
-    transaction_tree_hash, verify_ledger_response, witness_separated_blob,
-};
-use xrpl_core::transaction::{cost, pq_key_set};
+use xrpl_core::ledger::{transaction_tree_hash, verify_ledger_response, witness_separated_blob};
+use xrpl_core::manifest;
+use xrpl_core::transaction::{batch, cost, pq_key_set};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -74,21 +112,31 @@ fn seed(s: &str) -> Result<Seed> {
     Ok(Seed::from_base58_with_type(s, KeyType::Dilithium)?)
 }
 
-/// The keys of a seed of the named type (`secp256k1`, `ed25519`, `dilithium`).
+/// The keys of a seed of the named type (`secp256k1`, `ed25519`, `dilithium`,
+/// `uov`).
 fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
     let key_type = match key_type {
         "secp256k1" => KeyType::Secp256k1,
         "ed25519" => KeyType::Ed25519,
         "dilithium" => KeyType::Dilithium,
+        "uov" => KeyType::Uov,
         other => return Err(format!("unknown key type {other}").into()),
     };
-    Ok(Keypair::from_seed(&Seed::from_base58_with_type(seed, key_type)?)?)
+    Ok(Keypair::from_seed(&Seed::from_base58_with_type(
+        seed, key_type,
+    )?)?)
 }
 
+/// Argument `i`; `@<path>` is read from that file.
 fn arg(args: &[String], i: usize, what: &str) -> Result<String> {
-    args.get(i)
+    let a = args
+        .get(i)
         .cloned()
-        .ok_or_else(|| format!("missing argument: {what}").into())
+        .ok_or_else(|| format!("missing argument: {what}"))?;
+    match a.strip_prefix('@') {
+        Some(path) => Ok(std::fs::read_to_string(path)?),
+        None => Ok(a),
+    }
 }
 
 fn check_name(check: &SignatureCheck) -> String {
@@ -97,7 +145,11 @@ fn check_name(check: &SignatureCheck) -> String {
         SignatureCheck::Invalid => "Invalid".into(),
         SignatureCheck::Unresolved { key_ids } => format!(
             "Unresolved({})",
-            key_ids.iter().map(hex::encode_upper).collect::<Vec<_>>().join(",")
+            key_ids
+                .iter()
+                .map(hex::encode_upper)
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         _ => "unknown".into(),
     }
@@ -139,8 +191,475 @@ fn pq_extra(keys: &Keypair) -> Result<Value> {
     }))
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode_upper(Sha256::digest(bytes))
+}
+
+/// A UOV seed: a family seed (`s…`), as `xrpld` reads one with `key_type: uov`.
+fn uov_keys(seed: &str) -> Result<Keypair> {
+    typed_keys(seed, "uov")
+}
+
+/// The public parts of a seed's UOV keys, and where they sit on AlphaNet's
+/// ledger. The 32-byte UOV seed (SHA-512Half of the family seed's 16 bytes)
+/// is a secret: only its SHA-256 is printed.
+fn uov_keys_json(seed: &Seed) -> Result<Value> {
+    let keys = Keypair::from_seed(seed)?;
+    let form = keys.verifying_key();
+    let id = pq_key::key_id(form)?;
+    let validator = pq_key::validator_reference(form)?;
+    Ok(json!({
+        "seed": seed.to_base58().as_str(),
+        "key_type": "uov",
+        "address": keys.classic_address(),
+        "public_key": hex::encode_upper(keys.public_key()),
+        "public_key_len": keys.public_key().len(),
+        "key_id": hex::encode_upper(id),
+        "reference": hex::encode_upper(pq_key::account_reference(&id)),
+        "validator_reference": hex::encode_upper(validator),
+        "node_id": hex::encode_upper(public_key_to_account_id(&validator)),
+        "key_form": hex::encode_upper(form),
+        "key_form_len": form.len(),
+        "key_form_sha256": sha256_hex(form),
+        "private_key_sha256": sha256_hex(keys.private_key()),
+        "private_key_len": keys.private_key().len(),
+        "pq_entry_index": keylet::pq_public_key(&id).to_string(),
+        "manifest_entry_index": keylet::manifest(&validator).to_string(),
+    }))
+}
+
+/// Where a UOV key sits: its key id, F1 reference and `PQPublicKey` entry.
+fn uov_extra(keys: &Keypair) -> Result<Value> {
+    let id = pq_key::key_id(keys.verifying_key())?;
+    Ok(json!({
+        "key_id": hex::encode_upper(id),
+        "reference": hex::encode_upper(pq_key::account_reference(&id)),
+        "pq_entry_index": keylet::pq_public_key(&id).to_string(),
+        "key_form_len": keys.verifying_key().len(),
+    }))
+}
+
+/// A lookup that answers from `xrpld`'s own `PQPublicKey` entries.
+fn entries_lookup(nodes: &[Value]) -> Result<impl Fn(&[u8; 20]) -> Option<PqPublicKeyEntry>> {
+    let entries = nodes
+        .iter()
+        .map(PqPublicKeyEntry::from_json)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(move |id: &[u8; 20]| {
+        entries
+            .iter()
+            .find(|e| e.verifying_key_for(id).is_some())
+            .cloned()
+    })
+}
+
+/// A manifest and what the referee compares about it.
+fn manifest_json(bytes: &[u8]) -> Result<Value> {
+    let decoded = manifest::decode_manifest(bytes)?;
+    let key = |field: &str| -> Result<Option<Vec<u8>>> {
+        Ok(match decoded.get(field).and_then(Value::as_str) {
+            Some(h) => Some(hex::decode(h)?),
+            None => None,
+        })
+    };
+    let master = key("PublicKey")?.ok_or("a manifest without PublicKey")?;
+    let master_name = manifest::manifest_key_name(&master);
+    let signing = key("SigningPubKey")?;
+    let signing_name = signing.as_deref().map(manifest::manifest_key_name);
+    Ok(json!({
+        "manifest": hex::encode_upper(bytes),
+        "manifest_len": bytes.len(),
+        "manifest_sha256": sha256_hex(bytes),
+        "verify": manifest::verify_manifest(bytes)?,
+        "sequence": decoded.get("Sequence").cloned().unwrap_or(Value::Null),
+        "master_public_key": hex::encode_upper(&master),
+        "master_public_key_len": master.len(),
+        "master_key_name": hex::encode_upper(&master_name),
+        "signing_public_key": signing.as_deref().map(hex::encode_upper),
+        "signing_public_key_len": signing.as_deref().map(<[u8]>::len),
+        "signing_key_name": signing_name.as_deref().map(hex::encode_upper),
+        "master_account": manifest::set_manifest_account(bytes)?.to_string(),
+        "fee_at_base_10": manifest::set_manifest_fee_drops(10, bytes.len()),
+        "master_entry_index": keylet::manifest(&master_name).to_string(),
+        "signing_entry_index": signing_name.as_deref().map(|n| keylet::manifest(n).to_string()),
+    }))
+}
+
+/// The entries of `server` that are absent from, or differ in, `bundled`
+/// (one section of `server_definitions`), and the count of equal ones.
+fn compare_section(server: &Value, bundled: &Value) -> Value {
+    let (mut same, mut differ, mut only_server) = (0usize, Vec::new(), Vec::new());
+    let mut only_bundled = 0usize;
+    match (server, bundled) {
+        (Value::Object(s), Value::Object(b)) => {
+            for (name, v) in s {
+                match b.get(name) {
+                    Some(w) if w == v => same += 1,
+                    Some(w) => differ.push(json!({"name": name, "server": v, "alphanet": w})),
+                    None => only_server.push(json!({"name": name, "server": v})),
+                }
+            }
+            only_bundled = b.keys().filter(|k| !s.contains_key(*k)).count();
+        }
+        (Value::Array(s), Value::Array(b)) => {
+            // FIELDS: [name, {nth, type, isSigningField, isSerialized, isVLEncoded}]
+            let named = |a: &Vec<Value>| -> Map<String, Value> {
+                a.iter()
+                    .filter_map(|e| Some((e.get(0)?.as_str()?.to_owned(), e.get(1)?.clone())))
+                    .collect()
+            };
+            return compare_section(&Value::Object(named(s)), &Value::Object(named(b)));
+        }
+        _ => {}
+    }
+    json!({"same": same, "differ": differ, "only_server": only_server, "only_alphanet": only_bundled})
+}
+
+/// The post-quantum items of AlphaNet's numbering.
+const PQ_ITEMS: [(&str, &[&str]); 4] = [
+    ("TRANSACTION_TYPES", &["PQKeySet", "SetManifest"]),
+    ("LEDGER_ENTRY_TYPES", &["PQPublicKey", "Manifest"]),
+    (
+        "TRANSACTION_RESULTS",
+        &[
+            "terNO_PQ_KEY",
+            "telMANIFEST_FEE_MISMATCH",
+            "tefPAST_MANIFEST_SEQ",
+            "tefREVOKED_MANIFEST",
+            "tefMANIFEST_KEY_IN_USE",
+        ],
+    ),
+    (
+        "FIELDS",
+        &[
+            "PQPublicKeyType",
+            "PQKeyID",
+            "PQPublicKeyData",
+            "PQPublicKey",
+            "PQKeySignature",
+            "ManifestID",
+            "Manifest",
+        ],
+    ),
+];
+
+/// A section of a `server_definitions` answer (`null` when it has none).
+fn section_of<'a>(answer: &'a Value, name: &str) -> &'a Value {
+    answer.get(name).unwrap_or(&Value::Null)
+}
+
+/// One item of a `server_definitions` section, by name.
+fn section_item(section: &Value, name: &str) -> Value {
+    match section {
+        Value::Object(m) => m.get(name).cloned().unwrap_or(Value::Null),
+        Value::Array(a) => a
+            .iter()
+            .find(|e| e.get(0).and_then(Value::as_str) == Some(name))
+            .and_then(|e| e.get(1).cloned())
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// The UOV commands, run inside AlphaNet's definitions.
+fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
+    match cmd {
+        "uov-keygen" => uov_keys_json(&Seed::generate_with_type(KeyType::Uov)),
+        "uov-derive" => uov_keys_json(&Seed::from_base58_with_type(
+            &arg(args, 2, "seed")?,
+            KeyType::Uov,
+        )?),
+        "uov-sign" => {
+            let keys = uov_keys(&arg(args, 2, "seed")?)?;
+            let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+            // A UOV key signs by its reference: SigningPubKey = F1 ‖ key id.
+            let signed = sign_transaction(&tx, &keys)?;
+            let out = merged(
+                signed_json(&signed, &[keys.verifying_key().to_vec()])?,
+                &json!({"signature_len": hex_len(&signed, "TxnSignature")}),
+            );
+            Ok(merged(out, &uov_extra(&keys)?))
+        }
+        "uov-msign" => {
+            let keys = uov_keys(&arg(args, 2, "seed")?)?;
+            let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+            let entry = sign_for_multisigning(&tx, &keys.classic_address(), &keys)?;
+            Ok(json!({ "Signer": entry }))
+        }
+        "uov-pqkeyset-a" => {
+            let keys = uov_keys(&arg(args, 2, "seed")?)?;
+            let fields: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
+            let tx = merged(
+                pq_key_set::publish_key(account, keys.verifying_key())?,
+                &fields,
+            );
+            let signed = pq_key_set::sign_with_published_key(&tx, &keys)?;
+            pq_key_set::check_pq_key_set(&signed)?;
+            Ok(merged(signed_json(&signed, &[])?, &uov_extra(&keys)?))
+        }
+        "uov-pqkeyset-b" => {
+            let pq = uov_keys(&arg(args, 2, "uov seed")?)?;
+            let sender = typed_keys(
+                &arg(args, 3, "sender seed")?,
+                &arg(args, 4, "sender key type")?,
+            )?;
+            let fields: Value = serde_json::from_str(&arg(args, 5, "tx json")?)?;
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
+            let tx = merged(
+                merged(
+                    pq_key_set::publish_key(account, pq.verifying_key())?,
+                    &fields,
+                ),
+                &json!({"SigningPubKey": hex::encode_upper(sender.public_key())}),
+            );
+            let proven = pq_key_set::add_pq_key_signature(&tx, &pq)?;
+            let signed = sign_transaction(&proven, &sender)?;
+            pq_key_set::check_pq_key_set(&signed)?;
+            let checks = json!({
+                "verify": verify_transaction(&signed)?,
+                "pq_key_signature_verifies": pq_key_set::verify_pq_key_signature(&signed)?,
+                "pq_key_signature_len": hex_len(&signed, "PQKeySignature"),
+            });
+            Ok(merged(
+                merged(signed_json(&signed, &[])?, &uov_extra(&pq)?),
+                &checks,
+            ))
+        }
+        "uov-pqdelete" => {
+            let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let fields: Value = serde_json::from_str(&arg(args, 4, "tx json")?)?;
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
+            let key_id: [u8; 20] = hex::decode(arg(args, 5, "key id hex")?.trim())?
+                .try_into()
+                .map_err(|_| "a key id is 20 bytes")?;
+            let tx = merged(pq_key_set::delete_key(account, &key_id)?, &fields);
+            pq_key_set::check_pq_key_set(&tx)?;
+            let own = if keys.key_type() == KeyType::Uov {
+                vec![keys.verifying_key().to_vec()]
+            } else {
+                Vec::new()
+            };
+            signed_json(&sign_transaction(&tx, &keys)?, &own)
+        }
+        "uov-fee" => {
+            let base: u64 = arg(args, 2, "base fee")?.parse()?;
+            let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+            Ok(json!({ "fee_drops": cost::transaction_fee_drops(&tx, 0, base, 0)? }))
+        }
+        "uov-verify" => {
+            let text = arg(args, 2, "blob hex")?;
+            let blob = hex::decode(text.trim())?;
+            let nodes = (3..args.len())
+                .map(|i| -> Result<Value> {
+                    Ok(serde_json::from_str::<Value>(&arg(args, i, "node json")?)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tx = decode_transaction_binary(&blob)?;
+            let check = verify_transaction_with_keys(&tx, &entries_lookup(&nodes)?)?;
+            Ok(json!({
+                "tx_json": tx,
+                "tx_blob": hex::encode_upper(&blob),
+                "check": check_name(&check),
+                "entries": nodes.len(),
+                "signing_pub_key_len": hex_len(&tx, "SigningPubKey"),
+                "reencodes_to_same_blob": encode_transaction_json(&tx)? == blob,
+                "hash": transaction_id(&blob).to_string(),
+            }))
+        }
+        "uov-forge-ref" => {
+            // The signature stays; only the reference changes, to another published key.
+            let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
+            let other = uov_keys(&arg(args, 3, "seed")?)?;
+            let tx = merged(
+                decode_transaction_binary(&blob)?,
+                &json!({"SigningPubKey": hex::encode_upper(other.public_key())}),
+            );
+            let forged = encode_transaction_json(&tx)?;
+            Ok(json!({
+                "tx_json": tx,
+                "tx_blob": hex::encode_upper(&forged),
+                "hash": transaction_id(&forged).to_string(),
+                "reference": hex::encode_upper(other.public_key()),
+            }))
+        }
+        "uov-batch" => {
+            let outer = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let mut tx: Value = serde_json::from_str(&arg(args, 4, "batch json")?)?;
+            let mut own = Vec::new();
+            let mut signers = Vec::new();
+            for i in 5..args.len() {
+                let spec = arg(args, i, "signer")?;
+                let parts: Vec<&str> = spec.split(':').collect();
+                let [seed, key_type, account] = parts.as_slice() else {
+                    return Err(
+                        format!("a signer is <seed>:<key type>:<account>, got {spec}").into(),
+                    );
+                };
+                let keys = typed_keys(seed, key_type)?;
+                if keys.key_type() == KeyType::Uov {
+                    own.push(keys.verifying_key().to_vec());
+                }
+                signers.push(batch::sign_batch_as(&tx, account, &keys)?);
+            }
+            if !signers.is_empty() {
+                batch::add_batch_signers(&mut tx, signers)?;
+            }
+            if outer.key_type() == KeyType::Uov {
+                own.push(outer.verifying_key().to_vec());
+            }
+            let signed = sign_transaction(&tx, &outer)?;
+            let inner: Vec<Value> = batch::inner_transactions(&signed)?
+                .into_iter()
+                .map(|t| -> Result<Value> {
+                    let b = encode_transaction_json(t)?;
+                    Ok(json!({"hash": transaction_id(&b).to_string(), "tx_blob": hex::encode_upper(&b)}))
+                })
+                .collect::<Result<_>>()?;
+            let ids: Vec<String> = batch::inner_transaction_ids(&signed)?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            Ok(merged(
+                signed_json(&signed, &own)?,
+                &json!({"inner_transactions": inner, "inner_transaction_ids": ids}),
+            ))
+        }
+        "uov-manifest" => {
+            let master = typed_keys(
+                &arg(args, 2, "master seed")?,
+                &arg(args, 3, "master key type")?,
+            )?;
+            let signing = uov_keys(&arg(args, 4, "signing seed")?)?;
+            let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
+            manifest_json(&manifest::sign_manifest(&master, &signing, sequence, None)?)
+        }
+        "uov-revoke" => {
+            let master = typed_keys(
+                &arg(args, 2, "master seed")?,
+                &arg(args, 3, "master key type")?,
+            )?;
+            manifest_json(&manifest::revoke_master_key(&master)?)
+        }
+        "uov-envelope" => {
+            // canonicalSetManifest (SetManifest.cpp:69-101 at 8b755aec22): Account =
+            // calcAccountID(master's name), Sequence 0, Fee, empty SigningPubKey and
+            // TxnSignature, NetworkID above 1024, the manifest; nothing else.
+            let bytes = hex::decode(arg(args, 2, "manifest hex")?.trim())?;
+            let fee: u64 = arg(args, 3, "fee drops")?.parse()?;
+            let tx = json!({
+                "TransactionType": "SetManifest",
+                "Account": manifest::set_manifest_account(&bytes)?.to_string(),
+                "Sequence": 0,
+                "Fee": fee.to_string(),
+                "SigningPubKey": "",
+                "TxnSignature": "",
+                "NetworkID": xrpl_core::codec::definitions::ALPHANET_NETWORK_ID,
+                "Manifest": manifest::decode_manifest(&bytes)?,
+            });
+            let blob = encode_transaction_json(&tx)?;
+            Ok(json!({
+                "tx_json": tx,
+                "tx_blob": hex::encode_upper(&blob),
+                "hash": transaction_id(&blob).to_string(),
+            }))
+        }
+        "uov-manifest-entry" => {
+            let node: Value = serde_json::from_str(&arg(args, 2, "node json")?)?;
+            let bytes = manifest::manifest_from_entry(&node)?;
+            manifest_json(&bytes)
+        }
+        "uov-defs" => {
+            let answer: Value = serde_json::from_str(&arg(args, 2, "server_definitions answer")?)?;
+            let server = answer.get("result").unwrap_or(&answer).clone();
+            let bundled: Value = serde_json::from_str(ALPHANET_DEFINITIONS_JSON)?;
+            let alphanet = Definitions::alphanet();
+            // Refused unless the answer hashes to the hash it carries.
+            let read = Definitions::from_server_definitions(&server);
+            let mut sections = Map::new();
+            for name in [
+                "TYPES",
+                "LEDGER_ENTRY_TYPES",
+                "TRANSACTION_TYPES",
+                "TRANSACTION_RESULTS",
+                "FIELDS",
+            ] {
+                sections.insert(
+                    name.into(),
+                    compare_section(section_of(&server, name), section_of(&bundled, name)),
+                );
+            }
+            let mut pq = Vec::new();
+            for (section, names) in PQ_ITEMS {
+                for name in names {
+                    let s = section_item(section_of(&server, section), name);
+                    let b = section_item(section_of(&bundled, section), name);
+                    pq.push(json!({"section": section, "name": name, "server": s,
+                                   "alphanet": b, "equal": s == b && !s.is_null()}));
+                }
+            }
+            Ok(json!({
+                "sdk_reads_it": read.is_ok(),
+                "sdk_error": read.as_ref().err().map(ToString::to_string),
+                "server_hash": server.get("hash"),
+                "sdk_hash": read.as_ref().ok().and_then(|d| d.hash().map(str::to_owned)),
+                "sdk_profile": read.as_ref().ok().and_then(Definitions::profile).map(|p| format!("{p:?}")),
+                "alphanet_hash": alphanet.hash(),
+                "whole_hash_equal": read.as_ref().ok().and_then(Definitions::hash) == alphanet.hash(),
+                "post_quantum": pq,
+                "post_quantum_equal": pq.iter().all(|p| p.get("equal") == Some(&Value::Bool(true))),
+                "sections": sections,
+            }))
+        }
+        "uov-ledger-verify" => {
+            let text = std::fs::read_to_string(arg(args, 2, "ledger json file")?)?;
+            let answer: Value = serde_json::from_str(&text)?;
+            let answer = answer.get("result").unwrap_or(&answer);
+            let ledger = verify_ledger_response(answer)?;
+            let txs: Vec<Value> = ledger
+                .transactions
+                .iter()
+                .map(|t| {
+                    let json = t.tx_json().unwrap_or(Value::Null);
+                    json!({
+                        "id": t.id.to_string(),
+                        "type": json.get("TransactionType").cloned().unwrap_or(Value::Null),
+                        "blob_hashes_to_id": transaction_id(&t.tx_blob) == t.id,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "verified": true,
+                "ledger_hash": ledger.hash.to_string(),
+                "ledger_index": ledger.header.ledger_index,
+                "transaction_hash": ledger.header.transaction_hash.to_string(),
+                "transactions": txs,
+            }))
+        }
+        other => Err(format!(
+            "unknown command {other}: uov-keygen | uov-derive | uov-sign | uov-msign | \
+             uov-pqkeyset-a | uov-pqkeyset-b | uov-pqdelete | uov-fee | uov-verify | \
+             uov-forge-ref | uov-batch | uov-manifest | uov-revoke | uov-envelope | \
+             uov-manifest-entry | uov-defs | uov-ledger-verify"
+        )
+        .into()),
+    }
+}
+
 fn run(args: &[String]) -> Result<Value> {
     let cmd = arg(args, 1, "command")?;
+    if cmd.starts_with("uov-") {
+        return Definitions::alphanet().scope(|| run_uov(&cmd, args));
+    }
     match cmd.as_str() {
         "keygen" => keys_json(&Seed::generate_with_type(KeyType::Dilithium)),
         "derive" => keys_json(&seed(&arg(args, 2, "seed")?)?),
@@ -199,17 +718,29 @@ fn run(args: &[String]) -> Result<Value> {
         "pqkeyset-a" => {
             let keys = Keypair::from_seed(&seed(&arg(args, 2, "seed")?)?)?;
             let fields: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
-            let account = fields.get("Account").and_then(Value::as_str).ok_or("no Account")?;
-            let tx = merged(pq_key_set::publish_key(account, keys.public_key())?, &fields);
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
+            let tx = merged(
+                pq_key_set::publish_key(account, keys.public_key())?,
+                &fields,
+            );
             let signed = pq_key_set::sign_with_published_key(&tx, &keys)?;
             pq_key_set::check_pq_key_set(&signed)?;
             Ok(merged(signed_json(&signed, &[])?, &pq_extra(&keys)?))
         }
         "pqkeyset-b" => {
             let pq = Keypair::from_seed(&seed(&arg(args, 2, "pq seed")?)?)?;
-            let sender = typed_keys(&arg(args, 3, "sender seed")?, &arg(args, 4, "sender key type")?)?;
+            let sender = typed_keys(
+                &arg(args, 3, "sender seed")?,
+                &arg(args, 4, "sender key type")?,
+            )?;
             let fields: Value = serde_json::from_str(&arg(args, 5, "tx json")?)?;
-            let account = fields.get("Account").and_then(Value::as_str).ok_or("no Account")?;
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
             let tx = merged(
                 merged(pq_key_set::publish_key(account, pq.public_key())?, &fields),
                 &json!({"SigningPubKey": hex::encode_upper(sender.public_key())}),
@@ -221,12 +752,18 @@ fn run(args: &[String]) -> Result<Value> {
                 "verify": verify_transaction(&signed)?,
                 "pq_key_signature_verifies": pq_key_set::verify_pq_key_signature(&signed)?,
             });
-            Ok(merged(merged(signed_json(&signed, &[])?, &pq_extra(&pq)?), &checks))
+            Ok(merged(
+                merged(signed_json(&signed, &[])?, &pq_extra(&pq)?),
+                &checks,
+            ))
         }
         "pqdelete" => {
             let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
             let fields: Value = serde_json::from_str(&arg(args, 4, "tx json")?)?;
-            let account = fields.get("Account").and_then(Value::as_str).ok_or("no Account")?;
+            let account = fields
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("no Account")?;
             let key_id: [u8; 20] = hex::decode(arg(args, 5, "key id hex")?.trim())?
                 .try_into()
                 .map_err(|_| "a key id is 20 bytes")?;
