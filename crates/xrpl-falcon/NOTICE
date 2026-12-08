@@ -1,0 +1,33 @@
+Halcyon XRPL SDK
+Copyright 2026 James Turner (https://github.com/ilubxrp589/xrpl-sdk)
+
+This product includes software developed by James Turner
+(https://github.com/ilubxrp589/xrpl-sdk).
+
+Under section 4(d) of the Apache License, Version 2.0, this NOTICE must be
+included with any redistribution of this software or of any work derived from
+it: in a NOTICE file distributed with the work, in its documentation, or in a
+display the work generates. Works that use, copy or modify this software are
+asked to credit James Turner, with a link to the repository above, in their
+README, documentation, credits or About section.
+
+-------------------------------------------------------------------------------
+Third-party code in this crate
+-------------------------------------------------------------------------------
+
+vendor/pqclean_falcon-padded-512_clean/
+  The Falcon-512 (padded) "clean" implementation from PQClean, as liboqs
+  0.16.0 ships it (open-quantum-safe/liboqs, commit
+  5a1a854b0dc9f2141bdc771c555ee60c37950183), unchanged.
+  Copyright (c) 2017-2019 Falcon Project. Written by Thomas Pornin.
+  MIT License: see vendor/pqclean_falcon-padded-512_clean/LICENSE, which
+  also records the Falcon team's statement on patent US7308097B2.
+
+csrc/xrpl_falcon_keys.c, csrc/xrpl_falcon_keys.h
+  A port of src/libxrpl/protocol/detail/falcon_keys.c and
+  include/xrpl/protocol/detail/falcon.h of XRPLF/rippled (branch
+  xrplf/falcon, commit f8b9b53bea).
+  Copyright (c) 2011, Arthur Britto, David Schwartz, Jed McCaleb, Vinnie
+  Falco, Bob Way, Eric Lombrozo, Nikolaos D. Bougalis, Howard Hinnant.
+  Copyright (c) 2012-present, the XRP Ledger developers.
+  ISC License: see csrc/LICENSE-ISC.

@@ -1,0 +1,4 @@
+# Byte-exact files whose SHA-256 the tests check (tests/vendored.rs,
+# tests/kat.rs): no end-of-line conversion on any checkout.
+vendor/** -text
+tests/vectors/** -text

@@ -66,3 +66,7 @@ private_key": "DAA295BEED4E2EE94C24015B56AF626B4F21EF9F44F2B3D40FC41C90900A6BF1
 private_key": "F637FB3AE44B3646CFD3371D92B38C00AD342993E55E213E3850E72B7FCBAD4D
 private_key": "5B51B26A0157B672AABFDC5B0DC513C13ED8A21DB6B45E9BD8A02534A330748F
 private_key": "F93263D6C9612610357843362932D15225713650C6D9FD698BA2ACF1E04838B1
+# XRPLF xrpl.js fixture seed (packages/ripple-keypairs/test/fixtures/falcon.json @3522e88f8f): the family
+# seed of entropy 00..0F, rippled's own Falcon test seed (Falcon.cpp testSeed). In
+# tests/vectors/falcon_xrpljs.json, tests/falcon*.rs and crypto/falcon.rs. A published test vector.
+sp6JdwovBCsiwnMhXuvZGZtPUoGVj

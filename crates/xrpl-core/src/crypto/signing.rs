@@ -105,8 +105,9 @@ impl Seed {
     /// `wallet_propose` and `sign` read `seed` with `key_type`
     /// (`RPCHelpers.cpp`, `keypairForSignature`): a family seed (`s…`, not
     /// `sEd…`) derives any key type; an Ed25519 seed (`sEd…`) only Ed25519.
-    /// This is how a dilithium seed is read, since the string does not say
-    /// the key type. Needs the `pq` feature.
+    /// This is how a dilithium seed (and, with the `falcon` feature, a falcon
+    /// seed) is read, since the string does not say the key type. Needs the
+    /// `pq` feature.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Seed};
@@ -337,8 +338,8 @@ impl Keypair {
     /// [`CoreError::KeyDerivationFailed`] only for a secp256k1 seed with no
     /// valid key, which has no real chance of happening (see
     /// [`secp256k1::derive_keypair`](super::secp256k1::derive_keypair)). An
-    /// Ed25519 seed always derives, and so does a dilithium or a UOV seed
-    /// (the `pq` feature).
+    /// Ed25519 seed always derives, and so do a dilithium or a UOV seed (the
+    /// `pq` feature) and a falcon seed (the `falcon` feature).
     ///
     /// A UOV seed derives as `xrpld`'s `generateKeyPair(KeyType::UOV, seed)`:
     /// the 32-byte secret is SHA-512Half of the 16 bytes
@@ -357,6 +358,8 @@ impl Keypair {
                 let (secret, public_key) = super::uov::derive_keypair(&seed.bytes);
                 return Self::uov(secret, &public_key);
             }
+            #[cfg(feature = "falcon")]
+            KeyType::Falcon => super::falcon::derive_keypair(&seed.bytes)?,
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
@@ -410,8 +413,8 @@ impl Keypair {
     }
 
     /// A keypair from a secret key (32 bytes; with the `pq` feature, 2560 for
-    /// a dilithium key, and for a UOV key its 32-byte seed); the public key
-    /// is derived from it.
+    /// a dilithium key, and for a UOV key its 32-byte seed; with the `falcon`
+    /// feature, 1281 for a falcon key); the public key is derived from it.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -429,7 +432,9 @@ impl Keypair {
     /// for dilithium); for secp256k1, [`CoreError::SigningFailed`] if it is
     /// zero or not below the curve order; for dilithium,
     /// [`CoreError::SigningFailed`] if it is not a well-formed ML-DSA-44
-    /// secret key (see `dilithium::public_key`).
+    /// secret key (see `dilithium::public_key`); for falcon (1281 bytes),
+    /// [`CoreError::SigningFailed`] if it is not a Falcon-512 secret key
+    /// (see `falcon::public_key`).
     pub fn from_private_key(key_type: KeyType, private_key: &[u8]) -> Result<Self, CoreError> {
         let public_key = match key_type {
             KeyType::Ed25519 => super::ed25519::public_key(private_key)?,
@@ -441,6 +446,8 @@ impl Keypair {
                 let public_key = super::uov::public_key(private_key)?;
                 return Self::uov(Zeroizing::new(private_key.to_vec()), &public_key);
             }
+            #[cfg(feature = "falcon")]
+            KeyType::Falcon => super::falcon::public_key(private_key)?,
         };
         Ok(Self {
             private_key: private_key.to_vec(),
@@ -454,7 +461,8 @@ impl Keypair {
     /// for Ed25519, compressed for secp256k1; with the `pq` feature, the
     /// raw 1312 bytes of a dilithium key, and for a UOV key the 21-byte
     /// account reference `F1` ‖ key id, which a transaction carries in place
-    /// of the key).
+    /// of the key; with the `falcon` feature, the raw 897 bytes of a falcon
+    /// key).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -488,7 +496,8 @@ impl Keypair {
     }
 
     /// The secret key: 32 bytes (2560 for a dilithium key, with the `pq`
-    /// feature; a UOV key's 32-byte seed). Treat it as you treat the seed.
+    /// feature; a UOV key's 32-byte seed; 1281 for a falcon key, with the
+    /// `falcon` feature). Treat it as you treat the seed.
     ///
     /// ```
     /// use xrpl_core::crypto::{ed25519, Keypair, Seed};
@@ -554,7 +563,8 @@ impl Keypair {
     /// With the `pq` feature, a dilithium key signs the message itself too
     /// (ML-DSA-44, pure, empty context: `dilithium::sign`),
     /// hedged with fresh random bytes, so two signatures over one message
-    /// differ; each verifies.
+    /// differ; each verifies. So does a falcon key, with the `falcon`
+    /// feature (Falcon-512, padded, 666 bytes: `falcon::sign`).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
@@ -572,7 +582,8 @@ impl Keypair {
     /// no real chance of happening. For a dilithium key, as
     /// `dilithium::sign`; without the `std`
     /// feature a dilithium key does not sign ([`CoreError::SigningFailed`]),
-    /// since hedged signing needs the operating system's random source.
+    /// since hedged signing needs the operating system's random source. For
+    /// a falcon key, as `falcon::sign` (the `falcon` feature implies `std`).
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
@@ -591,6 +602,8 @@ impl Keypair {
                 "UOV signing draws a random salt: it needs the operating system's random \
                  source (the `std` feature)",
             ))),
+            #[cfg(feature = "falcon")]
+            KeyType::Falcon => super::falcon::sign(&self.private_key, message),
         }
     }
 
@@ -666,6 +679,11 @@ impl fmt::Debug for Keypair {
 /// exactly 135 bytes). Neither form of reference (`F1`, `F2`) verifies
 /// anything by itself: it names a key held elsewhere.
 ///
+/// With the `falcon` feature, a key of 897 bytes starting `0x09` is a falcon
+/// (Falcon-512) key, as `xrpld`'s `keyAlgorithmOf` reads it (length and
+/// first byte); its signature is over the data itself (`falcon::verify`:
+/// SHAKE256(nonce ‖ data), exactly 666 bytes).
+///
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
 /// ```
@@ -690,8 +708,8 @@ impl fmt::Debug for Keypair {
 /// for any other, as [`secp256k1::verify`](super::secp256k1::verify):
 /// [`CoreError::InvalidKeyLength`] for a key of the wrong length or prefix,
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
-/// signature that is not DER. A dilithium signature that is malformed or of
-/// the wrong length is `Ok(false)`.
+/// signature that is not DER. A dilithium or falcon signature that is
+/// malformed or of the wrong length is `Ok(false)`.
 pub fn verify_signing_data(
     public_key: &[u8],
     data: &[u8],
@@ -704,6 +722,10 @@ pub fn verify_signing_data(
     #[cfg(feature = "pq")]
     if super::pq_key::key_form_type(public_key) == Some(super::pq_key::UOV_IP) {
         return super::uov::verify(public_key.get(2..).unwrap_or_default(), data, signature);
+    }
+    #[cfg(feature = "falcon")]
+    if super::falcon::is_public_key(public_key) {
+        return super::falcon::verify(public_key, data, signature);
     }
     if public_key.first() == Some(&0xED) {
         super::ed25519::verify(public_key, data, signature)

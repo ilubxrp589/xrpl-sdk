@@ -132,8 +132,9 @@ impl Wallet {
     /// Create a wallet from a base58-encoded seed and the key type to derive,
     /// as `rippled`'s `wallet_propose` takes `seed` with `key_type`: a family
     /// seed (`s…`) derives any key type, an Ed25519 seed (`sEd…`) only
-    /// Ed25519. A dilithium wallet's seed is a family seed, so it is opened
-    /// this way. Needs the `pq` feature.
+    /// Ed25519. A dilithium wallet's seed (and, with the `falcon` feature, a
+    /// falcon wallet's) is a family seed, so it is opened this way. Needs
+    /// the `pq` feature.
     ///
     /// ```
     /// use xrpl_sdk::{KeyType, Wallet};

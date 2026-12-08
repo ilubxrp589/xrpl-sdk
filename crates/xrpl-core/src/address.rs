@@ -437,8 +437,9 @@ pub fn classic_to_x_address(
 }
 
 /// The signature scheme of a key. Written as `rippled`'s `key_type` writes
-/// it (`"ed25519"`, `"secp256k1"`, and with the `pq` feature `"dilithium"`
-/// and `"uov"`): by `Display`, `FromStr` and serde.
+/// it (`"ed25519"`, `"secp256k1"`, with the `pq` feature `"dilithium"` and
+/// `"uov"`, and with the `falcon` feature `"falcon"`): by `Display`, `FromStr`
+/// and serde.
 ///
 /// ```
 /// use xrpl_core::address::KeyType;
@@ -496,6 +497,30 @@ pub enum KeyType {
     /// ```
     #[cfg(feature = "pq")]
     Uov,
+    /// Falcon-512 (round 3, padded signatures), the post-quantum scheme
+    /// XRPLF's `xrplf/falcon` branch of `xrpld` and the AlphaNet test network
+    /// call `falcon` (`KeyType::Falcon = 5`, internal, never on the wire). It
+    /// is in no `rippled` release: a ledger takes these keys only where the
+    /// `QuantumFalcon` amendment is enabled. Needs the `falcon` feature
+    /// (which builds C code, see `crypto::falcon`).
+    ///
+    /// A falcon seed is an ordinary `s…` seed (the secp256k1 prefix, `0x21`),
+    /// as for dilithium: the key type is always given with the seed
+    /// ([`Seed::from_base58_with_type`](crate::crypto::Seed::from_base58_with_type)).
+    /// Its key type and tokens are the same under every numbering profile
+    /// ([`Definitions`](crate::codec::Definitions)): Falcon adds no
+    /// transaction type, field or ledger entry.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("falcon".parse::<KeyType>()?, KeyType::Falcon);
+    /// assert_eq!(KeyType::Falcon.to_string(), "falcon");
+    /// assert_eq!(serde_json::to_string(&KeyType::Falcon)?, r#""falcon""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "falcon")]
+    Falcon,
 }
 
 impl core::fmt::Display for KeyType {
@@ -507,6 +532,8 @@ impl core::fmt::Display for KeyType {
             KeyType::Dilithium => "dilithium",
             #[cfg(feature = "pq")]
             KeyType::Uov => "uov",
+            #[cfg(feature = "falcon")]
+            KeyType::Falcon => "falcon",
         })
     }
 }
@@ -515,7 +542,8 @@ impl core::str::FromStr for KeyType {
     type Err = CoreError;
 
     /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
-    /// `"dilithium"` and `"uov"`), in any case.
+    /// `"dilithium"` and `"uov"`; with the `falcon` feature, also
+    /// `"falcon"`), in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
@@ -530,7 +558,14 @@ impl core::str::FromStr for KeyType {
             if s.eq_ignore_ascii_case("uov") {
                 return Ok(KeyType::Uov);
             }
-            #[cfg(feature = "pq")]
+            #[cfg(feature = "falcon")]
+            if s.eq_ignore_ascii_case("falcon") {
+                return Ok(KeyType::Falcon);
+            }
+            #[cfg(feature = "falcon")]
+            const EXPECTED: &str =
+                "\"ed25519\", \"secp256k1\", \"dilithium\", \"uov\" or \"falcon\"";
+            #[cfg(all(feature = "pq", not(feature = "falcon")))]
             const EXPECTED: &str = "\"ed25519\", \"secp256k1\", \"dilithium\" or \"uov\"";
             #[cfg(not(feature = "pq"))]
             const EXPECTED: &str = "\"ed25519\" or \"secp256k1\"";
@@ -547,7 +582,9 @@ impl core::str::FromStr for KeyType {
 ///
 /// A dilithium seed (the `pq` feature) takes the secp256k1 prefix, as
 /// `rippled`'s `xrplf/quantum` branch writes it: the string does not say
-/// the key type, and [`decode_seed`] reads it back as secp256k1.
+/// the key type, and [`decode_seed`] reads it back as secp256k1. So does a
+/// falcon seed (the `falcon` feature; `Seed.cpp` is unchanged in
+/// `xrplf/falcon`).
 ///
 /// ```
 /// use xrpl_core::address::{decode_seed, encode_seed, KeyType};
@@ -565,6 +602,9 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
         // rippled's Seed.cpp has no dilithium or UOV seed: a family seed it is.
         #[cfg(feature = "pq")]
         KeyType::Dilithium | KeyType::Uov => &[0x21],
+        // Nor a falcon seed (xrplf/falcon's Seed.cpp is develop's).
+        #[cfg(feature = "falcon")]
+        KeyType::Falcon => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.
@@ -661,12 +701,17 @@ fn decode_seed_bytes(seed: &str) -> Result<([u8; 16], KeyType), CoreError> {
 /// and accounts. Each kind has its own version byte, so a token of one kind
 /// never reads as another. Needs the `pq` feature.
 ///
-/// | Kind | Version byte | Holds | secp256k1 / Ed25519 key | ML-DSA-44 key |
-/// |---|---|---|---|---|
-/// | [`NodePublic`](Self::NodePublic) | `0x1C` | a node's public key (33 bytes) | `n…`, 52 characters | `p…`, 1799 characters |
-/// | [`NodePrivate`](Self::NodePrivate) | `0x20` | a node's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters |
-/// | [`AccountPublic`](Self::AccountPublic) | `0x23` | an account's public key (33 bytes) | `a…`, 52 characters | `p…`, 1799 characters |
-/// | [`AccountSecret`](Self::AccountSecret) | `0x22` | an account's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters |
+/// | Kind | Version byte | Holds | secp256k1 / Ed25519 key | ML-DSA-44 key | Falcon-512 key |
+/// |---|---|---|---|---|---|
+/// | [`NodePublic`](Self::NodePublic) | `0x1C` | a node's public key (33 bytes) | `n…`, 52 characters | `p…`, 1799 characters | `hf…`, 1232 characters |
+/// | [`NodePrivate`](Self::NodePrivate) | `0x20` | a node's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters | `L9…`, 1756 characters |
+/// | [`AccountPublic`](Self::AccountPublic) | `0x23` | an account's public key (33 bytes) | `a…`, 52 characters | `p…`, 1799 characters | `ht…`, 1232 characters |
+/// | [`AccountSecret`](Self::AccountSecret) | `0x22` | an account's secret key (32 bytes) | `p…`, 51 characters | `a…`, 3503 characters | `ML…`, 1756 characters |
+///
+/// The Falcon-512 lengths and prefixes (the `falcon` feature) hold for every
+/// key: an 897-byte public key starts `0x09`, a 1281-byte secret key `0x59`
+/// (`tokens.cpp:305-337` of XRPLF's `xrplf/falcon`; the six AlphaNet
+/// validator keys are such `hf…` tokens).
 ///
 /// ```
 /// use xrpl_core::address::{decode_key_token, encode_key_token, KeyToken};
@@ -773,10 +818,23 @@ pub const MAX_KEY_TOKEN_LEN: usize = 3503;
 /// The key lengths a token of `kind` holds, as `rippled` reads them: a
 /// public key of 33 bytes starting `0x02`, `0x03` (secp256k1) or `0xED`
 /// (Ed25519), or of 1312 bytes (ML-DSA-44; `publicKeyType`, `PublicKey.cpp`);
-/// a secret key of 32 bytes or of 2560 (ML-DSA-44; `SecretKey.h`).
+/// a secret key of 32 bytes or of 2560 (ML-DSA-44; `SecretKey.h`). With the
+/// `falcon` feature, also a public key of 897 bytes starting `0x09` and a
+/// secret key of 1281 bytes, whatever its first byte (`parseBase58`,
+/// `PublicKey.cpp` and `SecretKey.cpp:460-473` of `xrplf/falcon`).
 #[cfg(feature = "pq")]
 fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
     use crate::crypto::dilithium::{PUBLIC_KEY_LEN, SECRET_KEY_LEN};
+    #[cfg(feature = "falcon")]
+    if falcon_token_key(kind, key) {
+        return Ok(());
+    }
+    #[cfg(feature = "falcon")]
+    if !kind.is_secret() && key.len() == crate::crypto::falcon::PUBLIC_KEY_LEN {
+        return Err(CoreError::ValidationError(String::from(
+            "an 897-byte public key starts 0x09 (Falcon-512)",
+        )));
+    }
     let fits = if kind.is_secret() {
         key.len() == 32 || key.len() == SECRET_KEY_LEN
     } else {
@@ -801,15 +859,33 @@ fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
     }
 }
 
+/// Whether `key` is a Falcon-512 key a token of `kind` holds: 1281 bytes
+/// for a secret token (`SecretKey`'s sizes are 32 and 1281, and `xrpld`
+/// reads any 1281 bytes as one), 897 bytes starting `0x09` for a public one
+/// (`keyAlgorithmFor`, the key's row).
+#[cfg(feature = "falcon")]
+fn falcon_token_key(kind: KeyToken, key: &[u8]) -> bool {
+    use crate::crypto::falcon;
+    if kind.is_secret() {
+        key.len() == falcon::SECRET_KEY_LEN
+    } else {
+        falcon::is_public_key(key)
+    }
+}
+
 /// Encode a node or account key as a base58check token of `kind`: its
 /// version byte, the key, and a 4-byte checksum, as `rippled`'s `toBase58`
 /// writes it. Public keys are 33 bytes (secp256k1, Ed25519) or 1312 bytes
-/// (ML-DSA-44); secret keys 32 or 2560. The string is wiped on drop (it may
-/// hold a secret key). Needs the `pq` feature.
+/// (ML-DSA-44); secret keys 32 or 2560. With the `falcon` feature, also an
+/// 897-byte Falcon-512 public key (starting `0x09`) and a 1281-byte secret
+/// key. The string is wiped on drop (it may hold a secret key). Needs the
+/// `pq` feature.
 ///
 /// A 1312-byte public key always gives 1799 characters starting `p` (not
 /// `n` or `a`, as a 33-byte key does), and a 2560-byte secret key 3503
-/// characters starting `a`.
+/// characters starting `a`. A Falcon-512 public key always gives 1232
+/// characters (`hf…` as a node key, `ht…` as an account key), and a
+/// Falcon-512 secret key 1756 (`L9…`, `ML…`).
 ///
 /// ```
 /// use xrpl_core::address::{encode_key_token, KeyToken};

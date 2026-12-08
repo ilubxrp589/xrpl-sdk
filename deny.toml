@@ -15,7 +15,16 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# fn-dsa 0.3.0 (Thomas Pornin's Falcon / FN-DSA in Rust) is public domain
+# (Unlicense). It is a test-only dependency of halcyon-xrpl-falcon, the second
+# implementation its signatures are checked against; nothing that ships links it.
+exceptions = [
+    { allow = ["Unlicense"], crate = "fn-dsa" },
+    { allow = ["Unlicense"], crate = "fn-dsa-comm" },
+    { allow = ["Unlicense"], crate = "fn-dsa-kgen" },
+    { allow = ["Unlicense"], crate = "fn-dsa-sign" },
+    { allow = ["Unlicense"], crate = "fn-dsa-vrfy" },
+]
 
 [bans]
 multiple-versions = "warn"

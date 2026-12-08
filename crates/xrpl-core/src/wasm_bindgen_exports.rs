@@ -279,6 +279,10 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         crate::address::KeyType::Dilithium | crate::address::KeyType::Uov => {
             keypair.sign_message(&message)
         }
+        // Nor as falcon, for the same reason; it would sign as the key pair
+        // does (Falcon-512 over the message itself).
+        #[cfg(feature = "falcon")]
+        crate::address::KeyType::Falcon => keypair.sign_message(&message),
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))

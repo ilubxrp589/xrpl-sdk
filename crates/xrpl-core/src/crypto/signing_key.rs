@@ -19,7 +19,9 @@ use alloc::vec::Vec;
 /// secp256k1 key signs SHA-512Half of the data
 /// ([`sha512_half`](super::sha512_half)) and returns a DER signature; with
 /// the `pq` feature, an ML-DSA-44 (dilithium) key signs the data itself
-/// (FIPS 204 pure ML-DSA with an empty context) and returns 2420 bytes. A
+/// (FIPS 204 pure ML-DSA with an empty context) and returns 2420 bytes; with
+/// the `falcon` feature, a Falcon-512 key signs the data itself too and
+/// returns a padded 666-byte signature. A
 /// secp256k1 signature with a high S is fine: the signing functions turn it
 /// into the low-S form `rippled` requires.
 ///
@@ -63,7 +65,8 @@ pub trait SigningKey {
     /// The public key as the XRP Ledger writes it (`SigningPubKey`): 33
     /// bytes, `0xED` and the key for Ed25519, the compressed point (`0x02`
     /// or `0x03`, then X) for secp256k1; with the `pq` feature, the raw 1312
-    /// bytes of an ML-DSA-44 (dilithium) key.
+    /// bytes of an ML-DSA-44 (dilithium) key; with the `falcon` feature, the
+    /// raw 897 bytes of a Falcon-512 key (starting `0x09`).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed, SigningKey};
@@ -284,13 +287,17 @@ impl SigningKey for Keypair {
 /// does) or a 21-byte account reference `F1` ‖ key id (`xrpld`
 /// `xrplf/quantum` @`683bd971f0`, `PQPublicKey.cpp:50-54`). The 1314-byte key
 /// form and the 33-byte validator reference are not signing keys
-/// (`STTx.cpp:451-453`).
+/// (`STTx.cpp:451-453`). With the `falcon` feature, also 897 bytes starting
+/// `0x09` (Falcon-512, `keyAlgorithmOf`, `KeyAlgorithm.cpp:31-42` of
+/// `xrplf/falcon`; Falcon has no reference form).
 #[cfg(feature = "std")]
 pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
     match public_key {
         [0xED | 0x02 | 0x03, ..] if public_key.len() == 33 => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if public_key.len() == super::dilithium::PUBLIC_KEY_LEN => Ok(public_key),
+        #[cfg(feature = "falcon")]
+        _ if super::falcon::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if super::pq_key::account_reference_key_id(public_key).is_some() => Ok(public_key),
         _ => Err(CoreError::SigningKeyFailed(UNTAKEN_PUBLIC_KEY.into())),
@@ -342,11 +349,16 @@ fn checked_keys<'a>(
 #[cfg(all(feature = "std", not(feature = "pq")))]
 const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
                                   0x02 / 0x03 (a compressed secp256k1 key)";
-#[cfg(all(feature = "std", feature = "pq"))]
+#[cfg(all(feature = "std", feature = "pq", not(feature = "falcon")))]
 const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
                                   0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
                                   (ML-DSA-44), nor a 21-byte account reference (F1 and a key \
                                   id)";
+#[cfg(feature = "falcon")]
+const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
+                                  0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
+                                  (ML-DSA-44), nor 897 bytes starting 0x09 (Falcon-512), nor \
+                                  a 21-byte account reference (F1 and a key id)";
 
 /// Whether `public_key` is a compressed secp256k1 key (33 bytes starting
 /// `0x02` or `0x03`), whose signatures are DER and must be low-S.
@@ -357,7 +369,7 @@ fn is_secp256k1(public_key: &[u8]) -> bool {
 
 /// A key's signature over `data`, made ready to use: a secp256k1 signature
 /// in the low-S form `rippled` requires (some KMS return a high S); an
-/// Ed25519 or ML-DSA-44 signature as it is. With `check`, it must also
+/// Ed25519, ML-DSA-44 or Falcon-512 signature as it is. With `check`, it must also
 /// verify against `public_key`, the key's verifying key (one
 /// [`checked_keys`] took).
 #[cfg(feature = "std")]
@@ -375,8 +387,8 @@ pub(crate) fn finished_signature(
     };
     if check && !verify_signing_data(public_key, data, &signature)? {
         return Err(CoreError::SigningKeyFailed(
-            "its signature does not verify against its public key (an Ed25519 key, and an \
-             ML-DSA-44 key, signs the data itself; a secp256k1 key signs SHA-512Half of the \
+            "its signature does not verify against its public key (an Ed25519, ML-DSA-44 or \
+             Falcon-512 key signs the data itself; a secp256k1 key signs SHA-512Half of the \
              data)"
                 .into(),
         ));

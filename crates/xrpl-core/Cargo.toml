@@ -26,6 +26,12 @@ wasm = ["wasm-bindgen", "js-sys", "getrandom", "std", "getrandom_03", "getrandom
 # default; the XRP Ledger takes them only where the `Quantum` (ML-DSA-44) or
 # `QuantumUOV` amendment is enabled.
 pq = ["dep:ml-dsa", "dep:shake", "dep:aes", "dep:ctr"]
+# Post-quantum keys: Falcon-512, `KeyType::Falcon`, as XRPLF's `xrplf/falcon`
+# branch and the AlphaNet test network define them. Experimental and off by
+# default; it compiles C (PQClean's falcon-padded-512 from liboqs 0.16.0,
+# through halcyon-xrpl-falcon), so it needs a C compiler. The XRP Ledger
+# takes these keys only where the `QuantumFalcon` amendment is enabled.
+falcon = ["pq", "std", "dep:xrpl-falcon"]
 
 [dependencies]
 serde = { workspace = true }
@@ -57,6 +63,8 @@ shake = { version = "0.1", default-features = false, optional = true }
 # software path). SHAKE256 comes from `shake`, above.
 aes = { version = "0.8.4", default-features = false, optional = true }
 ctr = { version = "0.9.2", default-features = false, optional = true }
+# Falcon-512 (the `falcon` feature): the C code xrpld compiles, behind a safe API.
+xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../xrpl-falcon", version = "0.8.3", optional = true }
 
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }
@@ -88,5 +96,5 @@ name = "pq_referee"
 required-features = ["pq"]
 
 [package.metadata.docs.rs]
-features = ["std", "pq"]
+features = ["std", "pq", "falcon"]
 rustdoc-args = ["--cfg", "docsrs"]
