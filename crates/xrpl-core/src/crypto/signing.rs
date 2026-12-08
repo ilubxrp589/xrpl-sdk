@@ -986,7 +986,16 @@ pub async fn sign_for_multisigning_async<K: AsyncSigningKey + ?Sized>(
 ///
 /// This checks the cryptography only. Whether the key may sign for the
 /// account (its master key, its regular key, or its signer list with enough
-/// weight) is the ledger's to say.
+/// weight) is the ledger's to say. A `SponsorSignature` is not checked here
+/// ([`transaction::sponsor`](crate::transaction::sponsor) checks it).
+///
+/// With the `pq` feature (XRPLF's `xrplf/quantum` branch at `683bd971f0`),
+/// a `PQKeySet`'s `PQKeySignature` is checked too, and a signing key may be
+/// a 21-byte account reference (the `pq_key` module). A reference to
+/// the key a `PQKeySet` publishes verifies with that key; any other has no
+/// key here, so a transaction whose signatures rest on one is an error:
+/// check it with `verify_transaction_with_keys`, which takes the
+/// `PQPublicKey` entries.
 ///
 /// ```
 /// use xrpl_core::crypto::{sign_transaction, verify_transaction, Keypair, Seed};
@@ -1016,9 +1025,143 @@ pub async fn sign_for_multisigning_async<K: AsyncSigningKey + ?Sized>(
 /// for a key or signature that is not hex, and a codec error when the
 /// transaction does not encode; for a `CounterpartySignature`, the errors of
 /// [`verify_counterparty_signature`](crate::transaction::loan::verify_counterparty_signature)
-/// (one on a transaction other than a `LoanSet` among them).
+/// (one on a transaction other than a `LoanSet` among them); with the `pq`
+/// feature, [`CoreError::ValidationError`] when a signature is by an account
+/// reference this function cannot resolve.
 #[cfg(feature = "std")]
 pub fn verify_transaction(tx: &serde_json::Value) -> Result<bool, CoreError> {
+    #[cfg(feature = "pq")]
+    let mut verifier = super::verifier::Verifier::for_transaction(tx, None);
+    #[cfg(not(feature = "pq"))]
+    let mut verifier = super::verifier::Verifier::for_transaction(tx);
+    let ok = transaction_signatures_valid(tx, &mut verifier, false)?;
+    verifier.finish(ok)
+}
+
+/// What [`verify_transaction_with_keys`] found.
+///
+/// ```
+/// use xrpl_core::crypto::SignatureCheck;
+///
+/// let unresolved = SignatureCheck::Unresolved { key_ids: vec![[7; 20]] };
+/// assert!(!unresolved.is_valid());
+/// assert!(SignatureCheck::Valid.is_valid());
+/// ```
+#[cfg(all(feature = "std", feature = "pq"))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignatureCheck {
+    /// Every signature verifies, each by reference resolved to its key.
+    Valid,
+    /// A signature does not verify, or the transaction is signed in a way
+    /// `xrpld` refuses whatever the signatures (see [`verify_transaction`]),
+    /// or a reference resolved to an entry that is not the key its key id
+    /// names.
+    Invalid,
+    /// Every signature that could be checked verifies, but these account
+    /// references (their key ids, in the order met) name keys the lookup did
+    /// not find. `xrpld` defers such a transaction the same way: it does not
+    /// relay or apply it while the key is unknown, and in a ledger it gives
+    /// `terNO_PQ_KEY` (`STTx.cpp:479-482`, `Transactor.cpp:989-1020`,
+    /// `PeerImp.cpp:3255-3262`).
+    Unresolved {
+        /// The key ids of the references that were not resolved.
+        key_ids: Vec<[u8; 20]>,
+    },
+}
+
+#[cfg(all(feature = "std", feature = "pq"))]
+impl SignatureCheck {
+    /// Whether every signature verified ([`SignatureCheck::Valid`]).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid)
+    }
+}
+
+/// Whether a signed transaction's signatures verify, as `xrpld`'s
+/// `STTx::checkSign` checks them on XRPLF's `xrplf/quantum` branch
+/// (`683bd971f0`, `STTx.cpp:299-345`), with `keys` to find the key of each
+/// **account reference**: a `SigningPubKey` of 21 bytes, `F1` ‖ key id, in
+/// any signature object (see [`pq_key`](super::pq_key)).
+///
+/// Each signature is checked as `verifyAnyKey` checks it
+/// (`STTx.cpp:461-490`): a key the ledger takes (33 or 1312 bytes) verifies
+/// directly; a reference to the key a `PQKeySet` publishes verifies with that
+/// key, with no lookup (proof (a)); any other reference asks `keys` for the
+/// `PQPublicKey` entry of its key id, whose key must be type 2, 1312 bytes
+/// and hash to that key id. Then, in `xrpld`'s order:
+///
+/// 1. the transaction's own signature, single or multi (as
+///    [`verify_transaction`]);
+/// 2. a `PQKeySet`'s `PQKeySignature` (proof (b)), by the key it publishes,
+///    over [`pq_key_signature_data`](crate::transaction::pq_key_set::pq_key_signature_data);
+/// 3. a `LoanSet`'s `CounterpartySignature`, and a `SponsorSignature`
+///    (single or multi), under the rules of every public network
+///    (`fixCleanup3_4_0` enabled; see
+///    [`SigningRules`](crate::transaction::loan::SigningRules));
+/// 4. a `Batch`'s `BatchSigners`.
+///
+/// This checks `SponsorSignature`, which [`verify_transaction`] leaves out.
+/// As there, whether a key may sign for its account (master key, regular
+/// key, signer list) is the ledger's to say; so is whether the `Quantum`
+/// amendment is enabled, without which `xrpld` refuses every reference.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::crypto::pq_key::{AccountReference, PqKeys};
+/// use xrpl_core::crypto::{sign_transaction, verify_transaction_with_keys, KeyType, Keypair,
+///     Seed, SignatureCheck};
+///
+/// let keys = Keypair::from_seed(&Seed::from_bytes([3; 16], KeyType::Dilithium))?;
+/// let tx = json!({"TransactionType": "AccountSet", "Account": keys.classic_address(),
+///     "Fee": "10", "Sequence": 1});
+/// let signed = sign_transaction(&tx, &AccountReference::new(keys.clone())?)?;
+/// // With the published key, the reference resolves and the signature verifies.
+/// let published = PqKeys::new([keys.public_key().to_vec()]);
+/// assert_eq!(verify_transaction_with_keys(&signed, &published)?, SignatureCheck::Valid);
+/// // Without it, the signature cannot be checked.
+/// let check = verify_transaction_with_keys(&signed, &PqKeys::default())?;
+/// assert_eq!(check, SignatureCheck::Unresolved { key_ids: vec![*keys.account_id().as_bytes()] });
+/// // A key that is not the one the reference names: invalid.
+/// let other = Keypair::from_seed(&Seed::from_bytes([4; 16], KeyType::Dilithium))?;
+/// let liar = |_: &[u8; 20]| Some(xrpl_core::crypto::pq_key::PqPublicKeyEntry::ml_dsa_44(
+///     other.public_key().to_vec()));
+/// assert_eq!(verify_transaction_with_keys(&signed, &liar)?, SignatureCheck::Invalid);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`verify_transaction`] (an unresolved reference is
+/// [`SignatureCheck::Unresolved`], not an error), and those of
+/// [`verify_sponsor_signature`](crate::transaction::sponsor::verify_sponsor_signature)
+/// for a malformed `SponsorSignature`.
+#[cfg(all(feature = "std", feature = "pq"))]
+pub fn verify_transaction_with_keys(
+    tx: &serde_json::Value,
+    keys: &dyn super::pq_key::PqKeyLookup,
+) -> Result<SignatureCheck, CoreError> {
+    let mut verifier = super::verifier::Verifier::for_transaction(tx, Some(keys));
+    if !transaction_signatures_valid(tx, &mut verifier, true)? {
+        return Ok(SignatureCheck::Invalid);
+    }
+    let key_ids = verifier.into_unresolved();
+    Ok(if key_ids.is_empty() {
+        SignatureCheck::Valid
+    } else {
+        SignatureCheck::Unresolved { key_ids }
+    })
+}
+
+/// The checks of [`verify_transaction`] (and, with `sponsor`, of a
+/// `SponsorSignature`), each signature through `verifier`.
+#[cfg(feature = "std")]
+fn transaction_signatures_valid(
+    tx: &serde_json::Value,
+    verifier: &mut super::verifier::Verifier<'_>,
+    sponsor: bool,
+) -> Result<bool, CoreError> {
     use crate::codec::encode_for_multisigning;
     let invalid = |m: &str| CoreError::ValidationError(m.to_string());
     fn text<'a>(v: Option<&'a serde_json::Value>, name: &str) -> Result<&'a str, CoreError> {
@@ -1058,7 +1201,7 @@ pub fn verify_transaction(tx: &serde_json::Value) -> Result<bool, CoreError> {
             if key.is_empty() {
                 return Ok(false);
             }
-            verify_signing_data(&key, &crate::codec::encode_for_signing(tx)?, &signature)?
+            verifier.verify(&key, &crate::codec::encode_for_signing(tx)?, &signature)?
         }
         (false, Some(signers)) => {
             if !text(tx.get("SigningPubKey"), "SigningPubKey")?.is_empty() {
@@ -1092,21 +1235,39 @@ pub fn verify_transaction(tx: &serde_json::Value) -> Result<bool, CoreError> {
                 )?)?;
                 let signature = hex(text(signer.get("TxnSignature"), "a signer's TxnSignature")?)?;
                 let data = encode_for_multisigning(tx, account)?;
-                all &= verify_signing_data(&key, &data, &signature)?;
+                all &= verifier.verify(&key, &data, &signature)?;
             }
             all
         }
     };
+    // A PQKeySet's proof (b): the key it publishes signs as Account's own
+    // multi-signer would (STTx.cpp:316-324).
+    #[cfg(feature = "pq")]
+    let signed = if signed && tx.get("PQKeySignature").is_some() {
+        crate::transaction::pq_key_set::pq_key_signature_valid(tx, verifier)?
+    } else {
+        signed
+    };
     let signed = if signed && tx.get("CounterpartySignature").is_some() {
-        crate::transaction::loan::verify_counterparty_signature(
+        crate::transaction::loan::counterparty_signature_valid(
             tx,
             crate::transaction::loan::SigningRules::Current,
+            verifier,
+        )?
+    } else {
+        signed
+    };
+    let signed = if sponsor && signed && tx.get("SponsorSignature").is_some() {
+        crate::transaction::sponsor::sponsor_signature_valid(
+            tx,
+            crate::transaction::loan::SigningRules::Current,
+            verifier,
         )?
     } else {
         signed
     };
     if signed && tx.get("BatchSigners").is_some() {
-        return crate::transaction::batch::verify_batch_signers(tx);
+        return crate::transaction::batch::batch_signers_valid(tx, verifier);
     }
     Ok(signed)
 }

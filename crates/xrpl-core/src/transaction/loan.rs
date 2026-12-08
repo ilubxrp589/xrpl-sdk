@@ -86,7 +86,8 @@ use crate::address::decode_account_id;
 use crate::codec::encode::read_uint32;
 use crate::codec::encode_for_signing;
 use crate::crypto::signing_key::{checked_public_key, sign_with, sign_with_async};
-use crate::crypto::{verify_signing_data, AsyncSigningKey, SigningKey, MAX_MULTISIGNERS};
+use crate::crypto::verifier::Verifier;
+use crate::crypto::{AsyncSigningKey, SigningKey, MAX_MULTISIGNERS};
 use crate::types::Hash256;
 use crate::CoreError;
 use serde_json::{json, Map, Value};
@@ -723,6 +724,18 @@ pub fn add_counterparty_signers(tx: &mut Value, signers: Vec<Signer>) -> Result<
 /// [`CoreError::SigningFailed`] for a malformed key (or secp256k1
 /// signature). A signature that does not match is `Ok(false)`, not an error.
 pub fn verify_counterparty_signature(tx: &Value, rules: SigningRules) -> Result<bool, CoreError> {
+    let mut verifier = Verifier::plain();
+    let ok = counterparty_signature_valid(tx, rules, &mut verifier)?;
+    verifier.finish(ok)
+}
+
+/// [`verify_counterparty_signature`] with `verifier`, which resolves
+/// account references (the `pq` feature) and records the ones it cannot.
+pub(crate) fn counterparty_signature_valid(
+    tx: &Value,
+    rules: SigningRules,
+    verifier: &mut Verifier<'_>,
+) -> Result<bool, CoreError> {
     let fields = signed_fields(tx)?;
     let invalid = |m: &str| CoreError::ValidationError(format!("CounterpartySignature: {m}"));
     let cs = match tx.get("CounterpartySignature") {
@@ -752,7 +765,7 @@ pub fn verify_counterparty_signature(tx: &Value, rules: SigningRules) -> Result<
         };
         let mut data = rules.single_signing_prefix().to_vec();
         data.extend_from_slice(&fields);
-        return verify(&public_key, &data, &signature);
+        return verifier.verify_hex(&public_key, &data, &signature);
     }
     // Multi-signed: Signers and no signature of its own.
     let Some(signers) = signers.filter(|s| signature.is_none() && !s.is_empty()) else {
@@ -780,19 +793,10 @@ pub fn verify_counterparty_signature(tx: &Value, rules: SigningRules) -> Result<
         previous = Some(id);
         let mut data = start.clone();
         data.extend_from_slice(&id);
-        all &= verify(field("SigningPubKey")?, &data, field("TxnSignature")?)?;
+        let key = field("SigningPubKey")?;
+        all &= !key.is_empty() && verifier.verify_hex(key, &data, field("TxnSignature")?)?;
     }
     Ok(all)
-}
-
-/// A signature over XRPL signing data, as `rippled` verifies it.
-fn verify(public_key_hex: &str, data: &[u8], signature_hex: &str) -> Result<bool, CoreError> {
-    let key = hex::decode(public_key_hex).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
-    let sig = hex::decode(signature_hex).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
-    if key.is_empty() {
-        return Ok(false);
-    }
-    verify_signing_data(&key, data, &sig)
 }
 
 #[cfg(test)]

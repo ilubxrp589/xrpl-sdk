@@ -6,6 +6,9 @@
 //!   [`models::TxModel::validate`] for `rippled`'s checks that need no ledger.
 //! - [`batch`]: `Batch` (XLS-56) — inner transactions, `BatchSigners`, the fee.
 //! - [`loan`]: `LoanSet` (XLS-66) — the counterparty's `CounterpartySignature`.
+//! - [`sponsor`]: a sponsor's `SponsorSignature`.
+//! - `pq_key_set` (the `pq` feature): `PQKeySet`, publishing an ML-DSA-44 key
+//!   to sign by reference (XRPLF's `xrplf/quantum` branch).
 //! - [`cost`]: what `rippled` charges for a transaction.
 //! - [`metadata`]: what a transaction in a ledger did ([`TransactionMetadata`]).
 //!
@@ -21,6 +24,10 @@ pub mod loan;
 pub mod metadata;
 #[cfg(feature = "std")]
 pub mod models;
+#[cfg(all(feature = "std", feature = "pq"))]
+pub mod pq_key_set;
+#[cfg(feature = "std")]
+pub mod sponsor;
 
 #[cfg(feature = "std")]
 pub use metadata::{AffectedNode, DeliveredAmount, TransactionMetadata};

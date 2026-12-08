@@ -56,7 +56,8 @@ const TF_INNER_BATCH_TXN: u32 = 0x4000_0000;
 use crate::address::decode_account_id;
 use crate::codec::encode::read_uint32;
 use crate::crypto::signing::public_key_to_account_id;
-use crate::crypto::{verify_signing_data, AsyncSigningKey, SigningKey};
+use crate::crypto::verifier::Verifier;
+use crate::crypto::{AsyncSigningKey, SigningKey};
 use crate::hashes::hash_signed_tx;
 use crate::types::{AccountId, Hash256};
 use crate::CoreError;
@@ -935,6 +936,17 @@ pub fn required_batch_signers(batch: &Value) -> Result<Vec<String>, CoreError> {
 /// malformed key (or secp256k1 signature). A signature that does not match is
 /// `Ok(false)`, not an error.
 pub fn verify_batch_signers(batch: &Value) -> Result<bool, CoreError> {
+    let mut verifier = Verifier::plain();
+    let ok = batch_signers_valid(batch, &mut verifier)?;
+    verifier.finish(ok)
+}
+
+/// [`verify_batch_signers`] with `verifier`, which resolves account
+/// references (the `pq` feature) and records the ones it cannot.
+pub(crate) fn batch_signers_valid(
+    batch: &Value,
+    verifier: &mut Verifier<'_>,
+) -> Result<bool, CoreError> {
     let data = batch_signing_data(batch)?;
     let required = required_batch_signers(batch)?;
     let signers: Vec<BatchSigner> = match batch.get("BatchSigners") {
@@ -956,7 +968,7 @@ pub fn verify_batch_signers(batch: &Value) -> Result<bool, CoreError> {
         let mut own = data.clone();
         own.extend_from_slice(&decode_account_id(&signer.account)?);
         let ok = match (&signer.txn_signature, &signer.signers) {
-            (Some(sig), None) => verify(&signer.signing_pub_key, &own, sig)?,
+            (Some(sig), None) => verifier.verify_hex(&signer.signing_pub_key, &own, sig)?,
             (None, Some(nested)) if !nested.is_empty() && nested.len() <= MAX_NESTED_SIGNERS => {
                 let ids = nested
                     .iter()
@@ -969,7 +981,7 @@ pub fn verify_batch_signers(batch: &Value) -> Result<bool, CoreError> {
                 for (s, id) in nested.iter().zip(&ids) {
                     let mut d = own.clone();
                     d.extend_from_slice(id);
-                    all &= verify(&s.signing_pub_key, &d, &s.txn_signature)?;
+                    all &= verifier.verify_hex(&s.signing_pub_key, &d, &s.txn_signature)?;
                 }
                 all
             }
@@ -994,13 +1006,6 @@ fn sorted_by_account_id<T>(
         .collect::<Result<Vec<_>, CoreError>>()?;
     keyed.sort_by_key(|(k, _)| *k);
     Ok(keyed.into_iter().map(|(_, i)| i).collect())
-}
-
-/// A signature over XRPL signing data, as `rippled` verifies it.
-fn verify(public_key_hex: &str, data: &[u8], signature_hex: &str) -> Result<bool, CoreError> {
-    let key = hex::decode(public_key_hex).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
-    let sig = hex::decode(signature_hex).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
-    verify_signing_data(&key, data, &sig)
 }
 
 /// The `Fee` (drops) a batch needs when each inner transaction costs the

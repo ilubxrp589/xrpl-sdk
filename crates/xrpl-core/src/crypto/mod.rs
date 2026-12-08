@@ -42,6 +42,8 @@ pub mod secret_numbers;
 /// Seeds, key pairs and transaction signing.
 pub mod signing;
 pub(crate) mod signing_key;
+#[cfg(feature = "std")]
+pub(crate) mod verifier;
 mod wordlists;
 
 pub use crate::address::KeyType;
@@ -55,6 +57,8 @@ pub use signing::{
     sign_for_multisigning, sign_for_multisigning_async, sign_transaction, sign_transaction_async,
     verify_transaction, MAX_MULTISIGNERS,
 };
+#[cfg(all(feature = "std", feature = "pq"))]
+pub use signing::{verify_transaction_with_keys, SignatureCheck};
 pub use signing_key::{AsyncSigningKey, SigningKey};
 
 use sha2::{Digest, Sha512};
