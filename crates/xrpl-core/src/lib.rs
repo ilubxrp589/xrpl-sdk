@@ -193,6 +193,8 @@ pub mod flags;
 pub mod hashes;
 #[cfg(feature = "std")]
 pub mod ledger;
+#[cfg(feature = "std")]
+pub mod manifest;
 mod maybe_send;
 mod number_text;
 pub mod transaction;

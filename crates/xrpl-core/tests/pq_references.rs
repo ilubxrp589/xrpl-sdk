@@ -543,3 +543,31 @@ fn a_key_form_or_validator_reference_does_not_sign() {
         ));
     }
 }
+
+/// A validator manifest with an ML-DSA-44 master key and an ML-DSA-44
+/// signing key holds both full keys (never a reference) and is 7,482 bytes
+/// without `Domain` or `Version`: `Sequence` 5, `PublicKey` and
+/// `SigningPubKey` 1 + 2 + 1312 each, `Signature` 1 + 2 + 2420,
+/// `MasterSignature` 2 + 2 + 2420. A `SetManifest` for it costs
+/// base × (100 + 10 × 7482) (`SetManifest.cpp:159-189`).
+#[test]
+fn an_ml_dsa_44_manifest() {
+    use xrpl_core::manifest;
+    let (master, signing) = (alice(), bob());
+    let bytes = manifest::sign_manifest(&master, &signing, 1, None).unwrap();
+    assert_eq!(bytes.len(), 7482);
+    assert!(manifest::verify_manifest(&bytes).unwrap());
+    let json = manifest::decode_manifest(&bytes).unwrap();
+    assert_eq!(json["PublicKey"], hex::encode_upper(master.public_key()));
+    assert_eq!(json["SigningPubKey"], hex::encode_upper(signing.public_key()));
+    // Each signature byte matters, and a reference is never a manifest key.
+    for at in [10, 3000, 7000] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        assert!(!manifest::verify_manifest(&changed).unwrap_or(false), "byte {at}");
+    }
+    assert!(manifest::sign_manifest(&AccountReference::new(master.clone()).unwrap(), &signing, 1, None).is_err());
+    assert!(manifest::sign_manifest(&master, &master, 1, None).is_err());
+    let revoked = manifest::revoke_master_key(&master).unwrap();
+    assert!(manifest::verify_manifest(&revoked).unwrap());
+}
