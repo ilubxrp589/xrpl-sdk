@@ -97,6 +97,7 @@
 //! | fields | `PQPublicKey`, `PQKeyID`, `PQKeySignature` | same names, nth 246, 254, 247 | `KeyForm`, `KeyID`, `KeySignature` |
 //! | ledger entry, key space | `PQPublicKey` 0x0092, `'k'` | `PQPublicKey` **0x0214**, **`'8'`** | `PublishedKey` 0x0092, `'k'` |
 //! | no entry for a reference | `terNO_PQ_KEY` −80 | `terNO_PQ_KEY` **−1** | `terNO_PUBLISHED_KEY` −80 |
+//! | a `PQKeySignature` that does not verify | refused at `submit` ("fails local checks") | `tefBAD_SIGNATURE` at `submit` (`preflightSigValidated`, `PQKeySet.cpp:112-128`); not applied | not run |
 //! | amendment | `Quantum` | `QuantumUOV` | `QuantumUOV` |
 //!
 //! Both proofs and every rule of [`check_pq_key_set`] are otherwise the same:
@@ -105,6 +106,13 @@
 //! `666fc1d9d2`). On AlphaNet a publishing `PQKeySet`'s metadata carries the
 //! whole key (its `PQPublicKeyData` has no `kSmdNever` there,
 //! `sfields.macro:340` at `8b755aec22`).
+//!
+//! XRPLF's `xrpld` at `8b755aec22` applied all of this on 2026-12-08 (the lab's
+//! referee, UOV suite U2-U5): the fee to the drop (46,602 refused with
+//! `telINSUF_FEE_P`, 46,603 applied), both proofs, the entry at
+//! [`keylet::pq_public_key`](crate::hashes::keylet::pq_public_key) in AlphaNet's
+//! scope, the key in the metadata, `tecDUPLICATE`, delete by key id, and
+//! `terNO_PQ_KEY` (−1) for a reference no entry holds.
 //!
 //! ```
 //! use xrpl_core::codec::Definitions;
