@@ -286,6 +286,26 @@ impl Prices {
         cost.base_fees = cost.base_fees.saturating_add(self.extra_base_fees);
         cost.drops(self.base_fee, self.owner_reserve)
     }
+
+    /// What a `PQKeySet` that publishes a key pays beyond its base cost
+    /// (XRPLF `xrplf/quantum` @`683bd971f0`, `PQKeySet.cpp:46-61`):
+    /// base fee × the bytes of its `PQPublicKey` / 10, here at the
+    /// open-ledger fee and rounded up, so it is never short (`xrpld` rounds
+    /// down at the unescalated base fee). Zero for any other transaction.
+    fn pq_key_set_publication(&self, tx: &Value) -> Result<u64, ClientError> {
+        if tx.get("TransactionType").and_then(Value::as_str) != Some("PQKeySet") {
+            return Ok(0);
+        }
+        let Some(key) = tx.get("PQPublicKey").and_then(Value::as_str) else {
+            return Ok(0); // deleting: the normal fee
+        };
+        let bytes = hex::decode(key)
+            .map_err(|e| ClientError::InvalidRequest(format!("PQPublicKey is not hex: {e}")))?
+            .len();
+        let bytes = u128::try_from(bytes).unwrap_or(u128::MAX);
+        let extra = u128::from(self.base_fee).saturating_mul(bytes).div_ceil(10);
+        Ok(u64::try_from(extra).unwrap_or(u64::MAX))
+    }
 }
 
 /// `value` (a field of the `fee` answer) as a whole number of drops.
@@ -1296,6 +1316,120 @@ pub trait Client: Transport {
         }
     }
 
+    /// The `PQPublicKey` entry of the post-quantum key whose key id is
+    /// `key_id` (`ledger_entry` with `pq_public_key`; XRPLF's
+    /// `xrplf/quantum` branch at `683bd971f0`), or `None` when that ledger
+    /// holds none (`entryNotFound`). It is what a signature by account
+    /// reference needs: pass it to
+    /// `xrpl_core::crypto::verify_transaction_with_keys` through a lookup.
+    /// `xrpld` itself reads the **open** ledger ([`LedgerIndex::Current`])
+    /// when it checks a submitted or relayed transaction
+    /// (`PeerImp.cpp:3196`). Needs the `pq` feature.
+    ///
+    /// ```no_run
+    /// # async fn run(client: impl xrpl_client::Client) -> Result<(), xrpl_client::ClientError> {
+    /// use xrpl_client::types::LedgerIndex;
+    ///
+    /// // The key id of an ML-DSA-44 key is its account ID.
+    /// let key_id = xrpl_core::address::decode_account_id("rajLbcNJhGJGb8BsGMaaGBzRMvhgja9oZB")?;
+    /// if let Some(entry) = client.pq_public_key(&key_id, LedgerIndex::Current).await? {
+    ///     assert_eq!(entry.key_for(&key_id).map(<[u8]>::len), Some(1312));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::request`] other than `entryNotFound`, and
+    /// [`ClientError::UnexpectedResponse`] for an answer that is not a
+    /// `PQPublicKey` entry.
+    #[cfg(feature = "pq")]
+    fn pq_public_key(
+        &self,
+        key_id: &[u8; 20],
+        ledger: LedgerIndex,
+    ) -> impl Future<Output = Result<Option<xrpl_core::crypto::pq_key::PqPublicKeyEntry>, ClientError>>
+           + MaybeSend {
+        let request = PqPublicKeyRequest::for_key_id(key_id).with_ledger_index(ledger);
+        async move {
+            let entry = match self.request(&request).await {
+                Ok(entry) => entry,
+                Err(ClientError::RpcError { code, .. }) if code == "entryNotFound" => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let node = entry
+                .node
+                .map(|n| n.to_value())
+                .transpose()
+                .map_err(|e| ClientError::UnexpectedResponse(format!("PQPublicKey entry: {e}")))?
+                .ok_or_else(|| ClientError::UnexpectedResponse("ledger_entry: no node".into()))?;
+            xrpl_core::crypto::pq_key::PqPublicKeyEntry::from_json(&node)
+                .map(Some)
+                .map_err(|e| ClientError::UnexpectedResponse(e.to_string()))
+        }
+    }
+
+    /// The `Manifest` entry stored at `public_key` (a validator's master
+    /// key, or its current signing key), with `ledger_entry`'s
+    /// `manifest_entry` (the `OnChainManifests` amendment of XRPLF's
+    /// `xrplf/quantum` branch at `683bd971f0`). The entry holds the
+    /// manifest field by field: `Account`, `PublicKey`, `SigningPubKey`,
+    /// `Sequence`, `Domain`, `MasterSignature`, `Signature`, `ManifestID` (the
+    /// other copy) (`ledger_entries.macro:643-660`). Its ID is
+    /// `xrpl_core::hashes::keylet::manifest(public_key)`.
+    ///
+    /// ```no_run
+    /// # async fn run(client: impl xrpl_client::Client, master: Vec<u8>) -> Result<(), xrpl_client::ClientError> {
+    /// use xrpl_client::types::LedgerIndex;
+    ///
+    /// let entry = client.manifest_entry(&master, LedgerIndex::Validated).await?;
+    /// println!("{:?}", entry.node);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::RpcError`] (`entryNotFound`) when that ledger holds no
+    /// manifest at that key, and the errors of [`Client::request`].
+    fn manifest_entry(
+        &self,
+        public_key: &[u8],
+        ledger: LedgerIndex,
+    ) -> impl Future<Output = Result<LedgerEntryResult, ClientError>> + MaybeSend {
+        let request = ManifestEntryRequest::for_public_key(public_key).with_ledger_index(ledger);
+        async move { self.request(&request).await }
+    }
+
+    /// Put a validator manifest on the ledger: `submit` with `manifest`
+    /// (the `OnChainManifests` amendment of XRPLF's `xrplf/quantum` branch at
+    /// `683bd971f0`; [`SubmitManifestRequest`]). The server builds the
+    /// `SetManifest` itself, paid by the master key's account; the engine
+    /// result is sorted as for [`Client::submit`]. Its `tx_json` is the
+    /// envelope, with its `hash`.
+    ///
+    /// ```no_run
+    /// # async fn run(client: impl xrpl_client::Client, manifest: Vec<u8>) -> Result<(), xrpl_client::ClientError> {
+    /// let preliminary = client.submit_manifest(&manifest).await?;
+    /// println!("SetManifest {:?}", preliminary.tx_json.as_ref().and_then(|t| t.get("hash")));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::submit`]; `xrpld` answers `notEnabled` without the
+    /// amendment and `invalidParams` for a manifest that does not parse or
+    /// verify.
+    fn submit_manifest(
+        &self,
+        manifest: &[u8],
+    ) -> impl Future<Output = Result<SubmitResult, ClientError>> + MaybeSend {
+        let request = SubmitManifestRequest::new(hex::encode_upper(manifest));
+        async move { classify_submit(self.request(&request).await?) }
+    }
+
     /// The rules a `LoanSet`'s counterparty signs under on this server's
     /// network
     /// ([`loan::SigningRules`](xrpl_core::transaction::loan::SigningRules)):
@@ -1621,7 +1755,10 @@ pub trait Client: Transport {
                 .transpose()?;
             // Refuse a fee above the cap before changing anything.
             let fee = match (prices, cost) {
-                (Some(p), Some(c)) if !is_batch => Some(capped_fee(p.of(c), self.max_fee_drops())?),
+                (Some(p), Some(c)) if !is_batch => Some(capped_fee(
+                    p.of(c).saturating_add(p.pq_key_set_publication(tx)?),
+                    self.max_fee_drops(),
+                )?),
                 _ => None,
             };
 
@@ -3125,6 +3262,67 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A PQKeySet that publishes a key (XRPLF xrplf/quantum @683bd971f0,
+    /// PQKeySet.cpp:46-61) pays base + base × 1314 / 10 at a 10-drop fee:
+    /// 1324 drops; at an escalated open ledger the extra is scaled and
+    /// rounded up. Deleting pays the base fee.
+    #[tokio::test]
+    async fn autofill_prices_a_pq_key_set_for_the_key_it_publishes() {
+        let mock = |open: &str| {
+            Mock::default().reply("fee", json!({"drops": {"base_fee": "10", "median_fee": "10", "minimum_fee": "10", "open_ledger_fee": open}}))
+        };
+        let publish = json!({"TransactionType": "PQKeySet", "Account": "rA", "Sequence": 5,
+            "LastLedgerSequence": 9, "NetworkID": 1, "PQPublicKey": format!("F002{}", "AB".repeat(1312))});
+        let mut t = publish.clone();
+        mock("10").autofill(&mut t).await.unwrap();
+        assert_eq!(t["Fee"], "1324");
+        // 11 + ⌈11 × 1314 / 10⌉ = 11 + 1446.
+        let mut t = publish.clone();
+        mock("11").autofill(&mut t).await.unwrap();
+        assert_eq!(t["Fee"], "1457");
+        let mut delete = json!({"TransactionType": "PQKeySet", "Account": "rA", "Sequence": 5,
+            "LastLedgerSequence": 9, "NetworkID": 1, "PQKeyID": "AB".repeat(20)});
+        mock("10").autofill(&mut delete).await.unwrap();
+        assert_eq!(delete["Fee"], "10");
+    }
+
+    /// The post-quantum calls of xrplf/quantum: ledger_entry with
+    /// pq_public_key (the entry's ID) and manifest_entry, submit with a
+    /// manifest; a missing PQPublicKey entry is None.
+    #[cfg(feature = "pq")]
+    #[tokio::test]
+    async fn pq_public_key_manifest_entry_and_submit_manifest() {
+        let key = vec![7u8; 1312];
+        let key_id = xrpl_core::crypto::pq_key::key_id(&key).unwrap();
+        let mock = Mock::default()
+            .reply("ledger_entry", json!({"index": "00", "node": {"LedgerEntryType": "PQPublicKey",
+                "PQPublicKeyType": 2, "PQPublicKeyData": hex::encode_upper(&key),
+                "Owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Flags": 0}}))
+            .reply("ledger_entry", json!({"index": "00", "node": {"LedgerEntryType": "Manifest",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Sequence": 1}}))
+            .reply("submit", json!({"engine_result": "tesSUCCESS", "engine_result_code": 0,
+                "engine_result_message": "The transaction was applied.",
+                "tx_json": {"TransactionType": "SetManifest", "hash": "AB"}}));
+        let entry = mock.pq_public_key(&key_id, LedgerIndex::Current).await.unwrap().unwrap();
+        assert_eq!(entry.key_for(&key_id), Some(&key[..]));
+        let manifest = mock.manifest_entry(&[2; 33], LedgerIndex::Validated).await.unwrap();
+        assert!(manifest.node.is_some());
+        let submitted = mock.submit_manifest(&[0x24, 0, 0, 0, 1]).await.unwrap();
+        assert_eq!(submitted.engine_result, "tesSUCCESS");
+        let calls = mock.calls();
+        assert_eq!(
+            calls[0].1["pq_public_key"],
+            xrpl_core::hashes::keylet::pq_public_key(&key_id).to_string()
+        );
+        assert_eq!(calls[0].1["ledger_index"], "current");
+        assert_eq!(calls[1].1["manifest_entry"]["public_key"], "02".repeat(33));
+        assert_eq!(calls[2].1["manifest"], "2400000001");
+        // No entry: None, not an error.
+        let none = Mock::default().reply("ledger_entry", json!({"status": "error",
+            "error": "entryNotFound", "error_code": 21, "error_message": "Entry not found."}));
+        assert_eq!(none.pq_public_key(&key_id, LedgerIndex::Current).await.unwrap(), None);
     }
 
     /// A LoanSet is priced for its counterparty's signatures: the size of

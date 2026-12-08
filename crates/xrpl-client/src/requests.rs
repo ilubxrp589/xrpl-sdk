@@ -1463,6 +1463,123 @@ impl LedgerEntryRequest {
 }
 request!(LedgerEntryRequest => "ledger_entry", LedgerEntryResult);
 
+/// [`ledger_entry`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/ledger-methods/ledger_entry)
+/// of a `PQPublicKey` entry (XRPLF's `xrplf/quantum` branch at
+/// `683bd971f0`): `{"pq_public_key": <entry ID>}`. `xrpld` takes the entry's
+/// ID here, not the key id (`parsePQPublicKey`, `LedgerEntry.cpp:631-637`):
+/// [`for_key_id`](Self::for_key_id) computes it
+/// (`keylet::pq_public_key`, SHA-512Half(`00 6B` ‖ key id)).
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_client::requests::{PqPublicKeyRequest, Request};
+/// use xrpl_core::hashes::keylet;
+///
+/// let req = PqPublicKeyRequest::for_key_id(&[0xAB; 20]);
+/// assert_eq!(PqPublicKeyRequest::METHOD, "ledger_entry");
+/// assert_eq!(serde_json::to_value(&req)?, json!({
+///     "pq_public_key": keylet::pq_public_key(&[0xAB; 20]).to_string(),
+///     "ledger_index": "validated",
+/// }));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PqPublicKeyRequest {
+    /// The entry's ID, as hex.
+    pub pq_public_key: String,
+    /// The ledger the answer is from.
+    pub ledger_index: LedgerIndex,
+    /// Hex (`node_binary`) instead of JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
+}
+impl PqPublicKeyRequest {
+    /// The request for the entry of the key whose key id is `key_id` (for an
+    /// ML-DSA-44 key, its account ID; `xrpl_core::crypto::pq_key::key_id`).
+    #[must_use]
+    pub fn for_key_id(key_id: &[u8; 20]) -> Self {
+        Self {
+            pq_public_key: xrpl_core::hashes::keylet::pq_public_key(key_id).to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The ledger the answer is from (`ledger_index`).
+    #[must_use]
+    pub fn with_ledger_index(mut self, value: impl Into<LedgerIndex>) -> Self {
+        self.ledger_index = value.into();
+        self
+    }
+
+    /// Hex (`node_binary`) instead of JSON (`binary`).
+    #[must_use]
+    pub fn with_binary(mut self, value: impl Into<bool>) -> Self {
+        self.binary = Some(value.into());
+        self
+    }
+}
+request!(PqPublicKeyRequest => "ledger_entry", LedgerEntryResult);
+
+/// [`ledger_entry`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/ledger-methods/ledger_entry)
+/// of a validator's `Manifest` entry (the `OnChainManifests` amendment of
+/// XRPLF's `xrplf/quantum` branch at `683bd971f0`):
+/// `{"manifest_entry": {"public_key": <hex>}}`. A manifest is stored at its
+/// master key and, unless it is a revocation, at its current signing key;
+/// `xrpld` takes either key, as a base58 node public key or as hex
+/// (`parseManifest`, `LedgerEntry.cpp:591-626`).
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_client::requests::{ManifestEntryRequest, Request};
+///
+/// let master = [0x02; 33];
+/// let req = ManifestEntryRequest::for_public_key(&master);
+/// assert_eq!(ManifestEntryRequest::METHOD, "ledger_entry");
+/// assert_eq!(serde_json::to_value(&req)?, json!({
+///     "manifest_entry": {"public_key": "02".repeat(33)},
+///     "ledger_index": "validated",
+/// }));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ManifestEntryRequest {
+    /// `{"public_key": <hex>}`, or the entry's ID as a hex string.
+    pub manifest_entry: Value,
+    /// The ledger the answer is from.
+    pub ledger_index: LedgerIndex,
+    /// Hex (`node_binary`) instead of JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
+}
+impl ManifestEntryRequest {
+    /// The request for the copy stored at `public_key` (a master or signing
+    /// key: 33 bytes, or 1312 for ML-DSA-44).
+    #[must_use]
+    pub fn for_public_key(public_key: &[u8]) -> Self {
+        Self {
+            manifest_entry: serde_json::json!({"public_key": hex::encode_upper(public_key)}),
+            ..Default::default()
+        }
+    }
+
+    /// The ledger the answer is from (`ledger_index`).
+    #[must_use]
+    pub fn with_ledger_index(mut self, value: impl Into<LedgerIndex>) -> Self {
+        self.ledger_index = value.into();
+        self
+    }
+
+    /// Hex (`node_binary`) instead of JSON (`binary`).
+    #[must_use]
+    pub fn with_binary(mut self, value: impl Into<bool>) -> Self {
+        self.binary = Some(value.into());
+        self
+    }
+}
+request!(ManifestEntryRequest => "ledger_entry", LedgerEntryResult);
+
 // ------------------------------------------------------------ transaction
 
 /// [`simulate`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/transaction-methods/simulate):
@@ -1589,6 +1706,41 @@ impl SubmitRequest {
     }
 }
 request!(SubmitRequest => "submit", SubmitResult);
+
+/// [`submit`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/transaction-methods/submit)
+/// of a validator manifest (the `OnChainManifests` amendment of XRPLF's
+/// `xrplf/quantum` branch at `683bd971f0`): `{"manifest": <hex>}`. `xrpld`
+/// verifies the manifest's two signatures and builds the one `SetManifest`
+/// transaction for it itself (`Submit.cpp:100-139`; `SetManifest.cpp:66-97`):
+/// `Account` the master key's account, its current `Sequence`, an empty
+/// `SigningPubKey` and `TxnSignature`, and the fee
+/// base × (100 + 10 × the manifest's bytes), paid by that account. The
+/// manifest's own signatures are the authority; no key signs the envelope.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_client::requests::{Request, SubmitManifestRequest};
+///
+/// let req = SubmitManifestRequest::new("2400000001");
+/// assert_eq!(SubmitManifestRequest::METHOD, "submit");
+/// assert_eq!(serde_json::to_value(&req)?, json!({"manifest": "2400000001"}));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SubmitManifestRequest {
+    /// The serialized manifest, as hex.
+    pub manifest: String,
+}
+impl SubmitManifestRequest {
+    /// The request for `manifest` (hex).
+    pub fn new(manifest: impl Into<String>) -> Self {
+        Self {
+            manifest: manifest.into(),
+        }
+    }
+}
+request!(SubmitManifestRequest => "submit", SubmitResult);
 
 /// [`submit_multisigned`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/transaction-methods/submit_multisigned):
 /// a multi-signed transaction as JSON (with `Signers` and an empty

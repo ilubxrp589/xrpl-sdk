@@ -137,6 +137,14 @@ pub struct TxResult {
     /// Whether the ledger it is in is validated (final).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<bool>,
+    /// `true` when the transaction is as a ledger with the `WitnessSeparation`
+    /// amendment stores it, without its signatures (XRPLF's `xrplf/quantum`
+    /// branch at `683bd971f0`; `LedgerToJson.cpp:205-206`, `Tx.cpp:245-246`,
+    /// `AccountTx.cpp:395-396`). Its signatures cannot be checked, and with
+    /// `binary` its `tx_blob` does not hash to its [`hash`](Self::hash):
+    /// `xrpl_core::ledger` explains the rule. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signatures_omitted: Option<bool>,
 }
 
 impl TxResult {

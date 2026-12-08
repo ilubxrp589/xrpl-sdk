@@ -1247,6 +1247,46 @@ impl<C: Client> BlockingClient<C> {
     ) -> Result<LedgerEntryResult, ClientError> {
         self.call(|c| c.ledger_entry(index, ledger))
     }
+
+    /// [`Client::pq_public_key`]: the `PQPublicKey` entry of a key id, or
+    /// `None`. Needs the `pq` feature.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InsideAsyncRuntime`] when called inside a Tokio runtime;
+    /// otherwise the errors of [`Client::pq_public_key`].
+    #[cfg(feature = "pq")]
+    pub fn pq_public_key(
+        &self,
+        key_id: &[u8; 20],
+        ledger: LedgerIndex,
+    ) -> Result<Option<xrpl_core::crypto::pq_key::PqPublicKeyEntry>, ClientError> {
+        self.call(|c| c.pq_public_key(key_id, ledger))
+    }
+
+    /// [`Client::manifest_entry`]: the `Manifest` entry stored at a key.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InsideAsyncRuntime`] when called inside a Tokio runtime;
+    /// otherwise the errors of [`Client::manifest_entry`].
+    pub fn manifest_entry(
+        &self,
+        public_key: &[u8],
+        ledger: LedgerIndex,
+    ) -> Result<LedgerEntryResult, ClientError> {
+        self.call(|c| c.manifest_entry(public_key, ledger))
+    }
+
+    /// [`Client::submit_manifest`]: put a validator manifest on the ledger.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InsideAsyncRuntime`] when called inside a Tokio runtime;
+    /// otherwise the errors of [`Client::submit_manifest`].
+    pub fn submit_manifest(&self, manifest: &[u8]) -> Result<SubmitResult, ClientError> {
+        self.call(|c| c.submit_manifest(manifest))
+    }
 }
 
 #[cfg(test)]
