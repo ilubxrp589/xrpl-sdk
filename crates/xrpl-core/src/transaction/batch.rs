@@ -396,12 +396,22 @@ pub fn sign_batch<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_batch`], and [`CoreError::SigningKeyFailed`] for a signature
 /// that does not verify.
-pub async fn sign_batch_async<K: AsyncSigningKey + ?Sized>(
-    batch: &Value,
-    key: &K,
-) -> Result<BatchSigner, CoreError> {
-    let account = master_account(AsyncSigningKey::public_key(key))?;
-    sign_batch_as_async(batch, &account, key).await
+pub fn sign_batch_async<'a, K: AsyncSigningKey + ?Sized>(
+    batch: &'a Value,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<BatchSigner, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = master_account(AsyncSigningKey::public_key(key))
+        .and_then(|account| Ok((batch_signer_data(batch, &account)?, account)));
+    async move {
+        let (data, account) = prepared?;
+        let signature = crate::crypto::signing_key::sign_with_async(key, &data).await?;
+        Ok(single_batch_signer(
+            &account,
+            AsyncSigningKey::public_key(key),
+            &signature,
+        ))
+    }
 }
 
 /// The address of the account a public key is the master key of. With the
@@ -516,18 +526,22 @@ pub fn sign_batch_as<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_batch_as`], and [`CoreError::SigningKeyFailed`] for a signature
 /// that does not verify.
-pub async fn sign_batch_as_async<K: AsyncSigningKey + ?Sized>(
-    batch: &Value,
-    account: &str,
-    key: &K,
-) -> Result<BatchSigner, CoreError> {
-    let data = batch_signer_data(batch, account)?;
-    let signature = crate::crypto::signing_key::sign_with_async(key, &data).await?;
-    Ok(single_batch_signer(
-        account,
-        AsyncSigningKey::public_key(key),
-        &signature,
-    ))
+pub fn sign_batch_as_async<'a, K: AsyncSigningKey + ?Sized>(
+    batch: &'a Value,
+    account: &'a str,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<BatchSigner, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = batch_signer_data(batch, account);
+    async move {
+        let data = prepared?;
+        let signature = crate::crypto::signing_key::sign_with_async(key, &data).await?;
+        Ok(single_batch_signer(
+            account,
+            AsyncSigningKey::public_key(key),
+            &signature,
+        ))
+    }
 }
 
 /// What `account`'s batch signature covers.
@@ -648,19 +662,23 @@ pub fn sign_batch_for<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_batch_for`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
-pub async fn sign_batch_for_async<K: AsyncSigningKey + ?Sized>(
-    batch: &Value,
-    batch_signer: &str,
-    signer: &str,
-    key: &K,
-) -> Result<Signer, CoreError> {
-    let data = nested_signer_data(batch, batch_signer, signer)?;
-    let signature = crate::crypto::signing_key::sign_with_async(key, &data).await?;
-    Ok(Signer::new(
-        signer,
-        hex::encode_upper(AsyncSigningKey::public_key(key)),
-        hex::encode_upper(signature),
-    ))
+pub fn sign_batch_for_async<'a, K: AsyncSigningKey + ?Sized>(
+    batch: &'a Value,
+    batch_signer: &'a str,
+    signer: &'a str,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<Signer, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = nested_signer_data(batch, batch_signer, signer);
+    async move {
+        let data = prepared?;
+        let signature = crate::crypto::signing_key::sign_with_async(key, &data).await?;
+        Ok(Signer::new(
+            signer,
+            hex::encode_upper(AsyncSigningKey::public_key(key)),
+            hex::encode_upper(signature),
+        ))
+    }
 }
 
 /// What `signer`'s signature for `batch_signer` covers: the batch data, the

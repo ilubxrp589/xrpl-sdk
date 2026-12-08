@@ -107,7 +107,10 @@ fn check_ready(tx: &Value) -> Result<(), CoreError> {
         return invalid("the transaction names no Sponsor");
     }
     for (field, why) in [
-        ("SigningPubKey", "the sender's public key, or \"\" if it will multi-sign"),
+        (
+            "SigningPubKey",
+            "the sender's public key, or \"\" if it will multi-sign",
+        ),
         ("Fee", "autofill"),
         ("Sequence", "autofill; 0 with a TicketSequence"),
     ] {
@@ -226,15 +229,19 @@ pub fn sign_as_sponsor<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_as_sponsor`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
-pub async fn sign_as_sponsor_async<K: AsyncSigningKey + ?Sized>(
-    tx: &Value,
-    key: &K,
+pub fn sign_as_sponsor_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a Value,
+    key: &'a K,
     rules: SigningRules,
-) -> Result<Value, CoreError> {
-    let data = sponsor_signing_data(tx, rules)?;
-    let public_key = checked_public_key(AsyncSigningKey::public_key(key))?;
-    let signature = sign_with_async(key, &data).await?;
-    with_single_signature(tx, public_key, &signature)
+) -> impl core::future::Future<Output = Result<Value, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = sponsor_signing_data(tx, rules)
+        .and_then(|data| Ok((data, checked_public_key(AsyncSigningKey::public_key(key))?)));
+    async move {
+        let (data, public_key) = prepared?;
+        let signature = sign_with_async(key, &data).await?;
+        with_single_signature(tx, public_key, &signature)
+    }
 }
 
 /// `tx` with `SponsorSignature` set to one key's signature.
@@ -331,7 +338,10 @@ pub(crate) fn sponsor_signature_valid(
     let signature = text(sponsor.get("TxnSignature"), "TxnSignature")?;
     let signers = match sponsor.get("Signers") {
         None => None,
-        Some(v) => Some(v.as_array().ok_or_else(|| invalid("Signers must be an array"))?),
+        Some(v) => Some(
+            v.as_array()
+                .ok_or_else(|| invalid("Signers must be an array"))?,
+        ),
     };
     if !public_key.is_empty() {
         let (Some(signature), None) = (signature, signers) else {

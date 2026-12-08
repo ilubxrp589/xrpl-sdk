@@ -438,15 +438,19 @@ pub fn sign_as_counterparty<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_as_counterparty`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
-pub async fn sign_as_counterparty_async<K: AsyncSigningKey + ?Sized>(
-    tx: &Value,
-    key: &K,
+pub fn sign_as_counterparty_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a Value,
+    key: &'a K,
     rules: SigningRules,
-) -> Result<Value, CoreError> {
-    let data = counterparty_signing_data(tx, rules)?;
-    let public_key = checked_public_key(AsyncSigningKey::public_key(key))?;
-    let signature = sign_with_async(key, &data).await?;
-    with_single_signature(tx, public_key, &signature)
+) -> impl core::future::Future<Output = Result<Value, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = counterparty_signing_data(tx, rules)
+        .and_then(|data| Ok((data, checked_public_key(AsyncSigningKey::public_key(key))?)));
+    async move {
+        let (data, public_key) = prepared?;
+        let signature = sign_with_async(key, &data).await?;
+        with_single_signature(tx, public_key, &signature)
+    }
 }
 
 /// `tx` with `CounterpartySignature` set to one key's signature.
@@ -566,20 +570,24 @@ pub fn sign_for_counterparty<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_for_counterparty`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
-pub async fn sign_for_counterparty_async<K: AsyncSigningKey + ?Sized>(
-    tx: &Value,
-    signer: &str,
-    key: &K,
+pub fn sign_for_counterparty_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a Value,
+    signer: &'a str,
+    key: &'a K,
     rules: SigningRules,
-) -> Result<Signer, CoreError> {
-    let data = counterparty_multisigning_data(tx, signer, rules)?;
-    let public_key = checked_public_key(AsyncSigningKey::public_key(key))?;
-    let signature = sign_with_async(key, &data).await?;
-    Ok(Signer::new(
-        signer,
-        hex::encode_upper(public_key),
-        hex::encode_upper(signature),
-    ))
+) -> impl core::future::Future<Output = Result<Signer, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = counterparty_multisigning_data(tx, signer, rules)
+        .and_then(|data| Ok((data, checked_public_key(AsyncSigningKey::public_key(key))?)));
+    async move {
+        let (data, public_key) = prepared?;
+        let signature = sign_with_async(key, &data).await?;
+        Ok(Signer::new(
+            signer,
+            hex::encode_upper(public_key),
+            hex::encode_upper(signature),
+        ))
+    }
 }
 
 /// Put `signers` ([`sign_for_counterparty`]) into the `LoanSet`'s

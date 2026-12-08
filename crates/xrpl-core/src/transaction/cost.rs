@@ -23,6 +23,7 @@
 //! (`validated_ledger.base_fee` and `reserve_inc`) or the `FeeSettings`
 //! ledger entry.
 
+use crate::codec::definitions::Profile;
 use crate::CoreError;
 use serde_json::Value;
 
@@ -198,33 +199,34 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
     Ok(cost)
 }
 
-/// The bytes of a publishing `PQKeySet`'s key form that cost one more base
-/// fee (`kPQKeySetBytesPerBaseFee`, XRPLF `xrplf/quantum` @`683bd971f0`,
-/// `PQKeySet.cpp:35`).
-const PQ_KEY_SET_BYTES_PER_BASE_FEE: u128 = 10;
-
 /// ⌊`base_fee` × `key_form_len` / 10⌋, saturating: what a publishing
-/// `PQKeySet` pays beyond its base cost (`PQKeySet::calculateBaseFee`,
-/// `PQKeySet.cpp:46-61`).
+/// `PQKeySet` pays beyond its base cost on `xrplf/quantum`
+/// (`PQKeySet::calculateBaseFee`, `PQKeySet.cpp:46-61` at `683bd971f0`).
+#[cfg(any(feature = "pq", test))]
 pub(crate) fn pq_key_set_publication_drops(base_fee: u64, key_form_len: usize) -> u64 {
-    let len = u128::try_from(key_form_len).unwrap_or(u128::MAX);
-    let extra = u128::from(base_fee).saturating_mul(len) / PQ_KEY_SET_BYTES_PER_BASE_FEE;
-    u64::try_from(extra).unwrap_or(u64::MAX)
+    Profile::Quantum.publication_fee_drops(base_fee, key_form_len)
 }
 
-/// The bytes of `tx`'s `PQPublicKey` if it is a publishing `PQKeySet`.
-fn pq_key_set_key_len(tx: &Value) -> Result<Option<usize>, CoreError> {
-    if tx.get("TransactionType").and_then(Value::as_str) != Some("PQKeySet") {
+/// The active profile and the bytes of `tx`'s key form, if `tx` is that
+/// profile's key-publishing transaction with a key form (a publishing
+/// `PQKeySet`, or `PublicKeySet` on `xrplf/uov`).
+fn published_key_len(tx: &Value) -> Result<Option<(Profile, usize)>, CoreError> {
+    let Some(profile) = Profile::active() else {
+        return Ok(None);
+    };
+    let names = profile.key_publishing();
+    if tx.get("TransactionType").and_then(Value::as_str) != Some(names.transaction) {
         return Ok(None);
     }
-    match tx.get("PQPublicKey").and_then(Value::as_str) {
+    match tx.get(names.key_field).and_then(Value::as_str) {
         None => Ok(None),
         Some(key) if key.len() % 2 == 0 && key.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(Some(key.len() / 2))
+            Ok(Some((profile, key.len() / 2)))
         }
-        Some(_) => Err(CoreError::InvalidHex(
-            "PQPublicKey is not an even number of hex digits".to_string(),
-        )),
+        Some(_) => Err(CoreError::InvalidHex(format!(
+            "{} is not an even number of hex digits",
+            names.key_field
+        ))),
     }
 }
 
@@ -236,6 +238,13 @@ fn pq_key_set_key_len(tx: &Value) -> Result<Option<usize>, CoreError> {
 /// base fees. For every other transaction it is `transaction_cost(tx,
 /// signers)?.drops(base_fee, owner_reserve)`. Saturates instead of
 /// overflowing.
+///
+/// The publication fee follows the active definitions' profile
+/// ([`Profile::publication_fee_drops`]): on AlphaNet
+/// ([`Definitions::scope`](crate::codec::Definitions::scope) with
+/// [`Definitions::alphanet`](crate::codec::Definitions::alphanet)) a
+/// publishing `PQKeySet` pays one drop per byte of its key form instead,
+/// and on `xrplf/uov` the transaction is `PublicKeySet` with `KeyForm`.
 ///
 /// ```
 /// use serde_json::json;
@@ -262,8 +271,8 @@ pub fn transaction_fee_drops(
     owner_reserve: u64,
 ) -> Result<u64, CoreError> {
     let drops = transaction_cost(tx, signers)?.drops(base_fee, owner_reserve);
-    Ok(match pq_key_set_key_len(tx)? {
-        Some(len) => drops.saturating_add(pq_key_set_publication_drops(base_fee, len)),
+    Ok(match published_key_len(tx)? {
+        Some((profile, len)) => drops.saturating_add(profile.publication_fee_drops(base_fee, len)),
         None => drops,
     })
 }

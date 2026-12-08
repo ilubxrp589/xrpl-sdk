@@ -934,9 +934,42 @@ pub mod keylet {
     /// data.extend_from_slice(&key_id);
     /// assert_eq!(keylet::pq_public_key(&key_id).0, sha512_half(&data));
     /// ```
+    ///
+    /// The key space follows the active definitions' profile
+    /// ([`Profile::published_key_space`](crate::codec::definitions::Profile::published_key_space)):
+    /// on AlphaNet it is `'8'` (`00 38`; `Indexes.cpp:120` at
+    /// `xrplf/alphanet-uov-falcon` `8b755aec22`), and for a UOV key the key
+    /// id hashes the key form. [`pq_public_key_in`] names the profile.
     #[must_use]
     pub fn pq_public_key(key_id: &[u8; 20]) -> Hash256 {
-        index_hash(b'k', &[key_id])
+        let profile = crate::codec::definitions::Profile::active()
+            .unwrap_or(crate::codec::definitions::Profile::Quantum);
+        pq_public_key_in(profile, key_id)
+    }
+
+    /// [`pq_public_key`] in `profile`'s key space: `'k'` on the develop
+    /// numbers (the `PQPublicKey` entry of `xrplf/quantum`, the
+    /// `PublishedKey` entry of `xrplf/uov`, `Indexes.cpp:120` at
+    /// `666fc1d9d2`), `'8'` on AlphaNet.
+    ///
+    /// ```
+    /// use xrpl_core::codec::definitions::Profile;
+    /// use xrpl_core::crypto::sha512_half;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let key_id = [0x6C; 20];
+    /// let mut data = vec![0x00, b'8'];
+    /// data.extend_from_slice(&key_id);
+    /// assert_eq!(keylet::pq_public_key_in(Profile::AlphaNet, &key_id).0, sha512_half(&data));
+    /// assert_eq!(keylet::pq_public_key_in(Profile::UovDevelop, &key_id),
+    ///     keylet::pq_public_key_in(Profile::Quantum, &key_id));
+    /// ```
+    #[must_use]
+    pub fn pq_public_key_in(
+        profile: crate::codec::definitions::Profile,
+        key_id: &[u8; 20],
+    ) -> Hash256 {
+        index_hash(profile.published_key_space(), &[key_id])
     }
 
     /// A `Manifest` entry (the `OnChainManifests` amendment of XRPLF's
@@ -956,9 +989,37 @@ pub mod keylet {
     /// assert_eq!(keylet::manifest(&master).0, sha512_half(&data));
     /// # Ok::<(), hex::FromHexError>(())
     /// ```
+    ///
+    /// The key space follows the active definitions' profile
+    /// ([`Profile::manifest_space`](crate::codec::definitions::Profile::manifest_space)):
+    /// on AlphaNet it is `'&'` (`00 26`; `Indexes.cpp:119` at `8b755aec22`).
+    /// A UOV key is named by its 33-byte validator reference `F2` ‖
+    /// SHA-512Half(key form), never by its key form (`manifestMasterKey`,
+    /// `SetManifest.cpp:111-118` at `8b755aec22`).
+    /// [`manifest_in`] names the profile.
     #[must_use]
     pub fn manifest(public_key: &[u8]) -> Hash256 {
-        index_hash(b'M', &[public_key])
+        let profile = crate::codec::definitions::Profile::active()
+            .unwrap_or(crate::codec::definitions::Profile::Quantum);
+        manifest_in(profile, public_key)
+    }
+
+    /// [`manifest`] in `profile`'s key space: `'M'` on the develop numbers,
+    /// `'&'` on AlphaNet.
+    ///
+    /// ```
+    /// use xrpl_core::codec::definitions::Profile;
+    /// use xrpl_core::crypto::sha512_half;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let reference = [0xF2; 33];
+    /// let mut data = vec![0x00, b'&'];
+    /// data.extend_from_slice(&reference);
+    /// assert_eq!(keylet::manifest_in(Profile::AlphaNet, &reference).0, sha512_half(&data));
+    /// ```
+    #[must_use]
+    pub fn manifest_in(profile: crate::codec::definitions::Profile, public_key: &[u8]) -> Hash256 {
+        index_hash(profile.manifest_space(), &[public_key])
     }
 
     /// The base of the order book whose offers take `taker_pays` and give

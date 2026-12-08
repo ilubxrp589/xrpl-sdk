@@ -101,4 +101,11 @@ pub enum CoreError {
     /// A value that breaks a rule (for example an unsigned transaction to hash).
     #[error("validation error: {0}")]
     ValidationError(String),
+
+    /// The codec definitions in use are not the ones the transaction's
+    /// network uses (its `NetworkID` belongs to another numbering profile), or
+    /// a `server_definitions` answer does not hash to the hash it carries.
+    /// Nothing was encoded or decoded: the same name has other numbers there.
+    #[error("wrong definitions: {0}")]
+    WrongDefinitions(String),
 }

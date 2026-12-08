@@ -1,16 +1,9 @@
 use crate::codec::amount;
-use crate::codec::definitions::{granular_permission_name, lookup_field_def_by_id};
+use crate::codec::definitions::{granular_permission_name, Definitions};
 use crate::codec::field::{decode_vl, FieldId, TypeCode};
 use crate::types::{AccountId, Currency};
 use crate::CoreError;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
-/// Parse the embedded definitions.json.
-fn parse_definitions() -> Value {
-    serde_json::from_str(DEFINITIONS_JSON).unwrap_or_default()
-}
 
 /// Helper: get a sub-slice or return a codec error.
 fn get_slice<'a>(
@@ -33,23 +26,6 @@ fn copy_20(src: &[u8]) -> Result<[u8; 20], CoreError> {
     <[u8; 20]>::try_from(src).map_err(|_| CoreError::CodecError("expected 20 bytes".to_string()))
 }
 
-/// Reverse map: transaction type code → name.
-static TRANSACTION_TYPE_NAMES: LazyLock<HashMap<u16, String>> = LazyLock::new(|| {
-    let defs = parse_definitions();
-    let Some(tt) = defs.get("TRANSACTION_TYPES").and_then(|v| v.as_object()) else {
-        return HashMap::new();
-    };
-    tt.iter()
-        .filter_map(|(name, val)| {
-            let code = val.as_i64()?;
-            if code < 0 {
-                return None;
-            }
-            Some((u16::try_from(code).ok()?, name.clone()))
-        })
-        .collect()
-});
-
 /// The low 16 bits, as rippled's `static_cast<std::uint16_t>` takes them.
 #[allow(
     clippy::cast_possible_truncation,
@@ -59,34 +35,7 @@ fn low_16_bits(v: u32) -> u16 {
     v as u16
 }
 
-/// Reverse map: ledger entry type code → name.
-static LEDGER_ENTRY_TYPE_NAMES: LazyLock<HashMap<u16, String>> = LazyLock::new(|| {
-    let defs = parse_definitions();
-    let Some(tt) = defs.get("LEDGER_ENTRY_TYPES").and_then(|v| v.as_object()) else {
-        return HashMap::new();
-    };
-    tt.iter()
-        .filter_map(|(name, val)| {
-            let code = val.as_i64()?;
-            if code < 0 {
-                return None;
-            }
-            Some((u16::try_from(code).ok()?, name.clone()))
-        })
-        .collect()
-});
-
-use super::definitions::{DEFINITIONS_JSON, UINT64_BASE_TEN};
-
-/// Look up transaction type name by numeric code.
-fn transaction_type_name(code: u16) -> Option<&'static str> {
-    TRANSACTION_TYPE_NAMES.get(&code).map(|s| s.as_str())
-}
-
-/// Look up ledger entry type name by numeric code.
-fn ledger_entry_type_name(code: u16) -> Option<&'static str> {
-    LEDGER_ENTRY_TYPE_NAMES.get(&code).map(|s| s.as_str())
-}
+use super::definitions::UINT64_BASE_TEN;
 
 /// Maximum recursion depth for nested STObject/STArray decoding.
 /// Prevents stack overflow from malicious or malformed deeply-nested input.
@@ -115,8 +64,19 @@ const MAX_DECODE_DEPTH: usize = 16;
 /// canonical form; [`CoreError::CodecError`] for any other bytes `rippled`
 /// would refuse: a truncated or non-canonical field, nesting deeper than 16
 /// levels, or bytes left over after the object.
+/// [`CoreError::WrongDefinitions`] for a transaction whose `NetworkID`
+/// belongs to a network with other numbers (AlphaNet's 24100; see
+/// [`Definitions`]).
+///
+/// It decodes with the active definitions ([`Definitions::active`]): the
+/// develop ones, unless it runs inside [`Definitions::scope`].
 pub fn decode_transaction_binary(bytes: &[u8]) -> Result<Value, CoreError> {
-    let (obj, consumed) = decode_fields(bytes, false, 0)?;
+    decode_with(&Definitions::active(), bytes)
+}
+
+/// [`decode_transaction_binary`] with `defs`.
+pub(crate) fn decode_with(defs: &Definitions, bytes: &[u8]) -> Result<Value, CoreError> {
+    let (obj, consumed) = decode_fields(defs, bytes, false, 0)?;
     if consumed != bytes.len() {
         return Err(CoreError::CodecError(format!(
             "decoded {} bytes but input has {} bytes",
@@ -124,6 +84,7 @@ pub fn decode_transaction_binary(bytes: &[u8]) -> Result<Value, CoreError> {
             bytes.len()
         )));
     }
+    defs.check_network(&obj, false)?;
     Ok(Value::Object(obj))
 }
 
@@ -131,6 +92,7 @@ pub fn decode_transaction_binary(bytes: &[u8]) -> Result<Value, CoreError> {
 /// end marker (0xE1) instead of consuming the entire buffer.
 /// Returns the decoded JSON object and the number of bytes consumed.
 fn decode_fields(
+    defs: &Definitions,
     bytes: &[u8],
     is_inner: bool,
     depth: usize,
@@ -168,7 +130,7 @@ fn decode_fields(
         }
 
         // Look up field definition
-        let field_def = lookup_field_def_by_id(field_id.type_code, field_id.field_code);
+        let field_def = defs.field_by_id(field_id.type_code, field_id.field_code);
         let field_name = match &field_def {
             Some(fd) => fd.name.clone(),
             None => {
@@ -186,7 +148,7 @@ fn decode_fields(
 
         // Decode value based on type code
         let remaining = get_slice_from(bytes, pos, "buffer underflow in field value")?;
-        let (value, value_len) = decode_field_value(tc, remaining, &field_name, depth)?;
+        let (value, value_len) = decode_field_value(defs, tc, remaining, &field_name, depth)?;
         pos += value_len;
 
         if obj.contains_key(&field_name) {
@@ -209,15 +171,16 @@ fn decode_fields(
 /// Decode a single field value based on its type code.
 /// Returns (decoded_value, bytes_consumed).
 fn decode_field_value(
+    defs: &Definitions,
     tc: Option<TypeCode>,
     buf: &[u8],
     field_name: &str,
     depth: usize,
 ) -> Result<(Value, usize), CoreError> {
     match tc {
-        Some(TypeCode::UInt8) => decode_uint8(buf, field_name),
-        Some(TypeCode::UInt16) => decode_uint16(buf, field_name),
-        Some(TypeCode::UInt32) => decode_uint32(buf, field_name),
+        Some(TypeCode::UInt8) => decode_uint8(defs, buf, field_name),
+        Some(TypeCode::UInt16) => decode_uint16(defs, buf, field_name),
+        Some(TypeCode::UInt32) => decode_uint32(defs, buf, field_name),
         Some(TypeCode::UInt64) => decode_uint64(buf, field_name),
         Some(TypeCode::Hash128) => decode_hash(buf, 16),
         Some(TypeCode::Hash160) => decode_hash(buf, 20),
@@ -227,8 +190,8 @@ fn decode_field_value(
         Some(TypeCode::AccountId) => decode_account_id_field(buf),
         Some(TypeCode::Number) => decode_number(buf),
         Some(TypeCode::Int32) => decode_int32(buf),
-        Some(TypeCode::StObject) => decode_st_object(buf, depth),
-        Some(TypeCode::StArray) => decode_st_array(buf, depth),
+        Some(TypeCode::StObject) => decode_st_object(defs, buf, depth),
+        Some(TypeCode::StArray) => decode_st_array(defs, buf, depth),
         Some(TypeCode::PathSet) => decode_pathset(buf),
         Some(TypeCode::Vector256) => decode_vector256(buf),
         Some(TypeCode::Issue) => decode_issue(buf),
@@ -248,19 +211,27 @@ fn decode_field_value(
 /// A UInt8; for `TransactionResult`, the result's name (`tesSUCCESS`), as
 /// `rippled` writes it (`STUInt8::getJson`), or the number for a code it
 /// does not define.
-fn decode_uint8(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreError> {
+fn decode_uint8(
+    defs: &Definitions,
+    buf: &[u8],
+    field_name: &str,
+) -> Result<(Value, usize), CoreError> {
     let &b = buf
         .first()
         .ok_or_else(|| CoreError::CodecError("buffer too short for UInt8".to_string()))?;
     if field_name == "TransactionResult" {
-        if let Some(name) = super::definitions::transaction_result_name(i32::from(b)) {
+        if let Some(name) = defs.transaction_result_name(i32::from(b)) {
             return Ok((Value::String(name.to_string()), 1));
         }
     }
     Ok((Value::Number(b.into()), 1))
 }
 
-fn decode_uint16(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreError> {
+fn decode_uint16(
+    defs: &Definitions,
+    buf: &[u8],
+    field_name: &str,
+) -> Result<(Value, usize), CoreError> {
     if buf.len() < 2 {
         return Err(CoreError::CodecError(
             "buffer too short for UInt16".to_string(),
@@ -273,13 +244,13 @@ fn decode_uint16(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreErr
     // Convert TransactionType and LedgerEntryType codes back to string names
     match field_name {
         "TransactionType" => {
-            if let Some(name) = transaction_type_name(val) {
+            if let Some(name) = defs.transaction_type_name(val) {
                 return Ok((Value::String(name.to_string()), 2));
             }
             // Fall through to numeric if unknown
         }
         "LedgerEntryType" => {
-            if let Some(name) = ledger_entry_type_name(val) {
+            if let Some(name) = defs.ledger_entry_type_name(val) {
                 return Ok((Value::String(name.to_string()), 2));
             }
         }
@@ -289,7 +260,11 @@ fn decode_uint16(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreErr
     Ok((Value::Number(val.into()), 2))
 }
 
-fn decode_uint32(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreError> {
+fn decode_uint32(
+    defs: &Definitions,
+    buf: &[u8],
+    field_name: &str,
+) -> Result<(Value, usize), CoreError> {
     let bytes = buf
         .get(..4)
         .ok_or_else(|| CoreError::CodecError("buffer too short for UInt32".to_string()))?;
@@ -302,7 +277,7 @@ fn decode_uint32(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreErr
     // the 16-bit TxType as rippled's static_cast does.
     if field_name == "PermissionValue" {
         let name = granular_permission_name(val)
-            .or_else(|| transaction_type_name(low_16_bits(val.wrapping_sub(1))));
+            .or_else(|| defs.transaction_type_name(low_16_bits(val.wrapping_sub(1))));
         if let Some(name) = name {
             return Ok((Value::String(name.to_string()), 4));
         }
@@ -454,12 +429,20 @@ fn decode_account_id_field(buf: &[u8]) -> Result<(Value, usize), CoreError> {
     Ok((Value::String(account.to_address()), total))
 }
 
-fn decode_st_object(buf: &[u8], depth: usize) -> Result<(Value, usize), CoreError> {
-    let (obj, consumed) = decode_fields(buf, true, depth + 1)?;
+fn decode_st_object(
+    defs: &Definitions,
+    buf: &[u8],
+    depth: usize,
+) -> Result<(Value, usize), CoreError> {
+    let (obj, consumed) = decode_fields(defs, buf, true, depth + 1)?;
     Ok((Value::Object(obj), consumed))
 }
 
-fn decode_st_array(buf: &[u8], depth: usize) -> Result<(Value, usize), CoreError> {
+fn decode_st_array(
+    defs: &Definitions,
+    buf: &[u8],
+    depth: usize,
+) -> Result<(Value, usize), CoreError> {
     let mut arr = Vec::new();
     let mut pos = 0;
 
@@ -488,7 +471,7 @@ fn decode_st_array(buf: &[u8], depth: usize) -> Result<(Value, usize), CoreError
             )));
         }
 
-        let field_def = lookup_field_def_by_id(field_id.type_code, field_id.field_code);
+        let field_def = defs.field_by_id(field_id.type_code, field_id.field_code);
         let wrapper_name = match &field_def {
             Some(fd) => fd.name.clone(),
             None => {
@@ -501,7 +484,7 @@ fn decode_st_array(buf: &[u8], depth: usize) -> Result<(Value, usize), CoreError
 
         // Decode the inner object (reads until 0xE1)
         let remaining = get_slice_from(buf, pos, "buffer underflow in STArray inner object")?;
-        let (inner_obj, inner_consumed) = decode_fields(remaining, true, depth + 1)?;
+        let (inner_obj, inner_consumed) = decode_fields(defs, remaining, true, depth + 1)?;
         pos += inner_consumed;
 
         // Wrap: { "Memo": { ... } }

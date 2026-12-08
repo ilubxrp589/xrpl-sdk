@@ -1,8 +1,6 @@
 use crate::address::decode_x_address;
 use crate::codec::amount;
-use crate::codec::definitions::{
-    ledger_entry_type_code, lookup_field_def, permission_value_code, transaction_type_code,
-};
+use crate::codec::definitions::{permission_value_code_with, Definitions};
 use crate::codec::field::{encode_vl, FieldId, TypeCode};
 use crate::types::AccountId;
 use crate::CoreError;
@@ -35,12 +33,13 @@ const RESPONSE_ONLY_KEYS: &[&str] = &[
 /// xrpl.js's codec does: an Account's tag becomes SourceTag and a
 /// Destination's tag DestinationTag. A tag on any other field, or one that
 /// meets an explicit tag field, is an error.
-fn with_classic_addresses(
-    obj: &serde_json::Map<String, Value>,
-) -> Result<Cow<'_, serde_json::Map<String, Value>>, CoreError> {
+fn with_classic_addresses<'a>(
+    defs: &Definitions,
+    obj: &'a serde_json::Map<String, Value>,
+) -> Result<Cow<'a, serde_json::Map<String, Value>>, CoreError> {
     let x_address = |name: &str, value: &Value| -> Option<String> {
         let s = value.as_str().filter(|s| s.starts_with(['X', 'T']))?;
-        lookup_field_def(name)
+        defs.field(name)
             .filter(|f| f.type_code == TypeCode::AccountId as u16)
             .map(|_| s.to_string())
     };
@@ -120,12 +119,13 @@ fn deliver_max(obj: &serde_json::Map<String, Value>) -> Result<DeliverMax, CoreE
 /// and `for_signing` leaves out the fields that are not signed. Inner objects
 /// are always written whole, as `rippled`'s `STObject::add` writes them.
 fn encode_fields(
+    defs: &Definitions,
     obj: &serde_json::Map<String, Value>,
     top_level: bool,
     for_signing: bool,
     deliver_max: DeliverMax,
 ) -> Result<Vec<u8>, CoreError> {
-    let obj = with_classic_addresses(obj)?;
+    let obj = with_classic_addresses(defs, obj)?;
     let mut fields: Vec<(FieldId, Vec<u8>)> = Vec::with_capacity(obj.len());
 
     for (name, value) in obj.iter() {
@@ -137,8 +137,9 @@ fn encode_fields(
             ("DeliverMax", DeliverMax::AsAmount) => "Amount",
             (other, _) => other,
         };
-        let field_def =
-            lookup_field_def(name).ok_or_else(|| CoreError::UnknownField(name.to_string()))?;
+        let field_def = defs
+            .field(name)
+            .ok_or_else(|| CoreError::UnknownField(name.to_string()))?;
         if !field_def.is_serialized || (for_signing && !field_def.is_signing) {
             continue;
         }
@@ -146,11 +147,16 @@ fn encode_fields(
         let field_id = FieldId::new(field_def.type_code, field_def.field_code);
 
         // Handle string-based TransactionType / LedgerEntryType → numeric
-        let resolved_value = resolve_type_field(name, value)?;
+        let resolved_value = resolve_type_field(defs, name, value)?;
         let value_ref = resolved_value.as_ref().unwrap_or(value);
 
         let mut field_bytes = field_id.encode();
-        field_bytes.extend_from_slice(&encode_field_value(field_def.type_code, name, value_ref)?);
+        field_bytes.extend_from_slice(&encode_field_value(
+            defs,
+            field_def.type_code,
+            name,
+            value_ref,
+        )?);
         fields.push((field_id, field_bytes));
     }
 
@@ -182,11 +188,23 @@ fn encode_fields(
 /// (keys `rippled` adds to its responses, such as `hash` or `meta`, are
 /// skipped), and a codec error for any value `rippled` would refuse: an
 /// integer out of its field's range, a malformed amount, and so on.
+/// [`CoreError::WrongDefinitions`] for a transaction whose `NetworkID`
+/// belongs to a network with other numbers (AlphaNet's 24100; see
+/// [`Definitions`]).
+///
+/// It encodes with the active definitions ([`Definitions::active`]): the
+/// develop ones, unless it runs inside [`Definitions::scope`].
 pub fn encode_transaction_json(json: &Value) -> Result<Vec<u8>, CoreError> {
+    encode_with(&Definitions::active(), json)
+}
+
+/// [`encode_transaction_json`] with `defs`.
+pub(crate) fn encode_with(defs: &Definitions, json: &Value) -> Result<Vec<u8>, CoreError> {
     let obj = json
         .as_object()
         .ok_or_else(|| CoreError::CodecError("transaction must be a JSON object".to_string()))?;
-    encode_fields(obj, true, false, deliver_max(obj)?)
+    defs.check_network(obj, true)?;
+    encode_fields(defs, obj, true, false, deliver_max(obj)?)
 }
 
 /// What a single signature covers, as `rippled` builds it
@@ -212,30 +230,43 @@ pub fn encode_transaction_json(json: &Value) -> Result<Vec<u8>, CoreError> {
 ///
 /// # Errors
 ///
-/// As [`encode_transaction_json`].
+/// As [`encode_transaction_json`] (with the active definitions too).
 pub fn encode_for_signing(tx: &Value) -> Result<Vec<u8>, CoreError> {
+    encode_for_signing_with(&Definitions::active(), tx)
+}
+
+/// [`encode_for_signing`] with `defs`.
+pub(crate) fn encode_for_signing_with(
+    defs: &Definitions,
+    tx: &Value,
+) -> Result<Vec<u8>, CoreError> {
     let obj = tx
         .as_object()
         .ok_or_else(|| CoreError::CodecError("transaction must be a JSON object".to_string()))?;
+    defs.check_network(obj, true)?;
     let mut result = b"STX\0".to_vec();
-    result.extend_from_slice(&encode_fields(obj, true, true, deliver_max(obj)?)?);
+    result.extend_from_slice(&encode_fields(defs, obj, true, true, deliver_max(obj)?)?);
     Ok(result)
 }
 
 /// If the field is TransactionType or LedgerEntryType and value is a string,
 /// convert to the numeric code. Returns None if no conversion needed.
-fn resolve_type_field(name: &str, value: &Value) -> Result<Option<Value>, CoreError> {
+fn resolve_type_field(
+    defs: &Definitions,
+    name: &str,
+    value: &Value,
+) -> Result<Option<Value>, CoreError> {
     match name {
         "TransactionType" => {
             if let Some(s) = value.as_str() {
-                let code = transaction_type_code(s)?;
+                let code = defs.transaction_type_code(s)?;
                 return Ok(Some(Value::Number(serde_json::Number::from(code))));
             }
             Ok(None)
         }
         "LedgerEntryType" => {
             if let Some(s) = value.as_str() {
-                let code = ledger_entry_type_code(s)?;
+                let code = defs.ledger_entry_type_code(s)?;
                 return Ok(Some(Value::Number(serde_json::Number::from(code))));
             }
             Ok(None)
@@ -246,6 +277,7 @@ fn resolve_type_field(name: &str, value: &Value) -> Result<Option<Value>, CoreEr
 
 /// Encode a single field value based on its type code.
 fn encode_field_value(
+    defs: &Definitions,
     type_code: u16,
     field_name: &str,
     value: &Value,
@@ -253,9 +285,9 @@ fn encode_field_value(
     let tc = TypeCode::from_u16(type_code);
 
     match tc {
-        Some(TypeCode::UInt8) => encode_uint8(value, field_name),
+        Some(TypeCode::UInt8) => encode_uint8(defs, value, field_name),
         Some(TypeCode::UInt16) => encode_uint16(value, field_name),
-        Some(TypeCode::UInt32) => encode_uint32(value, field_name),
+        Some(TypeCode::UInt32) => encode_uint32(defs, value, field_name),
         Some(TypeCode::UInt64) => encode_uint64(value, field_name),
         Some(TypeCode::Int32) => encode_int32(value, field_name),
         Some(TypeCode::Hash128) => encode_hash(value, 16),
@@ -265,8 +297,8 @@ fn encode_field_value(
         Some(TypeCode::Blob) => encode_blob(value),
         Some(TypeCode::AccountId) => encode_account_id_field(value),
         Some(TypeCode::Number) => encode_number(value),
-        Some(TypeCode::StObject) => encode_st_object(value),
-        Some(TypeCode::StArray) => encode_st_array(value),
+        Some(TypeCode::StObject) => encode_st_object(defs, value),
+        Some(TypeCode::StArray) => encode_st_array(defs, value),
         Some(TypeCode::PathSet) => encode_pathset(value),
         Some(TypeCode::Vector256) => encode_vector256(value),
         Some(TypeCode::Issue) => encode_issue(value),
@@ -311,13 +343,14 @@ fn out_of_range(field_name: &str, type_name: &str, value: &Value) -> CoreError {
 /// A UInt8; for `TransactionResult`, also a result's name (`tesSUCCESS`)
 /// whose code fits a byte (`tes` and `tec`), as `rippled`'s JSON parser
 /// takes it.
-fn encode_uint8(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
+fn encode_uint8(defs: &Definitions, value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
     if field_name == "TransactionResult" {
         if let Some(name) = value
             .as_str()
             .filter(|s| !s.starts_with(|c: char| c.is_ascii_digit()))
         {
-            return super::definitions::transaction_result_code(name)
+            return defs
+                .transaction_result_code(name)
                 .ok()
                 .and_then(|code| u8::try_from(code).ok())
                 .map(|code| vec![code])
@@ -339,7 +372,11 @@ fn encode_uint16(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> 
 
 /// A UInt32: an integer or decimal string that fits 32 bits, or for
 /// `PermissionValue` a permission's name, as `rippled` writes it.
-fn encode_uint32(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
+fn encode_uint32(
+    defs: &Definitions,
+    value: &Value,
+    field_name: &str,
+) -> Result<Vec<u8>, CoreError> {
     if let Some(n) = unsigned_json(value) {
         return u32::try_from(n)
             .map(|n| n.to_be_bytes().to_vec())
@@ -347,7 +384,9 @@ fn encode_uint32(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> 
     }
     match value.as_str() {
         Some(name) if field_name == "PermissionValue" => {
-            Ok(permission_value_code(name)?.to_be_bytes().to_vec())
+            Ok(permission_value_code_with(defs, name)?
+                .to_be_bytes()
+                .to_vec())
         }
         _ => Err(out_of_range(field_name, "UInt32", value)),
     }
@@ -565,18 +604,18 @@ fn encode_account_id_field(value: &Value) -> Result<Vec<u8>, CoreError> {
 }
 
 /// An inner object: its fields, all of them, then the end marker.
-fn encode_st_object(value: &Value) -> Result<Vec<u8>, CoreError> {
+fn encode_st_object(defs: &Definitions, value: &Value) -> Result<Vec<u8>, CoreError> {
     let obj = value
         .as_object()
         .ok_or_else(|| CoreError::CodecError("STObject must be a JSON object".to_string()))?;
-    let mut result = encode_fields(obj, false, false, DeliverMax::Absent)?;
+    let mut result = encode_fields(defs, obj, false, false, DeliverMax::Absent)?;
     result.push(0xE1); // object end marker
     Ok(result)
 }
 
 /// An array: each element an object with exactly one key, the name of an
 /// inner object field (`{"Memo": {…}}`), as `rippled`'s JSON parser requires.
-fn encode_st_array(value: &Value) -> Result<Vec<u8>, CoreError> {
+fn encode_st_array(defs: &Definitions, value: &Value) -> Result<Vec<u8>, CoreError> {
     let arr = value
         .as_array()
         .ok_or_else(|| CoreError::CodecError("STArray must be a JSON array".to_string()))?;
@@ -593,7 +632,8 @@ fn encode_st_array(value: &Value) -> Result<Vec<u8>, CoreError> {
                      the inner object's name (like {{\"Memo\": {{…}}}}), got: {element}"
                 ))
             })?;
-        let field_def = lookup_field_def(wrapper_name)
+        let field_def = defs
+            .field(wrapper_name)
             .ok_or_else(|| CoreError::UnknownField(wrapper_name.clone()))?;
         if field_def.type_code != TypeCode::StObject as u16 {
             return Err(CoreError::CodecError(format!(
@@ -601,7 +641,7 @@ fn encode_st_array(value: &Value) -> Result<Vec<u8>, CoreError> {
             )));
         }
         result.extend_from_slice(&FieldId::new(field_def.type_code, field_def.field_code).encode());
-        result.extend_from_slice(&encode_st_object(inner_value)?);
+        result.extend_from_slice(&encode_st_object(defs, inner_value)?);
     }
 
     result.push(0xF1); // array end marker
@@ -944,9 +984,19 @@ fn encode_raw_hex(
 /// [`CoreError::InvalidAddress`] (or `InvalidBase58`, `InvalidChecksum`) if
 /// `signing_account` is not a classic address.
 pub fn encode_for_multisigning(tx: &Value, signing_account: &str) -> Result<Vec<u8>, CoreError> {
+    encode_for_multisigning_with(&Definitions::active(), tx, signing_account)
+}
+
+/// [`encode_for_multisigning`] with `defs`.
+pub(crate) fn encode_for_multisigning_with(
+    defs: &Definitions,
+    tx: &Value,
+    signing_account: &str,
+) -> Result<Vec<u8>, CoreError> {
     let obj = tx
         .as_object()
         .ok_or_else(|| CoreError::CodecError("transaction must be a JSON object".to_string()))?;
+    defs.check_network(obj, true)?;
     let deliver_max = deliver_max(obj)?;
     let mut obj = Cow::Borrowed(obj);
     match obj.get("SigningPubKey") {
@@ -963,7 +1013,7 @@ pub fn encode_for_multisigning(tx: &Value, signing_account: &str) -> Result<Vec<
     }
 
     let mut result = b"SMT\0".to_vec();
-    result.extend_from_slice(&encode_fields(&obj, true, true, deliver_max)?);
+    result.extend_from_slice(&encode_fields(defs, &obj, true, true, deliver_max)?);
     result.extend_from_slice(AccountId::from_address(signing_account)?.as_bytes());
     Ok(result)
 }

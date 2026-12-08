@@ -811,13 +811,21 @@ pub fn sign_transaction<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_transaction`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
+///
+/// The signing data is computed when this function is called, with the
+/// definitions active then ([`Definitions::scope`](crate::codec::Definitions::scope)),
+/// not when the future is polled.
 #[cfg(feature = "std")]
-pub async fn sign_transaction_async<K: AsyncSigningKey + ?Sized>(
-    tx_json: &serde_json::Value,
-    key: &K,
-) -> Result<serde_json::Value, CoreError> {
-    let (tx, data) = single_signing_data(tx_json, AsyncSigningKey::public_key(key))?;
-    with_signature(tx, &super::signing_key::sign_with_async(key, &data).await?)
+pub fn sign_transaction_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx_json: &'a serde_json::Value,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<serde_json::Value, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = single_signing_data(tx_json, AsyncSigningKey::public_key(key));
+    async move {
+        let (tx, data) = prepared?;
+        with_signature(tx, &super::signing_key::sign_with_async(key, &data).await?)
+    }
 }
 
 /// The transaction a single key signs (`tx_json` with the key's
@@ -947,20 +955,34 @@ pub fn sign_for_multisigning<K: SigningKey + ?Sized>(
 ///
 /// As [`sign_for_multisigning`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
+///
+/// The signing data is computed when this function is called, with the
+/// definitions active then ([`Definitions::scope`](crate::codec::Definitions::scope)),
+/// not when the future is polled.
 #[cfg(feature = "std")]
-pub async fn sign_for_multisigning_async<K: AsyncSigningKey + ?Sized>(
-    tx: &serde_json::Value,
-    account: &str,
-    key: &K,
-) -> Result<crate::transaction::models::Signer, CoreError> {
-    let public_key = super::signing_key::checked_public_key(AsyncSigningKey::public_key(key))?;
-    let data = crate::codec::encode_for_multisigning(tx, account)?;
-    let signature = super::signing_key::sign_with_async(key, &data).await?;
-    Ok(crate::transaction::models::Signer::new(
-        account,
-        hex::encode_upper(public_key),
-        hex::encode_upper(signature),
-    ))
+pub fn sign_for_multisigning_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a serde_json::Value,
+    account: &'a str,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<crate::transaction::models::Signer, CoreError>> + 'a
+{
+    // Encoded now, with the definitions active at the call.
+    let prepared = super::signing_key::checked_public_key(AsyncSigningKey::public_key(key))
+        .and_then(|public_key| {
+            Ok((
+                public_key,
+                crate::codec::encode_for_multisigning(tx, account)?,
+            ))
+        });
+    async move {
+        let (public_key, data) = prepared?;
+        let signature = super::signing_key::sign_with_async(key, &data).await?;
+        Ok(crate::transaction::models::Signer::new(
+            account,
+            hex::encode_upper(public_key),
+            hex::encode_upper(signature),
+        ))
+    }
 }
 
 /// Whether a signed transaction's signatures verify, as `rippled` checks
