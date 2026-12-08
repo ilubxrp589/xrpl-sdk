@@ -57,6 +57,13 @@
 //! seed. The keys are throwaway test keys; a validator token holds its
 //! signing key's secret.
 //!
+//! A transaction with AlphaNet's `NetworkID` (24100) is encoded under
+//! AlphaNet's numbering ([`Definitions::alphanet`]) by `sign`, `msign` and the
+//! drill commands that take one (`sign-as`, `sign-raw`, `multisign`,
+//! `encode`), and `verify` decodes such a blob the same way: develop's
+//! numbering refuses that `NetworkID`. Every other transaction is encoded
+//! under develop's numbering, as before.
+//!
 //! UOV under AlphaNet's numbers, for the referee's UOV suite against XRPLF's
 //! `xrplf/alphanet-uov-falcon` @`8b755aec22` (the post-quantum code AlphaNet
 //! runs). Each runs inside [`Definitions::alphanet`]'s scope, so every
@@ -142,7 +149,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use xrpl_core::address::{encode_key_token, KeyToken};
-use xrpl_core::codec::definitions::{Definitions, ALPHANET_DEFINITIONS_JSON};
+use xrpl_core::codec::definitions::{Definitions, ALPHANET_DEFINITIONS_JSON, ALPHANET_NETWORK_ID};
 use xrpl_core::codec::{decode_transaction_binary, encode_for_signing, encode_transaction_json};
 use xrpl_core::crypto::pq_key::{self, AccountReference, PqKeys, PqPublicKeyEntry};
 use xrpl_core::crypto::signing::public_key_to_account_id;
@@ -1314,6 +1321,26 @@ mod falcon_mode {
     }
 }
 
+/// Where a command's transaction JSON is, for the commands that encode one.
+fn tx_json_arg(cmd: &str) -> Option<usize> {
+    match cmd {
+        "sign" | "msign" => Some(3),
+        "sign-as" | "sign-raw" => Some(4),
+        "multisign" | "encode" => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `tx` carries AlphaNet's `NetworkID` (24100), whose numbering is
+/// AlphaNet's own.
+fn is_alphanet(tx: &Value) -> bool {
+    let id = tx.get("NetworkID").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    });
+    id == Some(u64::from(ALPHANET_NETWORK_ID))
+}
+
 fn run(args: &[String]) -> Result<Value> {
     let cmd = arg(args, 1, "command")?;
     if cmd.starts_with("uov-") {
@@ -1325,7 +1352,29 @@ fn run(args: &[String]) -> Result<Value> {
         #[cfg(not(feature = "falcon"))]
         return Err(format!("{cmd}: the Falcon commands need --features falcon").into());
     }
-    match cmd.as_str() {
+    // The drill commands and `sign`/`msign` encode a transaction with AlphaNet's
+    // NetworkID under AlphaNet's numbering (develop's refuses it:
+    // `CoreError::WrongDefinitions`); `verify` decodes such a blob the same way.
+    if let Some(i) = tx_json_arg(&cmd) {
+        let tx: Value = serde_json::from_str(&arg(args, i, "tx json")?)?;
+        if is_alphanet(&tx) {
+            return Definitions::alphanet().scope(|| run_develop(&cmd, args));
+        }
+    }
+    if cmd == "verify" {
+        return run_develop(&cmd, args).or_else(|e| {
+            Definitions::alphanet()
+                .scope(|| run_develop(&cmd, args))
+                .map_err(|_| e)
+        });
+    }
+    run_develop(&cmd, args)
+}
+
+/// The commands other than `uov-*` and `falcon-*`, under the numbering in scope
+/// (develop's unless `run` chose AlphaNet's).
+fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
+    match cmd {
         "keys-as" => public_json(&typed_keys(
             &arg(args, 2, "seed")?,
             &arg(args, 3, "key type")?,
