@@ -466,6 +466,28 @@ impl<C: Client> BlockingClient<C> {
         self.call(|c| c.server_info())
     }
 
+    /// [`Client::codec_definitions`]: the server's codec definitions, from
+    /// its `server_definitions` answer, checked against the hash it carries.
+    ///
+    /// ```no_run
+    /// # fn run() -> Result<(), xrpl_client::ClientError> {
+    /// use xrpl_client::blocking::BlockingClient;
+    ///
+    /// let client = BlockingClient::new("https://s.altnet.rippletest.net:51234")?;
+    /// let definitions = client.codec_definitions()?;
+    /// println!("{:?}", definitions.hash());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InsideAsyncRuntime`] when called inside a Tokio runtime;
+    /// otherwise the errors of [`Client::codec_definitions`].
+    pub fn codec_definitions(&self) -> Result<xrpl_core::codec::Definitions, ClientError> {
+        self.call(|c| c.codec_definitions())
+    }
+
     /// [`Client::counterparty_signing_rules`]: the rules a `LoanSet`'s
     /// counterparty signs under on this server's network.
     ///

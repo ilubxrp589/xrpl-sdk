@@ -567,7 +567,7 @@ pub use xrpl_core;
 
 // Re-exports from xrpl-core
 pub use xrpl_core::address::KeyType;
-pub use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
+pub use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json, Definitions};
 pub use xrpl_core::crypto::{hd::DerivationPath, mnemonic::Mnemonic};
 pub use xrpl_core::crypto::{
     sign_for_multisigning, sign_for_multisigning_async, sign_payment_channel_claim,
@@ -667,13 +667,25 @@ pub async fn generate_faucet_wallet(network: FaucetNetwork) -> Result<Wallet, Cl
 /// encoded, the fee is above the client's cap, the key failed
 /// ([`CoreError::SigningKeyFailed`] in [`ClientError::Core`]), or it did not
 /// end validated with `tesSUCCESS`.
-pub async fn sign_and_submit<K: AsyncSigningKey + ?Sized>(
-    client: &impl Client,
-    tx: &impl ToTxJson,
-    key: &K,
-) -> Result<TxResult, ClientError> {
-    let mut json = tx.to_tx_json()?;
-    client.autofill(&mut json).await?;
-    let signed = sign_async(&json, key).await?;
-    client.submit_and_wait(&signed.tx_blob).await
+///
+/// It fills in, signs, encodes and reads back with the definitions active
+/// when it is called (`xrpl_core::codec::Definitions::scope`), wherever the
+/// future is polled: for AlphaNet, call it inside
+/// `Definitions::alphanet().scope(…)`.
+pub fn sign_and_submit<'a, K: AsyncSigningKey + ?Sized>(
+    client: &'a impl Client,
+    tx: &'a impl ToTxJson,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<TxResult, ClientError>> + 'a {
+    let definitions = xrpl_core::codec::Definitions::active();
+    let json = tx.to_tx_json();
+    async move {
+        let mut json = json?;
+        let to_fill = &mut json;
+        definitions.scope(move || client.autofill(to_fill)).await?;
+        let signed = definitions.scope(|| sign_async(&json, key)).await?;
+        definitions
+            .scope(|| client.submit_and_wait(&signed.tx_blob))
+            .await
+    }
 }

@@ -33,7 +33,7 @@ http = ["xrpl-client/http"]
 ws = ["xrpl-client/ws"]
 # The browser / Node.js build (wasm32-unknown-unknown).
 wasm = ["xrpl-core/wasm", "xrpl-client/wasm"]
-# Post-quantum keys: ML-DSA-44, `KeyType::Dilithium` (halcyon-xrpl-core's `pq`).
+# Post-quantum keys: ML-DSA-44 (`KeyType::Dilithium`) and UOV (`KeyType::Uov`) (halcyon-xrpl-core's `pq`).
 # Experimental and off by default.
 pq = ["xrpl-core/pq", "xrpl-client/pq"]
 

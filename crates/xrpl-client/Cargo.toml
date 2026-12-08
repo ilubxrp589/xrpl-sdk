@@ -62,7 +62,7 @@ http = ["dep:reqwest", "tokio/rt"]
 ws = ["dep:tokio-tungstenite", "tokio/rt", "tokio/sync", "tokio/macros", "tokio/net"]
 # The browser / Node.js build (wasm32-unknown-unknown).
 wasm = ["xrpl-core/wasm"]
-# Post-quantum keys: ML-DSA-44, `KeyType::Dilithium` (halcyon-xrpl-core's `pq`).
+# Post-quantum keys: ML-DSA-44 (`KeyType::Dilithium`) and UOV (`KeyType::Uov`) (halcyon-xrpl-core's `pq`).
 pq = ["xrpl-core/pq"]
 
 [lints]

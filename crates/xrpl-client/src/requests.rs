@@ -1483,11 +1483,36 @@ request!(LedgerEntryRequest => "ledger_entry", LedgerEntryResult);
 /// }));
 /// # Ok::<(), serde_json::Error>(())
 /// ```
+///
+/// The UOV branches take the **key id** instead, and `xrplf/uov` names the
+/// parameter `published_key` (`parsePQPublicKey`, `LedgerEntry.cpp:357-378`
+/// at `xrplf/alphanet-uov-falcon` `8b755aec22`; `parsePublishedKey`, the
+/// same lines at `xrplf/uov` `666fc1d9d2`: an address, 40 hex digits or a
+/// 42-digit `F1` reference). [`for_key_id`](Self::for_key_id) writes what
+/// the active definitions' profile takes:
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_client::requests::PqPublicKeyRequest;
+/// use xrpl_core::codec::Definitions;
+///
+/// let req = Definitions::alphanet().scope(|| PqPublicKeyRequest::for_key_id(&[0xAB; 20]));
+/// assert_eq!(serde_json::to_value(&req)?["pq_public_key"], "AB".repeat(20));
+/// let req = Definitions::uov_develop().scope(|| PqPublicKeyRequest::for_key_id(&[0xAB; 20]));
+/// assert_eq!(serde_json::to_value(&req)?, json!({"published_key": "AB".repeat(20),
+///     "ledger_index": "validated"}));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct PqPublicKeyRequest {
-    /// The entry's ID, as hex.
+    /// The entry's ID (`xrplf/quantum`) or the key id (AlphaNet), as hex;
+    /// empty, and left out, for `xrplf/uov`.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub pq_public_key: String,
+    /// The key id, as hex, for `xrplf/uov` (`published_key`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_key: Option<String>,
     /// The ledger the answer is from.
     pub ledger_index: LedgerIndex,
     /// Hex (`node_binary`) instead of JSON.
@@ -1499,9 +1524,20 @@ impl PqPublicKeyRequest {
     /// ML-DSA-44 key, its account ID; `xrpl_core::crypto::pq_key::key_id`).
     #[must_use]
     pub fn for_key_id(key_id: &[u8; 20]) -> Self {
-        Self {
-            pq_public_key: xrpl_core::hashes::keylet::pq_public_key(key_id).to_string(),
-            ..Default::default()
+        use xrpl_core::codec::definitions::Profile;
+        match Profile::active() {
+            Some(Profile::AlphaNet) => Self {
+                pq_public_key: hex::encode_upper(key_id),
+                ..Default::default()
+            },
+            Some(Profile::UovDevelop) => Self {
+                published_key: Some(hex::encode_upper(key_id)),
+                ..Default::default()
+            },
+            _ => Self {
+                pq_public_key: xrpl_core::hashes::keylet::pq_public_key(key_id).to_string(),
+                ..Default::default()
+            },
         }
     }
 

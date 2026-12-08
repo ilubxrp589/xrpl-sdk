@@ -732,6 +732,12 @@ impl SigningKey for Wallet {
     fn sign_signing_data(&self, data: &[u8]) -> Result<Vec<u8>, CoreError> {
         self.keypair.sign_signing_data(data)
     }
+
+    /// The key pair's: a UOV wallet's (the `pq` feature) is its key form,
+    /// since its public key is the 21-byte reference.
+    fn verifying_key(&self) -> &[u8] {
+        self.keypair.verifying_key()
+    }
 }
 
 /// Sign `tx` (a typed transaction, checked first, or JSON) with `key`: a
@@ -804,11 +810,22 @@ pub fn sign<K: SigningKey + ?Sized>(
 ///
 /// As [`sign`], and [`CoreError::SigningKeyFailed`] for a signature that
 /// does not verify.
-pub async fn sign_async<K: AsyncSigningKey + ?Sized>(
-    tx: &impl ToTxJson,
-    key: &K,
-) -> Result<SignedTransaction, CoreError> {
-    signed(xrpl_core::crypto::sign_transaction_async(&tx.to_tx_json()?, key).await?)
+///
+/// The definitions active when this is called (`Definitions::scope`) encode
+/// the transaction, wherever the future is polled.
+pub fn sign_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a impl ToTxJson,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<SignedTransaction, CoreError>> + 'a {
+    let definitions = xrpl_core::codec::Definitions::active();
+    let json = tx.to_tx_json();
+    async move {
+        let json = json?;
+        let signed_json = definitions
+            .scope(|| xrpl_core::crypto::sign_transaction_async(&json, key))
+            .await?;
+        definitions.scope(|| signed(signed_json))
+    }
 }
 
 /// A signed transaction's JSON with its blob and ID.
@@ -1321,5 +1338,36 @@ mod tests {
         let mut multi = json.clone();
         multi["Signers"] = serde_json::json!([{"Signer": {}}]);
         assert!(wallet.sign(&multi).is_err());
+    }
+
+    /// A UOV wallet (the `pq` feature) signs by its 21-byte reference, and
+    /// the signature verifies with the key a `PQPublicKey` entry holds, under
+    /// AlphaNet's numbers.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn a_uov_wallet_signs_by_reference() {
+        use xrpl_core::codec::Definitions;
+        use xrpl_core::crypto::pq_key::PqKeys;
+        use xrpl_core::crypto::{verify_transaction_with_keys, SignatureCheck};
+        let wallet =
+            Wallet::from_seed_with_type("snMwVWs2hZzfDUF3p2tHZ3EgmyhFs", KeyType::Uov).unwrap();
+        assert_eq!(
+            wallet.public_key_hex(),
+            "F1B828679F57F8DD6C7B3AC9672C7BACF3985CD473"
+        );
+        assert_eq!(
+            hex::encode_upper(wallet.account_id().as_bytes()),
+            "B828679F57F8DD6C7B3AC9672C7BACF3985CD473"
+        );
+        let tx = serde_json::json!({"TransactionType": "AccountSet", "Account": wallet.classic_address(),
+            "Fee": "10", "Sequence": 1, "NetworkID": 24100});
+        let signed = Definitions::alphanet().scope(|| wallet.sign(&tx)).unwrap();
+        assert_eq!(signed.tx_json["SigningPubKey"], wallet.public_key_hex());
+        let keys = PqKeys::new([wallet.keypair().verifying_key().to_vec()]);
+        let check =
+            Definitions::alphanet().scope(|| verify_transaction_with_keys(&signed.tx_json, &keys));
+        assert_eq!(check.unwrap(), SignatureCheck::Valid);
+        // The blob carries AlphaNet's NetworkID, so the develop numbers refuse it.
+        assert!(wallet.sign(&tx).is_err());
     }
 }

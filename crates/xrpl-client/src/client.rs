@@ -233,6 +233,10 @@ async fn fill_batch<C: Client + ?Sized>(
 #[derive(Debug, Clone, Copy)]
 struct Prices {
     base_fee: u64,
+    /// The unescalated base fee (`base_fee` of the `fee` answer), when read:
+    /// AlphaNet's publication fee (one drop per byte) is scaled by
+    /// `base_fee / reference`, the load.
+    reference: Option<u64>,
     owner_reserve: u64,
     extra_base_fees: u64,
 }
@@ -248,7 +252,8 @@ impl Prices {
         let open = parse_drops("open_ledger_fee", &fee.drops.open_ledger_fee)?;
         let base = match reserve {
             Some(_) => Some(parse_drops("base_fee", &fee.drops.base_fee)?),
-            None => None,
+            // Needed only to scale AlphaNet's publication fee.
+            None => parse_drops("base_fee", &fee.drops.base_fee).ok(),
         };
         Self::from_parts(open, base, reserve, extra_base_fees)
     }
@@ -276,6 +281,7 @@ impl Prices {
         };
         Ok(Self {
             base_fee: open,
+            reference: base.filter(|b| *b > 0),
             owner_reserve,
             extra_base_fees,
         })
@@ -287,23 +293,48 @@ impl Prices {
         cost.drops(self.base_fee, self.owner_reserve)
     }
 
-    /// What a `PQKeySet` that publishes a key pays beyond its base cost
-    /// (XRPLF `xrplf/quantum` @`683bd971f0`, `PQKeySet.cpp:46-61`):
-    /// base fee × the bytes of its `PQPublicKey` / 10, here at the
-    /// open-ledger fee and rounded up, so it is never short (`xrpld` rounds
-    /// down at the unescalated base fee). Zero for any other transaction.
-    fn pq_key_set_publication(&self, tx: &Value) -> Result<u64, ClientError> {
-        if tx.get("TransactionType").and_then(Value::as_str) != Some("PQKeySet") {
+    /// What a key-publishing transaction pays beyond its base cost, by the
+    /// rule of `profile` (the definitions active when autofill was called):
+    ///
+    /// - `xrplf/quantum` @`683bd971f0` (`PQKeySet.cpp:46-61`) and `xrplf/uov`
+    ///   @`666fc1d9d2` (`PublicKeySet.cpp:48-60`): base fee × the bytes of the
+    ///   key form / 10, here at the open-ledger fee and rounded up, so it is
+    ///   never short (`xrpld` rounds down at the unescalated base fee);
+    /// - AlphaNet (`PQKeySet.cpp:51-60` at `8b755aec22`): one drop per byte
+    ///   of the key form, scaled by the load (open-ledger fee / base fee) and
+    ///   rounded up, as `xrpld` scales the whole fee.
+    ///
+    /// Zero for any other transaction, and for a deleting one.
+    fn pq_key_set_publication(
+        &self,
+        tx: &Value,
+        profile: Option<xrpl_core::codec::definitions::Profile>,
+    ) -> Result<u64, ClientError> {
+        use xrpl_core::codec::definitions::Profile;
+        let Some(profile) = profile else {
+            return Ok(0);
+        };
+        let names = profile.key_publishing();
+        if tx.get("TransactionType").and_then(Value::as_str) != Some(names.transaction) {
             return Ok(0);
         }
-        let Some(key) = tx.get("PQPublicKey").and_then(Value::as_str) else {
+        let Some(key) = tx.get(names.key_field).and_then(Value::as_str) else {
             return Ok(0); // deleting: the normal fee
         };
         let bytes = hex::decode(key)
-            .map_err(|e| ClientError::InvalidRequest(format!("PQPublicKey is not hex: {e}")))?
+            .map_err(|e| {
+                ClientError::InvalidRequest(format!("{} is not hex: {e}", names.key_field))
+            })?
             .len();
         let bytes = u128::try_from(bytes).unwrap_or(u128::MAX);
-        let extra = u128::from(self.base_fee).saturating_mul(bytes).div_ceil(10);
+        let open = u128::from(self.base_fee);
+        let extra = match profile {
+            Profile::AlphaNet => {
+                let reference = u128::from(self.reference.unwrap_or(self.base_fee).max(1));
+                bytes.saturating_mul(open).div_ceil(reference)
+            }
+            _ => open.saturating_mul(bytes).div_ceil(10),
+        };
         Ok(u64::try_from(extra).unwrap_or(u64::MAX))
     }
 }
@@ -1355,7 +1386,9 @@ pub trait Client: Transport {
         async move {
             let entry = match self.request(&request).await {
                 Ok(entry) => entry,
-                Err(ClientError::RpcError { code, .. }) if code == "entryNotFound" => return Ok(None),
+                Err(ClientError::RpcError { code, .. }) if code == "entryNotFound" => {
+                    return Ok(None)
+                }
                 Err(e) => return Err(e),
             };
             let node = entry
@@ -1378,6 +1411,13 @@ pub trait Client: Transport {
     /// `Sequence`, `Domain`, `MasterSignature`, `Signature`, `ManifestID` (the
     /// other copy) (`ledger_entries.macro:643-660`). Its ID is
     /// `xrpl_core::hashes::keylet::manifest(public_key)`.
+    ///
+    /// A UOV key is named by its 33-byte validator reference `F2` ‖
+    /// SHA-512Half(key form) (`xrpl_core::manifest::manifest_key_name`):
+    /// pass that, not the key form (`LedgerEntry.cpp:636-642` at the 12-05
+    /// `xrplf/uov` pin). AlphaNet's entries hold the key forms;
+    /// `xrpl_core::manifest::manifest_from_entry` rebuilds the manifest from
+    /// either layout.
     ///
     /// ```no_run
     /// # async fn run(client: impl xrpl_client::Client, master: Vec<u8>) -> Result<(), xrpl_client::ClientError> {
@@ -1519,6 +1559,38 @@ pub trait Client: Transport {
         async move { self.request(&ServerInfoRequest {}).await }
     }
 
+    /// The server's codec definitions, from its `server_definitions` answer
+    /// (as xrpl.js builds an `XrplDefinitions` from one), checked against the
+    /// hash the answer carries
+    /// (`xrpl_core::codec::Definitions::from_server_definitions`). Use them
+    /// for a network whose numbers the SDK does not bundle, with
+    /// `Definitions::scope` around the signing and encoding calls.
+    ///
+    /// ```no_run
+    /// # async fn run(client: impl xrpl_client::Client) -> Result<(), xrpl_client::ClientError> {
+    /// let definitions = client.codec_definitions().await?;
+    /// println!("{:?}: PQKeySet is {:?}", definitions.hash(),
+    ///     definitions.transaction_type_code("PQKeySet").ok());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::raw_request`], and
+    /// [`ClientError::Core`] for an answer that does not hash to its hash or
+    /// lacks a section the codec needs.
+    fn codec_definitions(
+        &self,
+    ) -> impl Future<Output = Result<xrpl_core::codec::Definitions, ClientError>> + MaybeSend {
+        async move {
+            let answer = self.raw_request("server_definitions", json!({})).await?;
+            Ok(xrpl_core::codec::Definitions::from_server_definitions(
+                &answer,
+            )?)
+        }
+    }
+
     /// Get gateway balances for an issuing account.
     ///
     /// ```no_run
@@ -1625,7 +1697,8 @@ pub trait Client: Transport {
         &self,
         tx: &mut Value,
     ) -> impl Future<Output = Result<(), ClientError>> + MaybeSend {
-        async move { self.autofill_for_multisigning(tx, 0).await }
+        // Made now, so the definitions active at this call price it.
+        self.autofill_for_multisigning(tx, 0)
     }
 
     /// [`Client::autofill`] for a transaction that `signers` accounts will
@@ -1672,6 +1745,8 @@ pub trait Client: Transport {
         tx: &mut Value,
         signers: u32,
     ) -> impl Future<Output = Result<(), ClientError>> + MaybeSend {
+        // The definitions active at the call decide the publication fee.
+        let profile = xrpl_core::codec::definitions::Profile::active();
         async move {
             let account = tx
                 .get("Account")
@@ -1756,7 +1831,8 @@ pub trait Client: Transport {
             // Refuse a fee above the cap before changing anything.
             let fee = match (prices, cost) {
                 (Some(p), Some(c)) if !is_batch => Some(capped_fee(
-                    p.of(c).saturating_add(p.pq_key_set_publication(tx)?),
+                    p.of(c)
+                        .saturating_add(p.pq_key_set_publication(tx, profile)?),
                     self.max_fee_drops(),
                 )?),
                 _ => None,
@@ -1932,12 +2008,16 @@ pub trait Client: Transport {
         &self,
         tx_blob: &str,
     ) -> impl Future<Output = Result<TxResult, ClientError>> + MaybeSend {
+        // Read with the definitions active at the call.
+        let definitions = xrpl_core::codec::Definitions::active();
         async move {
-            let tx = xrpl_core::codec::decode_transaction_binary(
+            let tx = definitions.decode(
                 &hex::decode(tx_blob)
                     .map_err(|e| xrpl_core::CoreError::InvalidHex(e.to_string()))?,
             )?;
-            let hash = xrpl_core::hashes::hash_signed_tx(&tx)?.to_string();
+            let hash = definitions
+                .scope(|| xrpl_core::hashes::hash_signed_tx(&tx))?
+                .to_string();
             let last_ledger_sequence = tx
                 .get("LastLedgerSequence")
                 .and_then(Value::as_u64)
@@ -3288,6 +3368,63 @@ mod tests {
         assert_eq!(delete["Fee"], "10");
     }
 
+    /// On AlphaNet (`xrplf/alphanet-uov-falcon` @8b755aec22,
+    /// PQKeySet.cpp:51-60) a publishing PQKeySet pays one drop per byte of
+    /// its UOV key form on top of the base fee, and xrpld scales the whole
+    /// fee by the load; on xrplf/uov @666fc1d9d2 (PublicKeySet.cpp:48-60) a
+    /// PublicKeySet pays base × len / 10. The definitions active when
+    /// autofill is called decide, wherever the future is polled.
+    #[tokio::test]
+    async fn autofill_prices_a_uov_key_set_by_the_active_profile() {
+        use xrpl_core::codec::Definitions;
+        let mock = |open: &str| {
+            Mock::default().reply("fee", json!({"drops": {"base_fee": "10", "median_fee": "10", "minimum_fee": "10", "open_ledger_fee": open}}))
+        };
+        let form = format!("F001{}", "AB".repeat(46_591));
+        let publish = json!({"TransactionType": "PQKeySet", "Account": "rA", "Sequence": 5,
+            "LastLedgerSequence": 9, "NetworkID": 24100, "PQPublicKey": form});
+        let (m10, m20, m11) = (mock("10"), mock("20"), mock("11"));
+        // A 20-drop base fee, unloaded: AlphaNet's rule gives 20 + 46,593;
+        // xrplf/quantum's would give 20 + 93,186.
+        let fee20 = json!({"drops": {"base_fee": "20", "median_fee": "20", "minimum_fee": "20",
+            "open_ledger_fee": "20"}});
+        let base20 = Mock::default()
+            .reply("fee", fee20.clone())
+            .reply("fee", fee20);
+        let mut t = publish.clone();
+        let (m, tx) = (&base20, &mut t);
+        let fill = Definitions::alphanet().scope(move || m.autofill(tx));
+        fill.await.unwrap();
+        assert_eq!(t["Fee"], (20 + 46_593).to_string());
+        let mut t = publish.clone();
+        t["NetworkID"] = json!(1);
+        base20.autofill(&mut t).await.unwrap();
+        assert_eq!(t["Fee"], (20 + 93_186).to_string());
+        let mut t = publish.clone();
+        let (m, tx) = (&m10, &mut t);
+        let fill = Definitions::alphanet().scope(move || m.autofill(tx));
+        fill.await.unwrap();
+        assert_eq!(t["Fee"], "46603");
+        // At twice the base fee: 20 + ⌈46,593 × 20 / 10⌉.
+        let mut t = publish.clone();
+        let (m, tx) = (&m20, &mut t);
+        let fill = Definitions::alphanet().scope(move || m.autofill(tx));
+        fill.await.unwrap();
+        assert_eq!(t["Fee"], (20 + 93_186).to_string());
+        // xrplf/uov: PublicKeySet with KeyForm; 11 + ⌈11 × 46,593 / 10⌉.
+        let publish = json!({"TransactionType": "PublicKeySet", "Account": "rA", "Sequence": 5,
+            "LastLedgerSequence": 9, "NetworkID": 1, "KeyForm": format!("F001{}", "AB".repeat(46_591))});
+        let mut t = publish.clone();
+        let (m, tx) = (&m11, &mut t);
+        let fill = Definitions::uov_develop().scope(move || m.autofill(tx));
+        fill.await.unwrap();
+        assert_eq!(t["Fee"], (11 + 51_253).to_string());
+        // Under the develop definitions a PublicKeySet is unknown: the base fee only.
+        let mut t = publish.clone();
+        mock("10").autofill(&mut t).await.unwrap();
+        assert_eq!(t["Fee"], "10");
+    }
+
     /// The post-quantum calls of xrplf/quantum: ledger_entry with
     /// pq_public_key (the entry's ID) and manifest_entry, submit with a
     /// manifest; a missing PQPublicKey entry is None.
@@ -3297,17 +3434,33 @@ mod tests {
         let key = vec![7u8; 1312];
         let key_id = xrpl_core::crypto::pq_key::key_id(&key).unwrap();
         let mock = Mock::default()
-            .reply("ledger_entry", json!({"index": "00", "node": {"LedgerEntryType": "PQPublicKey",
+            .reply(
+                "ledger_entry",
+                json!({"index": "00", "node": {"LedgerEntryType": "PQPublicKey",
                 "PQPublicKeyType": 2, "PQPublicKeyData": hex::encode_upper(&key),
-                "Owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Flags": 0}}))
-            .reply("ledger_entry", json!({"index": "00", "node": {"LedgerEntryType": "Manifest",
-                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Sequence": 1}}))
-            .reply("submit", json!({"engine_result": "tesSUCCESS", "engine_result_code": 0,
+                "Owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Flags": 0}}),
+            )
+            .reply(
+                "ledger_entry",
+                json!({"index": "00", "node": {"LedgerEntryType": "Manifest",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Sequence": 1}}),
+            )
+            .reply(
+                "submit",
+                json!({"engine_result": "tesSUCCESS", "engine_result_code": 0,
                 "engine_result_message": "The transaction was applied.",
-                "tx_json": {"TransactionType": "SetManifest", "hash": "AB"}}));
-        let entry = mock.pq_public_key(&key_id, LedgerIndex::Current).await.unwrap().unwrap();
+                "tx_json": {"TransactionType": "SetManifest", "hash": "AB"}}),
+            );
+        let entry = mock
+            .pq_public_key(&key_id, LedgerIndex::Current)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.key_for(&key_id), Some(&key[..]));
-        let manifest = mock.manifest_entry(&[2; 33], LedgerIndex::Validated).await.unwrap();
+        let manifest = mock
+            .manifest_entry(&[2; 33], LedgerIndex::Validated)
+            .await
+            .unwrap();
         assert!(manifest.node.is_some());
         let submitted = mock.submit_manifest(&[0x24, 0, 0, 0, 1]).await.unwrap();
         assert_eq!(submitted.engine_result, "tesSUCCESS");
@@ -3320,9 +3473,17 @@ mod tests {
         assert_eq!(calls[1].1["manifest_entry"]["public_key"], "02".repeat(33));
         assert_eq!(calls[2].1["manifest"], "2400000001");
         // No entry: None, not an error.
-        let none = Mock::default().reply("ledger_entry", json!({"status": "error",
-            "error": "entryNotFound", "error_code": 21, "error_message": "Entry not found."}));
-        assert_eq!(none.pq_public_key(&key_id, LedgerIndex::Current).await.unwrap(), None);
+        let none = Mock::default().reply(
+            "ledger_entry",
+            json!({"status": "error",
+            "error": "entryNotFound", "error_code": 21, "error_message": "Entry not found."}),
+        );
+        assert_eq!(
+            none.pq_public_key(&key_id, LedgerIndex::Current)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// A LoanSet is priced for its counterparty's signatures: the size of
