@@ -1511,6 +1511,16 @@
       }
     ],
     [
+      "ManifestID",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": false,
+        "nth": 43,
+        "type": "Hash256"
+      }
+    ],
+    [
       "hash",
       {
         "isSerialized": false,
@@ -2237,6 +2247,36 @@
         "isSigningField": true,
         "isVLEncoded": true,
         "nth": 46,
+        "type": "Blob"
+      }
+    ],
+    [
+      "PQPublicKeyData",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": true,
+        "nth": 51,
+        "type": "Blob"
+      }
+    ],
+    [
+      "PQPublicKey",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": true,
+        "nth": 52,
+        "type": "Blob"
+      }
+    ],
+    [
+      "PQKeySignature",
+      {
+        "isSerialized": true,
+        "isSigningField": false,
+        "isVLEncoded": true,
+        "nth": 53,
         "type": "Blob"
       }
     ],
@@ -2981,6 +3021,16 @@
       }
     ],
     [
+      "Manifest",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": false,
+        "nth": 40,
+        "type": "STObject"
+      }
+    ],
+    [
       "Signers",
       {
         "isSerialized": true,
@@ -3321,6 +3371,16 @@
       }
     ],
     [
+      "PQPublicKeyType",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": false,
+        "nth": 23,
+        "type": "UInt8"
+      }
+    ],
+    [
       "TakerPaysCurrency",
       {
         "isSerialized": true,
@@ -3357,6 +3417,16 @@
         "isSigningField": true,
         "isVLEncoded": false,
         "nth": 4,
+        "type": "Hash160"
+      }
+    ],
+    [
+      "PQKeyID",
+      {
+        "isSerialized": true,
+        "isSigningField": true,
+        "isVLEncoded": false,
+        "nth": 5,
         "type": "Hash160"
       }
     ],
@@ -3590,11 +3660,13 @@
     "LoanBroker": 136,
     "MPToken": 127,
     "MPTokenIssuance": 126,
+    "Manifest": 77,
     "NFTokenOffer": 55,
     "NFTokenPage": 80,
     "NegativeUNL": 78,
     "Offer": 111,
     "Oracle": 128,
+    "PQPublicKey": 146,
     "PayChannel": 120,
     "PermissionedDomain": 130,
     "RippleState": 114,
@@ -3704,6 +3776,7 @@
     "tefINTERNAL": -192,
     "tefINVALID_LEDGER_FIX_TYPE": -178,
     "tefINVARIANT_FAILED": -182,
+    "tefMANIFEST_KEY_IN_USE": -169,
     "tefMASTER_DISABLED": -188,
     "tefMAX_LEDGER": -187,
     "tefNFTOKEN_IS_NOT_TRANSFERABLE": -179,
@@ -3711,7 +3784,9 @@
     "tefNO_AUTH_REQUIRED": -191,
     "tefNO_DST_PARTIAL": -177,
     "tefNO_TICKET": -180,
+    "tefPAST_MANIFEST_SEQ": -171,
     "tefPAST_SEQ": -190,
+    "tefREVOKED_MANIFEST": -170,
     "tefTOO_BIG": -181,
     "tefWRONG_PRIOR": -189,
     "telBAD_DOMAIN": -398,
@@ -3727,6 +3802,7 @@
     "telFAILED_PROCESSING": -395,
     "telINSUF_FEE_P": -394,
     "telLOCAL_ERROR": -399,
+    "telMANIFEST_FEE_MISMATCH": -382,
     "telNETWORK_ID_MAKES_TX_NON_CANONICAL": -384,
     "telNO_DST_PARTIAL": -393,
     "telREQUIRES_NETWORK_ID": -385,
@@ -3786,6 +3862,7 @@
     "terADDRESS_COLLISION": -86,
     "terFUNDS_SPENT": -98,
     "terINSUF_FEE_B": -97,
+    "terINSUF_RESERVE": -81,
     "terLAST": -91,
     "terLOCKED": -84,
     "terNO_ACCOUNT": -96,
@@ -3794,6 +3871,7 @@
     "terNO_DELEGATE_PERMISSION": -85,
     "terNO_LINE": -94,
     "terNO_PERMISSION": -83,
+    "terNO_PQ_KEY": -80,
     "terNO_RIPPLE": -90,
     "terOWNERS": -93,
     "terPRE_SEQ": -92,
@@ -3858,6 +3936,7 @@
     "OfferCreate": 7,
     "OracleDelete": 52,
     "OracleSet": 51,
+    "PQKeySet": 96,
     "Payment": 0,
     "PaymentChannelClaim": 15,
     "PaymentChannelCreate": 13,
@@ -3865,6 +3944,7 @@
     "PermissionedDomainDelete": 63,
     "PermissionedDomainSet": 62,
     "SetFee": 101,
+    "SetManifest": 97,
     "SetRegularKey": 5,
     "SignerListSet": 12,
     "SponsorshipSet": 91,

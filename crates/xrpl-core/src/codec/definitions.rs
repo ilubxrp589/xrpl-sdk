@@ -175,7 +175,27 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
     "LockedAmount",
 ];
 
-/// rippled 3.4.1's `server_definitions` result, as embedded in this crate.
+/// rippled 3.4.1's `server_definitions` result, as embedded in this crate,
+/// with the post-quantum protocol of XRPLF's `xrplf/quantum` branch at
+/// `683bd971f0` added to it:
+///
+/// - the transactions `PQKeySet` (96) and `SetManifest` (97)
+///   (`include/xrpl/protocol/detail/transactions.macro:1090, 1104`);
+/// - the ledger entries `Manifest` (0x004D) and `PQPublicKey` (0x0092)
+///   (`ledger_entries.macro:643, 671`);
+/// - the fields `PQPublicKeyType` (UInt8 23), `PQKeyID` (Hash160 5),
+///   `ManifestID` (Hash256 43), `PQPublicKeyData` (Blob 51), `PQPublicKey`
+///   (Blob 52), `PQKeySignature` (Blob 53, **not** a signing field) and
+///   `Manifest` (STObject 40) (`sfields.macro:33, 174, 226, 340-342, 424`);
+/// - the results `telMANIFEST_FEE_MISMATCH` (−382), `tefPAST_MANIFEST_SEQ`
+///   (−171), `tefREVOKED_MANIFEST` (−170), `tefMANIFEST_KEY_IN_USE` (−169),
+///   `terINSUF_RESERVE` (−81) and `terNO_PQ_KEY` (−80) (`TER.h`).
+///
+/// Those entries were copied from the `server_definitions` answer of an
+/// `xrpld` built from that commit. Nothing else of that branch was added
+/// (its develop-only types, such as `TransactionProposalCreate`, are not
+/// here). The additions change no existing code, field or bytes: a network
+/// without the new transactions never sends them.
 ///
 /// ```
 /// use xrpl_core::codec::definitions::DEFINITIONS_JSON;
@@ -183,6 +203,8 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
 /// let definitions: serde_json::Value = serde_json::from_str(DEFINITIONS_JSON)?;
 /// assert_eq!(definitions["TRANSACTION_TYPES"]["Payment"], 0);
 /// assert_eq!(definitions["TYPES"]["AccountID"], 8);
+/// assert_eq!(definitions["TRANSACTION_TYPES"]["PQKeySet"], 96);
+/// assert_eq!(definitions["LEDGER_ENTRY_TYPES"]["PQPublicKey"], 0x92);
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 pub const DEFINITIONS_JSON: &str = include_str!("definitions.json");

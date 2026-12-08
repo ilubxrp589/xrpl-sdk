@@ -1,9 +1,10 @@
 //! The XRP Ledger's binary format. [`encode_transaction_json`] and
 //! [`decode_transaction_binary`] convert between `rippled`'s JSON and its
 //! canonical binary form, for transactions and ledger entries alike. Field
-//! and type definitions come from `rippled` 3.4.1's `server_definitions`
-//! ([`definitions::DEFINITIONS_JSON`]); a field they do not hold is an
-//! error, as in `rippled`.
+//! and type definitions come from `rippled` 3.4.1's `server_definitions`,
+//! plus the post-quantum transactions, entries and fields of XRPLF's
+//! `xrplf/quantum` branch ([`definitions::DEFINITIONS_JSON`]); a field they
+//! do not hold is an error, as in `rippled`.
 
 /// Amount encoding.
 pub mod amount;
