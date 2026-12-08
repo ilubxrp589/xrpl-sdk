@@ -25,6 +25,10 @@ const RESPONSE_ONLY_KEYS: &[&str] = &[
     "metaData",
     "status",
     "close_time_iso",
+    // xrpld (xrplf/quantum @683bd971f0) writes it in a transaction's JSON
+    // (API version 1) read from a ledger with WitnessSeparation
+    // (LedgerToJson.cpp:205-206, Tx.cpp:245-246).
+    "signatures_omitted",
 ];
 
 /// X-addresses (XLS-5d) in AccountID fields become classic addresses, as

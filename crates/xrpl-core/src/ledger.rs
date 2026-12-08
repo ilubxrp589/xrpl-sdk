@@ -20,6 +20,32 @@
 //!
 //! A tree's root is always an inner node; below it, a branch that holds one
 //! item is that item's leaf. An empty tree hashes to zero.
+//!
+//! # WitnessSeparation
+//!
+//! XRPLF's `xrplf/quantum` branch of `xrpld` (at `683bd971f0`) adds the
+//! [`WITNESS_SEPARATION`] amendment. In a ledger whose **parent's** rules
+//! enable it, each transaction-tree leaf holds the transaction **without its
+//! top-level non-signing fields** (its "witnesses": `TxnSignature`, `Signers`,
+//! `SponsorSignature`, `CounterpartySignature`, `BatchSigners`,
+//! `PQKeySignature`, a `PaymentChannelClaim`'s `Signature`), while the leaf's
+//! key stays the ID of the **full** transaction (`Ledger.cpp:582-593`,
+//! `Ledger::rawTxInsert`):
+//!
+//! ```text
+//! tx leaf      = SHA-512Half("SND\0" ‖ VL(tx without its signatures) ‖ VL(meta) ‖ full tx ID)
+//! ```
+//!
+//! So a stored transaction no longer hashes to its ID: `xrpld` writes the ID
+//! beside each `tx_blob` in a binary `ledger` answer (`hash`,
+//! `LedgerToJson.cpp:148-151`), and [`verify_ledger_response`] keys such a
+//! leaf by that `hash`. The rebuilt tree still proves it, because the key is
+//! inside every leaf hash (`SHAMapTxPlusMetaLeafNode.h:54`) and the root is in
+//! the header the ledger hash covers. Transaction IDs, `account_hash` and
+//! metadata do not change; the leaves, `transaction_hash` and the ledger hash
+//! do. [`witness_separated_blob`] gives the bytes such a ledger stores for a
+//! transaction, and [`transaction_tree_hash_with_ids`] builds a tree from
+//! leaves keyed by known IDs.
 
 use crate::codec::field::encode_vl;
 use crate::crypto::sha512_half;
@@ -312,12 +338,24 @@ pub struct VerifiedLedger {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LedgerTransaction {
-    /// The transaction's ID (its hash), recomputed from its bytes.
+    /// The transaction's ID (its hash). Recomputed from its bytes, unless
+    /// [`signatures_omitted`](Self::signatures_omitted): then it is the
+    /// `hash` the server wrote beside it, which the rebuilt transaction tree
+    /// proves (each leaf hash covers its key).
     pub id: Hash256,
-    /// The signed transaction.
+    /// The transaction as the ledger stores it: the signed transaction, or,
+    /// when [`signatures_omitted`](Self::signatures_omitted), the transaction
+    /// without its top-level non-signing fields.
     pub tx_blob: Vec<u8>,
     /// Its metadata (what it did).
     pub meta: Vec<u8>,
+    /// Whether the ledger stores this transaction without its signatures, as
+    /// a ledger whose parent has the [`WITNESS_SEPARATION`] amendment does
+    /// (`xrpld` `xrplf/quantum` @`683bd971f0`, `Ledger.cpp:582-593`):
+    /// `tx_blob` is [`witness_separated_blob`] of the full transaction and does
+    /// not hash to [`id`](Self::id). Never `true` on a network without that
+    /// amendment.
+    pub signatures_omitted: bool,
 }
 
 impl LedgerTransaction {
@@ -382,6 +420,17 @@ impl LedgerTransaction {
 /// ledger's. Compare [`VerifiedLedger::hash`] with a hash from a source you
 /// trust to know the ledger is the network's.
 ///
+/// A ledger whose parent has the [`WITNESS_SEPARATION`] amendment stores
+/// each transaction without its signatures (see the
+/// [module documentation](self)), so its `tx_blob` does not hash to the
+/// `hash` beside it. Such a transaction is accepted when its blob is in that
+/// stored form (it has no top-level non-signing field: stripping it again
+/// changes nothing); its leaf is then keyed by the `hash` the server named,
+/// and the rebuilt `transaction_hash` proves that ID. It is marked
+/// [`LedgerTransaction::signatures_omitted`]. A blob that is neither the
+/// transaction the `hash` names nor a stored form of one is refused, as
+/// before. On a network without the amendment nothing changes.
+///
 /// ```
 /// use xrpl_core::ledger::verify_ledger_response;
 ///
@@ -401,8 +450,11 @@ impl LedgerTransaction {
 /// # Errors
 ///
 /// [`CoreError::ValidationError`] when the answer is not that shape, the
-/// header does not hash to `ledger_hash`, or the transactions do not
-/// rebuild `transaction_hash` (one is missing, added or changed).
+/// header does not hash to `ledger_hash`, a transaction neither hashes to the
+/// `hash` beside it nor is stored without its signatures, or the
+/// transactions do not rebuild `transaction_hash` (one is missing, added or
+/// changed); a codec error when a blob that does not hash to its `hash`
+/// does not decode.
 pub fn verify_ledger_response(result: &serde_json::Value) -> Result<VerifiedLedger, CoreError> {
     let invalid = |m: &str| CoreError::ValidationError(format!("ledger: {m}"));
     let hex_field = |value: Option<&serde_json::Value>, name: &str| -> Result<Vec<u8>, CoreError> {
@@ -435,25 +487,52 @@ pub fn verify_ledger_response(result: &serde_json::Value) -> Result<VerifiedLedg
     {
         let tx_blob = hex_field(entry.get("tx_blob"), "tx_blob")?;
         let meta = hex_field(entry.get("meta_blob"), "meta_blob")?;
-        let id = crate::hashes::transaction_id(&tx_blob);
-        // The ID the server wrote beside it must be the transaction's.
-        if let Some(named) = entry.get("hash").and_then(serde_json::Value::as_str) {
-            if Hash256::from_hex(named)? != id {
+        let own = crate::hashes::transaction_id(&tx_blob);
+        let named = entry
+            .get("hash")
+            .and_then(serde_json::Value::as_str)
+            .map(Hash256::from_hex)
+            .transpose()?;
+        let (id, signatures_omitted) = match named {
+            // The blob is the transaction the server named (the only case
+            // without WitnessSeparation), or no ID was named.
+            None => (own, false),
+            Some(named) if named == own => (own, false),
+            // WitnessSeparation: the ledger stores the transaction without
+            // its signatures, and the tree commits to the full one's ID.
+            Some(named) if witness_separated_blob(&tx_blob)? == tx_blob => (named, true),
+            Some(named) => {
                 return Err(invalid(&format!(
-                    "a transaction hashes to {id}, not the hash {named} written beside it"
-                )));
+                    "a transaction hashes to {own}, not the hash {named} written beside it, \
+                     and it is not stored without its signatures either"
+                )))
             }
-        }
-        transactions.push(LedgerTransaction { id, tx_blob, meta });
+        };
+        transactions.push(LedgerTransaction {
+            id,
+            tx_blob,
+            meta,
+            signatures_omitted,
+        });
     }
-    let root = transaction_tree_hash(
+    let root = transaction_tree_hash_with_ids(
         transactions
             .iter()
-            .map(|t| (t.tx_blob.as_slice(), t.meta.as_slice())),
+            .map(|t| (t.id, t.tx_blob.as_slice(), t.meta.as_slice())),
     )?;
     if root != header.transaction_hash {
+        let unnamed = ledger
+            .get("transactions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|txs| txs.iter().any(|t| t.get("hash").is_none()));
+        let hint = if unnamed {
+            " (some transactions have no `hash` beside them: a ledger with WitnessSeparation \
+             stores transactions without their signatures, and their IDs must be named)"
+        } else {
+            ""
+        };
         return Err(invalid(&format!(
-            "the transactions rebuild {root}, not the header's transaction_hash {}",
+            "the transactions rebuild {root}, not the header's transaction_hash {}{hint}",
             header.transaction_hash
         )));
     }
@@ -506,9 +585,53 @@ fn take<const N: usize>(bytes: &[u8]) -> ([u8; N], &[u8]) {
 pub fn transaction_tree_hash<'a>(
     transactions: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Result<Hash256, CoreError> {
+    transaction_tree_hash_with_ids(
+        transactions
+            .into_iter()
+            .map(|(tx, meta)| (crate::hashes::transaction_id(tx), tx, meta)),
+    )
+}
+
+/// The root of a ledger's transaction tree from each transaction's ID, its
+/// bytes as the ledger stores them, and its metadata: each leaf is
+/// SHA-512Half(`"SND\0"` ‖ VL(tx) ‖ VL(meta) ‖ ID), keyed by the ID
+/// (`SHAMapTxPlusMetaLeafNode.h:54`). The order does not matter.
+///
+/// [`transaction_tree_hash`] is this with each ID computed from the bytes,
+/// which is right for every ledger without [`WITNESS_SEPARATION`]. A ledger
+/// whose parent has that amendment stores each transaction without its
+/// signatures ([`witness_separated_blob`]) under the **full** transaction's
+/// ID (`xrpld` `xrplf/quantum` @`683bd971f0`, `Ledger.cpp:582-593`), so its
+/// tree needs the IDs given.
+///
+/// ```
+/// use xrpl_core::ledger::{transaction_tree_hash, transaction_tree_hash_with_ids};
+/// use xrpl_core::hashes::transaction_id;
+/// use xrpl_core::types::Hash256;
+///
+/// let (tx, meta) = (&b"a transaction"[..], &b"its metadata"[..]);
+/// // Keyed by its own hash, as without WitnessSeparation: the same tree.
+/// assert_eq!(
+///     transaction_tree_hash_with_ids([(transaction_id(tx), tx, meta)])?,
+///     transaction_tree_hash([(tx, meta)])?,
+/// );
+/// // Another key, another tree: the key is inside each leaf hash.
+/// assert_ne!(
+///     transaction_tree_hash_with_ids([(Hash256([7; 32]), tx, meta)])?,
+///     transaction_tree_hash([(tx, meta)])?,
+/// );
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CoreError::ValidationError`] when two transactions have the same ID,
+/// and a codec error for a blob too long for a length prefix.
+pub fn transaction_tree_hash_with_ids<'a>(
+    transactions: impl IntoIterator<Item = (Hash256, &'a [u8], &'a [u8])>,
+) -> Result<Hash256, CoreError> {
     let mut leaves = Vec::new();
-    for (tx, meta) in transactions {
-        let id = crate::hashes::transaction_id(tx);
+    for (id, tx, meta) in transactions {
         let leaf = prefixed_hash(
             b"SND\0",
             &[
@@ -522,6 +645,106 @@ pub fn transaction_tree_hash<'a>(
         leaves.push((id.0, leaf.0));
     }
     tree_hash(leaves)
+}
+
+/// The name of the amendment under which a ledger stores its transactions
+/// without their signatures (XRPLF's `xrplf/quantum` branch of `xrpld`,
+/// `features.macro:18` at `683bd971f0`; `DefaultNo`). It takes effect in a
+/// ledger whose **parent's** rules enable it: a new ledger copies its
+/// parent's rules (`Ledger.cpp:272`). Its ID
+/// ([`amendment_id`](crate::hashes::amendment_id)) is what a ledger's
+/// `Amendments` entry lists once it is enabled.
+///
+/// ```
+/// use xrpl_core::hashes::amendment_id;
+/// use xrpl_core::ledger::WITNESS_SEPARATION;
+///
+/// assert_eq!(amendment_id(WITNESS_SEPARATION).to_string(),
+///     "83902CE3DEB63188704CA216B1B9FE5B1BE8399C472D5B529BA81EF89532BE28");
+/// ```
+pub const WITNESS_SEPARATION: &str = "WitnessSeparation";
+
+/// The bytes a ledger with [`WITNESS_SEPARATION`] stores for a transaction:
+/// the transaction without its **top-level** non-signing fields
+/// (`STObject::addWithoutSigningFields`, `Ledger.cpp:582-593`). Those are
+/// `TxnSignature`, `Signers`, `SponsorSignature`, `CounterpartySignature`,
+/// `BatchSigners`, `PQKeySignature` and a `PaymentChannelClaim`'s
+/// `Signature`; `SigningPubKey` stays, and so does everything inside an inner
+/// object (a `SetManifest`'s `Manifest` keeps its signatures). These are
+/// exactly the bytes a single signature covers, without the `"STX\0"`
+/// prefix. A transaction with no such field (a pseudo-transaction, a `Batch`
+/// inner transaction) is stored as it is.
+///
+/// ```
+/// use xrpl_core::codec::{decode_transaction_binary, encode_for_signing};
+/// use xrpl_core::hashes::transaction_id;
+/// use xrpl_core::ledger::witness_separated_blob;
+///
+/// // A payment rippled 3.4.1 signed (secp256k1).
+/// let blob = hex::decode(
+///     "120000220000000024000000016140000000000F424068400000000000000C7321030D58EB48B4420B1F7B9DF55087E0E29FEF0E8468F9A6825B01CA2C361042D43574473045022100BC95504DC72DDBDAA0F5EAA973EC07E057FD9A3E7500AC3CF07454C68219985E02200B0992C47857A867F5664BB6F74E62F086A59A0C31848E0FB3819127E8EC0A1281148049717CC948789F32F267ADC2582484E3DFA6988314B5F762798A53D543A014CAF8B297CFF8F2F937E8",
+/// )?;
+/// let stored = witness_separated_blob(&blob)?;
+/// let tx = decode_transaction_binary(&stored)?;
+/// assert!(tx.get("TxnSignature").is_none());
+/// assert!(tx.get("SigningPubKey").is_some());
+/// // What the signature covers, without "STX\0".
+/// assert_eq!(stored, encode_for_signing(&decode_transaction_binary(&blob)?)?[4..]);
+/// // It no longer hashes to the transaction's ID; stripping again changes nothing.
+/// assert_ne!(transaction_id(&stored), transaction_id(&blob));
+/// assert_eq!(witness_separated_blob(&stored)?, stored);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// A codec error for bytes that do not decode as a transaction.
+pub fn witness_separated_blob(tx_blob: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let tx = crate::codec::decode_transaction_binary(tx_blob)?;
+    let signing = crate::codec::encode_for_signing(&tx)?;
+    // encode_for_signing writes "STX\0" and then the fields.
+    Ok(signing.get(4..).unwrap_or_default().to_vec())
+}
+
+/// Whether a transaction's JSON says its signatures were omitted, by
+/// `xrpld`'s rule (`signaturesOmitted`, `STTx.cpp:1047-1051` at
+/// `683bd971f0`): it has neither `TxnSignature` nor `Signers`, and it is
+/// neither a pseudo-transaction (`EnableAmendment`, `SetFee`, `UNLModify`)
+/// nor a `Batch` inner transaction (`tfInnerBatchTxn`). Every other
+/// transaction in a ledger is signed one of those two ways, so this is
+/// `true` only for one read from a ledger with [`WITNESS_SEPARATION`], where
+/// `xrpld` also writes `"signatures_omitted": true` beside it
+/// (`LedgerToJson.cpp:205-206`, `Tx.cpp:245-246`, `AccountTx.cpp:395-396`).
+/// Such a transaction's signatures cannot be checked; fetch the full one
+/// (`xrpld` keeps it while it is cached, `TransactionMaster.cpp:31-51`).
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::ledger::signatures_omitted;
+///
+/// let stored = json!({"TransactionType": "Payment", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "SigningPubKey": "030D58EB48B4420B1F7B9DF55087E0E29FEF0E8468F9A6825B01CA2C361042D435"});
+/// assert!(signatures_omitted(&stored));
+/// let mut signed = stored.clone();
+/// signed["TxnSignature"] = json!("3045022100BC");
+/// assert!(!signatures_omitted(&signed));
+/// // A pseudo-transaction and a Batch inner transaction are never signed.
+/// assert!(!signatures_omitted(&json!({"TransactionType": "SetFee"})));
+/// assert!(!signatures_omitted(&json!({"TransactionType": "Payment", "Flags": 0x4000_0000})));
+/// ```
+#[must_use]
+pub fn signatures_omitted(tx: &serde_json::Value) -> bool {
+    const PSEUDO: [&str; 3] = ["EnableAmendment", "SetFee", "UNLModify"];
+    const TF_INNER_BATCH_TXN: u64 = 0x4000_0000;
+    let kind = tx.get("TransactionType").and_then(serde_json::Value::as_str);
+    let flags = tx
+        .get("Flags")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    tx.get("TxnSignature").is_none()
+        && tx.get("Signers").is_none()
+        && !kind.is_some_and(|k| PSEUDO.contains(&k))
+        && flags & TF_INNER_BATCH_TXN == 0
 }
 
 /// The root of a ledger's state tree (its header's `account_hash`) from

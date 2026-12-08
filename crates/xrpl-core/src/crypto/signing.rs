@@ -1006,7 +1006,13 @@ pub async fn sign_for_multisigning_async<K: AsyncSigningKey + ?Sized>(
 /// # Errors
 ///
 /// [`CoreError::ValidationError`] for a transaction with no signature (no
-/// `TxnSignature` and no `Signers`) or with both, [`CoreError::InvalidHex`]
+/// `TxnSignature` and no `Signers`) or with both. For one that `xrpld` marked
+/// `"signatures_omitted": true` (read from a ledger with the
+/// `WitnessSeparation` amendment, which stores transactions without their
+/// signatures) the message says its signatures are omitted; for any other
+/// that [`ledger::signatures_omitted`](crate::ledger::signatures_omitted)
+/// matches, it says it is not signed and names that cause.
+/// [`CoreError::InvalidHex`]
 /// for a key or signature that is not hex, and a codec error when the
 /// transaction does not encode; for a `CounterpartySignature`, the errors of
 /// [`verify_counterparty_signature`](crate::transaction::loan::verify_counterparty_signature)
@@ -1029,6 +1035,20 @@ pub fn verify_transaction(tx: &serde_json::Value) -> Result<bool, CoreError> {
         (true, Some(_)) => {
             return Err(invalid(
                 "the transaction has both a TxnSignature and Signers",
+            ))
+        }
+        (false, None) if tx.get("signatures_omitted") == Some(&serde_json::Value::Bool(true)) => {
+            return Err(invalid(
+                "the transaction's signatures are omitted (\"signatures_omitted\": true): a \
+                 ledger with the WitnessSeparation amendment stores transactions without them, \
+                 so they cannot be checked; fetch the full transaction instead",
+            ))
+        }
+        (false, None) if crate::ledger::signatures_omitted(tx) => {
+            return Err(invalid(
+                "the transaction is not signed: it has no TxnSignature and no Signers (if it \
+                 was read from a ledger with the WitnessSeparation amendment, its signatures \
+                 were omitted there; fetch the full transaction)",
             ))
         }
         (false, None) => return Err(invalid("the transaction is not signed")),
