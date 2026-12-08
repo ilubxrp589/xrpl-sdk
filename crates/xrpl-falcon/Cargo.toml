@@ -1,0 +1,57 @@
+[package]
+name = "halcyon-xrpl-falcon"
+version = "0.8.3"
+edition = "2021"
+rust-version = "1.88"
+description = "Falcon-512 (round 3, padded signatures) as the XRP Ledger's xrpld uses it: PQClean's falcon-padded-512 clean code from liboqs 0.16.0, with xrpld's seeded key generation, checked byte for byte"
+# The Rust code is Apache-2.0; the vendored PQClean Falcon code is MIT; the
+# port of xrpld's key functions (csrc/xrpl_falcon_keys.*) is ISC.
+license = "Apache-2.0 AND MIT AND ISC"
+repository = "https://github.com/ilubxrp589/xrpl-sdk"
+authors = ["James Turner"]
+documentation = "https://docs.rs/halcyon-xrpl-falcon"
+keywords = ["xrpl", "falcon", "post-quantum", "signature", "pqclean"]
+categories = ["cryptography", "cryptography::cryptocurrencies"]
+# One copy of the PQClean symbols per program: Cargo refuses a build that
+# would link two versions of this crate.
+links = "halcyon_xrpl_falcon"
+build = "build.rs"
+
+[lib]
+name = "xrpl_falcon"
+
+[dependencies]
+# SHAKE256 for the C code (csrc/shims/fips202.h), wiped on drop: the same
+# crate halcyon-xrpl-core's ML-DSA code builds on.
+shake = { version = "0.1", default-features = false, features = ["zeroize"] }
+zeroize = { workspace = true }
+
+[build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+hex = { workspace = true }
+sha2 = { workspace = true }
+# The NIST AES-256 CTR DRBG of the known-answer test (tests/kat.rs).
+aes = "0.8"
+# A second, independent Falcon implementation (Thomas Pornin's), in its
+# "original Falcon" mode: it verifies this crate's signatures and this crate
+# verifies its own (tests/fn_dsa.rs). 0.3.0 is the last release with that
+# mode; it is a test dependency only.
+fn-dsa = "=0.3.0"
+
+# The workspace lints, except that FFI needs `unsafe`: every unsafe block
+# says why it is sound, and an unsafe fn's body is no unsafe block.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+missing_errors_doc = "warn"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
