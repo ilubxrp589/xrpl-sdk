@@ -10,6 +10,7 @@
 //! | `ConfidentialMPTConvert`, `…ConvertBack`, `…Send`, `…Clawback`, `…MergeInbox` | as most, plus 9 base fees |
 //! | `LoanSet` | as most, plus one base fee per signature in `CounterpartySignature` |
 //! | `Batch` | two base fees, one per outer multi-signer, each inner transaction's own cost, one per `BatchSigners` signature |
+//! | `PQKeySet` that publishes a key (`xrplf/quantum`) | as most, plus ⌊base fee × the bytes of its `PQPublicKey` / 10⌋ **drops**: not a whole number of base fees, so [`transaction_cost`] leaves it out and [`transaction_fee_drops`] adds it |
 //!
 //! Two costs depend on the ledger and are not computed here:
 //! `SetRegularKey` signed with the master key is free once (until the
@@ -197,6 +198,76 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
     Ok(cost)
 }
 
+/// The bytes of a publishing `PQKeySet`'s key form that cost one more base
+/// fee (`kPQKeySetBytesPerBaseFee`, XRPLF `xrplf/quantum` @`683bd971f0`,
+/// `PQKeySet.cpp:35`).
+const PQ_KEY_SET_BYTES_PER_BASE_FEE: u128 = 10;
+
+/// ⌊`base_fee` × `key_form_len` / 10⌋, saturating: what a publishing
+/// `PQKeySet` pays beyond its base cost (`PQKeySet::calculateBaseFee`,
+/// `PQKeySet.cpp:46-61`).
+pub(crate) fn pq_key_set_publication_drops(base_fee: u64, key_form_len: usize) -> u64 {
+    let len = u128::try_from(key_form_len).unwrap_or(u128::MAX);
+    let extra = u128::from(base_fee).saturating_mul(len) / PQ_KEY_SET_BYTES_PER_BASE_FEE;
+    u64::try_from(extra).unwrap_or(u64::MAX)
+}
+
+/// The bytes of `tx`'s `PQPublicKey` if it is a publishing `PQKeySet`.
+fn pq_key_set_key_len(tx: &Value) -> Result<Option<usize>, CoreError> {
+    if tx.get("TransactionType").and_then(Value::as_str) != Some("PQKeySet") {
+        return Ok(None);
+    }
+    match tx.get("PQPublicKey").and_then(Value::as_str) {
+        None => Ok(None),
+        Some(key) if key.len() % 2 == 0 && key.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(Some(key.len() / 2))
+        }
+        Some(_) => Err(CoreError::InvalidHex(
+            "PQPublicKey is not an even number of hex digits".to_string(),
+        )),
+    }
+}
+
+/// What `rippled` charges for `tx`, in drops, at `base_fee` drops per base
+/// fee and `owner_reserve` drops per owner reserve: [`transaction_cost`]'s
+/// [`TransactionCost::drops`], plus, for a `PQKeySet` that publishes a key
+/// (XRPLF's `xrplf/quantum` branch, `PQKeySet.cpp:46-61`), ⌊`base_fee` × the
+/// bytes of its `PQPublicKey` / 10⌋ drops, which are not a whole number of
+/// base fees. For every other transaction it is `transaction_cost(tx,
+/// signers)?.drops(base_fee, owner_reserve)`. Saturates instead of
+/// overflowing.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::transaction::cost::transaction_fee_drops;
+///
+/// // Publishing an ML-DSA-44 key (a 1314-byte key form) at a 10-drop base fee.
+/// let publish = json!({"TransactionType": "PQKeySet", "PQPublicKey": format!("F002{}", "00".repeat(1312))});
+/// assert_eq!(transaction_fee_drops(&publish, 0, 10, 200_000)?, 10 + 1314);
+/// // Deleting one pays the base fee.
+/// let delete = json!({"TransactionType": "PQKeySet", "PQKeyID": "AB".repeat(20)});
+/// assert_eq!(transaction_fee_drops(&delete, 0, 10, 200_000)?, 10);
+/// assert_eq!(transaction_fee_drops(&json!({"TransactionType": "Payment"}), 2, 10, 200_000)?, 30);
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// Those of [`transaction_cost`], and [`CoreError::InvalidHex`] for a
+/// `PQPublicKey` that is not hex.
+pub fn transaction_fee_drops(
+    tx: &Value,
+    signers: usize,
+    base_fee: u64,
+    owner_reserve: u64,
+) -> Result<u64, CoreError> {
+    let drops = transaction_cost(tx, signers)?.drops(base_fee, owner_reserve);
+    Ok(match pq_key_set_key_len(tx)? {
+        Some(len) => drops.saturating_add(pq_key_set_publication_drops(base_fee, len)),
+        None => drops,
+    })
+}
+
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
@@ -287,6 +358,25 @@ mod tests {
         // 2 + Payment 1 + EscrowFinish (1 + 32 + 2) + signatures 1 + 3; one reserve.
         assert_eq!(cost(batch), (42, 1));
         assert!(transaction_cost(&json!({"TransactionType": "Batch"}), 0).is_err());
+    }
+
+    /// `PQKeySet::calculateBaseFee` (`xrplf/quantum` @`683bd971f0`): the base
+    /// cost, plus ⌊base × key form bytes / 10⌋ drops when publishing.
+    #[test]
+    fn a_pq_key_set_pays_for_the_bytes_it_publishes() {
+        let form = format!("F002{}", "AB".repeat(1312));
+        let publish = json!({"TransactionType": "PQKeySet", "PQPublicKey": form});
+        assert_eq!(cost(publish.clone()), (1, 0));
+        assert_eq!(transaction_fee_drops(&publish, 0, 10, 0).unwrap(), 1324);
+        // ⌊12 × 1314 / 10⌋ = 1576, so 1588 with the base fee.
+        assert_eq!(transaction_fee_drops(&publish, 0, 12, 0).unwrap(), 1588);
+        // Signed by two multi-signers: two base fees more.
+        assert_eq!(transaction_fee_drops(&publish, 2, 10, 0).unwrap(), 1344);
+        let delete = json!({"TransactionType": "PQKeySet", "PQKeyID": "AB".repeat(20)});
+        assert_eq!(transaction_fee_drops(&delete, 0, 10, 0).unwrap(), 10);
+        assert_eq!(pq_key_set_publication_drops(u64::MAX, 1314), u64::MAX);
+        let odd = json!({"TransactionType": "PQKeySet", "PQPublicKey": "F00"});
+        assert!(transaction_fee_drops(&odd, 0, 10, 0).is_err());
     }
 
     #[test]
