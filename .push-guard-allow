@@ -51,3 +51,18 @@ seed": "FF38D4029F9AA035D85A61D7F5A85104A3638FFD3AA8784B7154E4E57667B677
 # XRPLF xrpl.js fixture seed (packages/ripple-keypairs/test/fixtures/dilithium.json @15368c0b5f),
 # in tests/vectors/dilithium_xrpljs.json and tests/dilithium_xrpljs.rs. A published test vector.
 ssTzt9thjP4Ss396aTL5kXHN2dCVn
+# XRPLF xrpld's UOV key vectors (src/tests/libxrpl/protocol/UOV.cpp @8b755aec22 = UOVVectors.h @666fc1d9d2
+# = xrpl.js uov.json @5feb115f75) and xrplf/uov's wallet vector, in crates/xrpl-core/tests/vectors/uov_xrpld.json
+# and the uov module's docs: published test seeds, not keys of ours.
+seed": "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F
+seed": "FFFEFDFCFBFAF9F8F7F6F5F4F3F2F1F0EFEEEDECEBEAE9E8E7E6E5E4E3E2E1E0
+seed": "5A0F3C96E1278B44D2196EA370BD08C531F49A572CE863B00D864FDA157BC922
+seed": "77AAED2698D56D6676323629160F4EEF21CFD9EE3D0745CC78FA291461F98278
+snMwVWs2hZzfDUF3p2tHZ3EgmyhFs
+# The 32-byte UOV validator seeds an offline, standalone xrpld of xrplf/alphanet-uov-falcon @8b755aec22 derived
+# (validation_create) from fixed public test seeds (00..0F, FF..FF, SHA-512Half("uov vector i")), in
+# crates/xrpl-core/tests/vectors/uov_xrpld_auf.json: throwaway test keys, not keys of ours.
+private_key": "DAA295BEED4E2EE94C24015B56AF626B4F21EF9F44F2B3D40FC41C90900A6BF1
+private_key": "F637FB3AE44B3646CFD3371D92B38C00AD342993E55E213E3850E72B7FCBAD4D
+private_key": "5B51B26A0157B672AABFDC5B0DC513C13ED8A21DB6B45E9BD8A02534A330748F
+private_key": "F93263D6C9612610357843362932D15225713650C6D9FD698BA2ACF1E04838B1

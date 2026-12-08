@@ -2,7 +2,9 @@
 //! [`Keypair`] the way `rippled`'s `wallet_propose` does, for Ed25519 or
 //! secp256k1 (and, with the `pq` feature, ML-DSA-44: `KeyType::Dilithium`,
 //! the experimental post-quantum keys of `rippled`'s `xrplf/quantum` branch;
-//! see the `dilithium` module). [`Keypair::sign_signing_data`] signs as `rippled` verifies:
+//! see the `dilithium` module; and UOV, `KeyType::Uov`, of XRPLF's UOV
+//! branches and AlphaNet; see the `uov` and `pq_key` modules).
+//! [`Keypair::sign_signing_data`] signs as `rippled` verifies:
 //! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44) over the
 //! data itself.
 //! [`channel`] signs and verifies payment channel claims.
@@ -29,12 +31,12 @@
 pub mod channel;
 #[cfg(feature = "pq")]
 pub mod dilithium;
-#[cfg(feature = "pq")]
-pub mod pq_key;
 /// Ed25519 keys and signatures.
 pub mod ed25519;
 pub mod hd;
 pub mod mnemonic;
+#[cfg(feature = "pq")]
+pub mod pq_key;
 pub mod rfc1751;
 /// secp256k1 keys and signatures (DER, low-S).
 pub mod secp256k1;
@@ -42,6 +44,8 @@ pub mod secret_numbers;
 /// Seeds, key pairs and transaction signing.
 pub mod signing;
 pub(crate) mod signing_key;
+#[cfg(feature = "pq")]
+pub mod uov;
 #[cfg(feature = "std")]
 pub(crate) mod verifier;
 mod wordlists;
