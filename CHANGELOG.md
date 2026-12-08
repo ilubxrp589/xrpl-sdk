@@ -75,6 +75,61 @@ may break the API, and says so under "Changed (breaking)").
   - `xrpl-client`: `pq_public_key` (`pq`), `manifest_entry`,
     `submit_manifest`, `TxResult::signatures_omitted`; `autofill` prices a
     publishing `PQKeySet`.
+- **Numbering profiles: `codec::Definitions` (2026-12-08).** The codec's
+  numbers are a value now, and a network that numbers its items otherwise
+  has its own. See `codec::definitions` and
+  `docs/post-quantum/uov-2026-12-08.md`.
+  - Bundled: `Definitions::develop()` (the default, unchanged),
+    `Definitions::alphanet()` (AlphaNet's `server_definitions`, hash
+    `3E5A4A09…`, checked; `NetworkID` 24100) and
+    `Definitions::uov_develop()` (XRPLF `xrplf/uov` @`666fc1d9d2`'s names).
+  - `Definitions::from_server_definitions` reads any server's answer and
+    checks it against the hash it carries; `Client::codec_definitions`
+    fetches one.
+  - `Definitions::encode`, `decode`, `encode_for_signing`,
+    `encode_for_multisigning`; `Definitions::scope` makes every other
+    function of the SDK use them (signing, verifying, hashing, keylets,
+    `pq_key_set`, `manifest`, the client's `autofill` and
+    `submit_and_wait`, the SDK's `sign_and_submit`).
+  - **Wrong numbers fail** (`CoreError::WrongDefinitions`): a transaction
+    whose `NetworkID` belongs to AlphaNet is refused under any other
+    numbering, and one without AlphaNet's `NetworkID` under AlphaNet's.
+  - `Profile` names the post-quantum rule set of a numbering: which key a
+    `PQKeySet` publishes, under which names, its fee, its ledger key spaces.
+- **UOV keys (`pq`): `KeyType::Uov` and `crypto::uov` (2026-12-08).** OV-Ip
+  with a compressed public key, as XRPLF's UOV branches of `xrpld` build
+  pqov `fac2ec1`: a safe-Rust port (46,591-byte public key, 135-byte
+  signature, random 16-byte salt). Checked against pqov's 100-entry NIST
+  known-answer file (regenerated whole and hashed, `cf1de4ef…`), `xrpld`'s
+  and xrpl.js's vectors, and pqov's reference C as a test-only oracle
+  (`uov-oracle/`).
+  - A UOV `Keypair`'s public key is its 21-byte account reference
+    `F1` ‖ key id, and its new `verifying_key()` the 46,593-byte key form
+    `F0 01` ‖ key; its address is the key id's. The key id of a UOV key
+    hashes the key form (an ML-DSA-44 key id still hashes the raw key).
+  - `pq_key`: `UOV_IP`, `UOV_KEY_FORM_LEN`, `QUANTUM_UOV`, `key_form_type`,
+    `key_form_verifying_key`, `PqPublicKeyEntry::uov` and
+    `verifying_key_for`; `key_form`, `key_id`, `validator_reference` and
+    `PqKeys` take UOV keys.
+  - `PQKeySet` on AlphaNet (242, a UOV key form, one drop per byte) and
+    `PublicKeySet` on `xrplf/uov`, with both proofs; verification by
+    reference; UOV validator manifests (`manifest_key_name`,
+    `set_manifest_account`, `set_manifest_fee_drops`,
+    `manifest_from_entry`, `MAX_MANIFEST_LEN`); `keylet::pq_public_key_in`
+    and `manifest_in`.
+
+### Changed
+- The `async` signing functions (`sign_transaction_async`,
+  `sign_for_multisigning_async`, `add_pq_key_signature_async`,
+  `sign_as_sponsor_async`, `sign_as_counterparty_async`,
+  `sign_for_counterparty_async`, `sign_batch_async`, `sign_batch_as_async`,
+  `sign_batch_for_async`, and the SDK's `sign_async` and `sign_and_submit`)
+  are now functions that return a future, so that they encode with the
+  definitions active when they are called. `.await` them as before; only
+  code that names them as `async fn` items (rare) sees a difference.
+- `AccountId::from_public_key` of a 21-byte account reference is the key id
+  it carries, as `xrpld`'s `calcAccountID` (with `pq`).
+- `KeyType` has a new variant with `pq`, `Uov`.
 
 ## [v0.8.3] (2026-11-24)
 
