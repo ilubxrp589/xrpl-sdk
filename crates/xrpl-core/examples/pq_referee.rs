@@ -92,6 +92,52 @@
 //!
 //! An argument `@<path>` is read from that file (a manifest of two UOV keys
 //! is 186,948 hex digits, more than one command-line argument may hold).
+//!
+//! Falcon-512 (the `falcon` feature: `--features falcon`), for the Falcon
+//! referee and the Falcon transaction drill against XRPLF's
+//! `xrplf/alphanet-uov-falcon` @`8b755aec22` or `xrplf/falcon`
+//! @`f8b9b53bea` (the same Falcon bytes). Falcon adds no transaction type,
+//! field or entry, so a transaction is encoded under the numbering its
+//! `NetworkID` asks for: AlphaNet's ([`Definitions::alphanet`]) for 24100,
+//! develop's (the default) for anything else, such as a private network's
+//! 24199 or none; each answer says which (`"numbering"`). Seeds are 16-byte
+//! family seeds (`s…`) read as Falcon seeds, as `wallet_propose` and
+//! `validation_create` read them with `key_type: falcon`. Every other key
+//! type may join where a command takes `<key type>` (`falcon`, `secp256k1`,
+//! `ed25519`, `dilithium`, `uov`), and the drill commands above take
+//! `falcon` too.
+//!
+//! ```text
+//! ... -- falcon-keygen                       a random seed and its Falcon keys
+//! ... -- falcon-derive  <seed>               the Falcon keys of a seed: address, key, key
+//!                                            hash, hf… / ht… tokens, SHA-256 of the L9… token
+//! ... -- falcon-sign    <seed> '<tx json>'   single-sign
+//! ... -- falcon-msign   <seed> '<tx json>'   a Signers entry for the seed's account
+//! ... -- falcon-multisign '<tx json>' <seed>:<key type>[:<key|ref>] ...
+//!                                            the multi-signed transaction, Signers in order
+//! ... -- falcon-batch   <seed> <key type> '<batch json>' [<seed>:<key type>:<account> ...]
+//!                                            the inner BatchSigners, then the outer signature
+//! ... -- falcon-claim   <seed> <channel id> <drops>   a payment channel claim signature
+//! ... -- falcon-validator-token <master seed> <master key type> <signing seed> <sequence>
+//!                                            an xrpld [validator_token] with a Falcon signing
+//!                                            key ([validator_key_type] falcon)
+//! ... -- falcon-manifest <master seed> <master key type> <signing seed> <sequence> [domain]
+//! ... -- falcon-revoke  <master seed> <master key type>
+//! ... -- falcon-verify  <blob hex>           decode, verify every signature, re-encode
+//! ... -- falcon-forge   <blob hex> flip|unpadded|nonzero-padding|header
+//!                                            the blob with its TxnSignature broken that way
+//! ```
+//!
+//! Falcon signing is randomized: each signature draws a 40-byte nonce and
+//! then a 48-byte sampler seed from the operating system. For a reproducible
+//! run, put `--random <hex>` right after the command: every Falcon signature
+//! the command makes then takes the next 88 bytes of that stream instead, in
+//! the order the command signs (each multi-signer or `BatchSigner` in the
+//! order given, then the outer signature; a manifest's signing key, then
+//! its master key), and the answer reports `random_used` and `random_left`
+//! (bytes). The same stream gives the same signatures byte for byte, which
+//! is how xrpl.js's PQClean signature is reproduced. Never reuse a stream for
+//! anything but a test.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -135,13 +181,17 @@ fn seed(s: &str) -> Result<Seed> {
 }
 
 /// The keys of a seed of the named type (`secp256k1`, `ed25519`, `dilithium`,
-/// `uov`).
+/// `uov`, and with the `falcon` feature `falcon`).
 fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
     let key_type = match key_type {
         "secp256k1" => KeyType::Secp256k1,
         "ed25519" => KeyType::Ed25519,
         "dilithium" => KeyType::Dilithium,
         "uov" => KeyType::Uov,
+        #[cfg(feature = "falcon")]
+        "falcon" => KeyType::Falcon,
+        #[cfg(not(feature = "falcon"))]
+        "falcon" => return Err("key type falcon: build with --features falcon".into()),
         other => return Err(format!("unknown key type {other}").into()),
     };
     Ok(Keypair::from_seed(&Seed::from_base58_with_type(
@@ -234,7 +284,8 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// A key's public parts: hex, its node-public token (as `[validators]` lists
-/// it), and for an ML-DSA-44 key its key id and both references.
+/// it; `null` for a UOV key, which has no token), and for an ML-DSA-44 key its
+/// key id and both references.
 fn public_json(keys: &Keypair) -> Result<Value> {
     let public_key = keys.public_key();
     let mut out = Map::new();
@@ -243,7 +294,9 @@ fn public_json(keys: &Keypair) -> Result<Value> {
     out.insert("public_key_len".into(), json!(public_key.len()));
     out.insert(
         "node_public".into(),
-        json!(encode_key_token(KeyToken::NodePublic, public_key)?.as_str()),
+        json!(encode_key_token(KeyToken::NodePublic, public_key)
+            .ok()
+            .map(|t| t.as_str().to_owned())),
     );
     if public_key.len() == dilithium::PUBLIC_KEY_LEN {
         let id = pq_key::key_id(public_key)?;
@@ -265,10 +318,15 @@ fn public_json(keys: &Keypair) -> Result<Value> {
 }
 
 /// One `<seed>:<key type>:<account>:<key|ref>` of `batch-signers`.
-fn batch_signer(batch_tx: &Value, spec: &str) -> Result<xrpl_core::transaction::models::BatchSigner> {
+fn batch_signer(
+    batch_tx: &Value,
+    spec: &str,
+) -> Result<xrpl_core::transaction::models::BatchSigner> {
     let parts: Vec<&str> = spec.split(':').collect();
     let [seed, key_type, account, mode] = parts.as_slice() else {
-        return Err(format!("a signer is <seed>:<key type>:<account>:<key|ref>, got {spec}").into());
+        return Err(
+            format!("a signer is <seed>:<key type>:<account>:<key|ref>, got {spec}").into(),
+        );
     };
     let keys = typed_keys(seed, key_type)?;
     Ok(match *mode {
@@ -742,13 +800,536 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
     }
 }
 
+/// The `falcon-*` commands (the `falcon` feature).
+#[cfg(feature = "falcon")]
+mod falcon_mode {
+    use super::{
+        arg, base64, hex_len, manifest_json, merged, public_json, sha256_hex, signed_json,
+        typed_keys, Result,
+    };
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+    use xrpl_core::address::{encode_key_token, KeyToken};
+    use xrpl_core::codec::definitions::{Definitions, ALPHANET_NETWORK_ID};
+    use xrpl_core::codec::encode_transaction_json;
+    use xrpl_core::crypto::pq_key::{AccountReference, PqKeys};
+    use xrpl_core::crypto::{
+        falcon, sha512_half, sign_for_multisigning, sign_payment_channel_claim, sign_transaction,
+        verify_payment_channel_claim, verify_transaction, verify_transaction_with_keys, KeyType,
+        Keypair, Seed, SigningKey,
+    };
+    use xrpl_core::hashes::{keylet, transaction_id};
+    use xrpl_core::manifest;
+    use xrpl_core::transaction::batch;
+    use xrpl_core::CoreError;
+
+    /// The bytes one Falcon signature draws: a 40-byte nonce, then a 48-byte
+    /// sampler seed (`pqclean.c:176, 191`).
+    const DRAW: usize = 40 + 48;
+
+    /// An injected random stream (`--random <hex>`): each Falcon signature
+    /// takes the next [`DRAW`] bytes.
+    struct RandomStream {
+        bytes: Vec<u8>,
+        used: RefCell<usize>,
+    }
+
+    impl RandomStream {
+        fn new(text: &str) -> Result<Self> {
+            let bytes = hex::decode(text.trim())?;
+            if bytes.is_empty() || bytes.len() % DRAW != 0 {
+                return Err(format!(
+                    "--random takes whole draws of {DRAW} bytes (40 nonce + 48 sampler seed), \
+                     got {} bytes",
+                    bytes.len()
+                )
+                .into());
+            }
+            Ok(Self {
+                bytes,
+                used: RefCell::new(0),
+            })
+        }
+
+        /// The next nonce and sampler seed.
+        fn draw(&self) -> std::result::Result<([u8; 40], [u8; 48]), CoreError> {
+            let mut used = self.used.borrow_mut();
+            let next = self.bytes.get(*used..*used + DRAW).ok_or_else(|| {
+                CoreError::SigningFailed(format!(
+                    "the --random stream ran out after {} signatures",
+                    *used / DRAW
+                ))
+            })?;
+            let (nonce, seed) = next.split_at(40);
+            *used += DRAW;
+            Ok((
+                nonce.try_into().unwrap_or([0; 40]),
+                seed.try_into().unwrap_or([0; 48]),
+            ))
+        }
+
+        fn report(&self) -> Value {
+            let used = *self.used.borrow();
+            json!({"random_used": used, "random_left": self.bytes.len() - used})
+        }
+    }
+
+    /// A key pair that signs as it always does, except that a Falcon key
+    /// takes its random bytes from the injected stream when there is one.
+    struct Signer<'a> {
+        keys: &'a Keypair,
+        stream: Option<&'a RandomStream>,
+    }
+
+    impl<'a> Signer<'a> {
+        fn new(keys: &'a Keypair, stream: Option<&'a RandomStream>) -> Self {
+            Self { keys, stream }
+        }
+    }
+
+    impl SigningKey for Signer<'_> {
+        fn public_key(&self) -> &[u8] {
+            self.keys.public_key()
+        }
+
+        fn verifying_key(&self) -> &[u8] {
+            self.keys.verifying_key()
+        }
+
+        fn sign_signing_data(&self, data: &[u8]) -> std::result::Result<Vec<u8>, CoreError> {
+            match self.stream {
+                Some(stream) if self.keys.key_type() == KeyType::Falcon => {
+                    let (nonce, sampler_seed) = stream.draw()?;
+                    falcon::test_vectors::sign_with_randomness(
+                        self.keys.private_key(),
+                        data,
+                        &nonce,
+                        &sampler_seed,
+                    )
+                }
+                _ => self.keys.sign_signing_data(data),
+            }
+        }
+    }
+
+    /// A Falcon seed's keys.
+    fn falcon_keys(seed: &str) -> Result<Keypair> {
+        typed_keys(seed, "falcon")
+    }
+
+    /// The numbering a transaction's `NetworkID` asks for: AlphaNet's for
+    /// 24100, develop's otherwise.
+    fn numbering(tx: &Value) -> (&'static Definitions, &'static str) {
+        let id = tx.get("NetworkID").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        });
+        if id == Some(u64::from(ALPHANET_NETWORK_ID)) {
+            (Definitions::alphanet(), "alphanet")
+        } else {
+            (Definitions::develop(), "develop")
+        }
+    }
+
+    /// Run `f` under the numbering `tx` asks for, and say which.
+    fn in_numbering(tx: &Value, f: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let (definitions, name) = numbering(tx);
+        Ok(merged(definitions.scope(f)?, &json!({ "numbering": name })))
+    }
+
+    /// The public parts of a seed's Falcon keys, and SHA-256 digests of the
+    /// secret ones (the 1281-byte key, and the `L9…` token `validation_create`
+    /// answers with), so that a referee compares them without seeing them.
+    fn keys_json(seed: &Seed) -> Result<Value> {
+        let keys = Keypair::from_seed(seed)?;
+        let public_key = keys.public_key();
+        let node_private = encode_key_token(KeyToken::NodePrivate, keys.private_key())?;
+        Ok(json!({
+            "seed": seed.to_base58().as_str(),
+            "seed_hex": hex::encode_upper(seed.as_bytes()),
+            "key_type": "falcon",
+            "address": keys.classic_address(),
+            "public_key": hex::encode_upper(public_key),
+            "public_key_len": public_key.len(),
+            "public_key_hash": hex::encode_upper(sha512_half(public_key)),
+            "node_public": encode_key_token(KeyToken::NodePublic, public_key)?.as_str(),
+            "account_public": encode_key_token(KeyToken::AccountPublic, public_key)?.as_str(),
+            "node_private_sha256": sha256_hex(node_private.as_str().as_bytes()),
+            "private_key_sha256": sha256_hex(keys.private_key()),
+            "private_key_len": keys.private_key().len(),
+            "manifest_entry_index": keylet::manifest(public_key).to_string(),
+        }))
+    }
+
+    /// A signed transaction, with what the referee compares, the SDK's own
+    /// verdicts and the signature's length. `own_keys` are the verifying keys
+    /// of the signers that sign by reference (a UOV key always, an ML-DSA-44
+    /// key by `F1`), with which `check_with_own_key` resolves them; `verify`
+    /// is `verify_transaction`'s answer, or its error when a reference has no
+    /// key to resolve it.
+    fn signed(tx: &Value, own_keys: &[Vec<u8>]) -> Result<Value> {
+        let verify = match verify_transaction(tx) {
+            Ok(valid) => json!(valid),
+            Err(e) => json!(format!("error: {e}")),
+        };
+        let checks = json!({
+            "verify": verify,
+            "signature_len": hex_len(tx, "TxnSignature"),
+        });
+        Ok(merged(signed_json(tx, own_keys)?, &checks))
+    }
+
+    /// The key that resolves `keys`' signatures by reference: its verifying
+    /// key when it signs by reference (`by_reference`, or a UOV key, which
+    /// always does).
+    fn own_key(keys: &Keypair, by_reference: bool) -> Option<Vec<u8>> {
+        (by_reference || keys.key_type() == KeyType::Uov).then(|| keys.verifying_key().to_vec())
+    }
+
+    /// `args` without `--random <hex>` after the command, and the stream.
+    fn take_stream(args: &[String]) -> Result<(Vec<String>, Option<RandomStream>)> {
+        if args.get(2).map(String::as_str) != Some("--random") {
+            return Ok((args.to_vec(), None));
+        }
+        let stream = RandomStream::new(&arg(args, 3, "random stream hex")?)?;
+        let rest = args
+            .iter()
+            .take(2)
+            .chain(args.iter().skip(4))
+            .cloned()
+            .collect();
+        Ok((rest, Some(stream)))
+    }
+
+    /// One `<seed>:<key type>[:<key|ref>]` of `falcon-multisign`: the
+    /// signer's account ID, its `Signer` object, and the key that resolves
+    /// it when it signs by reference.
+    fn multisigner(
+        tx: &Value,
+        spec: &str,
+        stream: Option<&RandomStream>,
+    ) -> Result<([u8; 20], Value, Option<Vec<u8>>)> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (seed, key_type, mode) = match parts.as_slice() {
+            [seed, key_type] => (*seed, *key_type, "key"),
+            [seed, key_type, mode] => (*seed, *key_type, *mode),
+            _ => {
+                return Err(format!("a signer is <seed>:<key type>[:<key|ref>], got {spec}").into())
+            }
+        };
+        let keys = typed_keys(seed, key_type)?;
+        let account = keys.classic_address();
+        let entry = match mode {
+            "key" => sign_for_multisigning(tx, &account, &Signer::new(&keys, stream))?,
+            "ref" => sign_for_multisigning(tx, &account, &AccountReference::new(keys.clone())?)?,
+            other => return Err(format!("signer mode is key or ref, got {other}").into()),
+        };
+        Ok((
+            xrpl_core::address::decode_account_id(&account)?,
+            json!({ "Signer": entry }),
+            own_key(&keys, mode == "ref"),
+        ))
+    }
+
+    /// The blob with its `TxnSignature` broken in one of the ways `xrpld`
+    /// must refuse (`FalconAlgorithm.cpp:51-61`; `pqclean.c:254-260`).
+    fn forged(mut tx: Value, kind: &str) -> Result<Value> {
+        let mut signature = hex::decode(
+            tx.get("TxnSignature")
+                .and_then(Value::as_str)
+                .ok_or("no TxnSignature")?,
+        )?;
+        let zeros = signature.iter().rev().take_while(|b| **b == 0).count();
+        match kind {
+            // One bit in the middle of the signature.
+            "flip" => {
+                let middle = signature.len() / 2;
+                let byte = signature.get_mut(middle).ok_or("an empty signature")?;
+                *byte ^= 0x01;
+            }
+            // The unpadded compressed form, which PQClean alone takes.
+            "unpadded" if zeros > 0 => signature.truncate(signature.len() - zeros),
+            // A padding byte that is not zero.
+            "nonzero-padding" if zeros > 0 => {
+                let last = signature.last_mut().ok_or("an empty signature")?;
+                *last = 0x01;
+            }
+            // Another header byte (0x39 is Falcon-512's).
+            "header" => {
+                let first = signature.first_mut().ok_or("an empty signature")?;
+                *first ^= 0x01;
+            }
+            "unpadded" | "nonzero-padding" => {
+                return Err("this signature has no padding byte to change".into())
+            }
+            other => {
+                return Err(format!(
+                    "forgery is flip, unpadded, nonzero-padding or header, got {other}"
+                )
+                .into())
+            }
+        }
+        if let Some(obj) = tx.as_object_mut() {
+            obj.insert("TxnSignature".into(), json!(hex::encode_upper(&signature)));
+        }
+        let blob = encode_transaction_json(&tx)?;
+        Ok(json!({
+            "kind": kind,
+            "tx_json": tx,
+            "tx_blob": hex::encode_upper(&blob),
+            "hash": transaction_id(&blob).to_string(),
+            "signature_len": signature.len(),
+            "sdk_verify": match verify_transaction(&tx) {
+                Ok(valid) => json!(valid),
+                Err(e) => json!(format!("refused: {e}")),
+            },
+        }))
+    }
+
+    /// The `falcon-*` commands.
+    pub(super) fn run(cmd: &str, args: &[String]) -> Result<Value> {
+        let (args, stream) = take_stream(args)?;
+        let args = args.as_slice();
+        let stream = stream.as_ref();
+        let out = match cmd {
+            "falcon-keygen" => keys_json(&Seed::generate_with_type(KeyType::Falcon)),
+            "falcon-derive" => keys_json(&Seed::from_base58_with_type(
+                &arg(args, 2, "seed")?,
+                KeyType::Falcon,
+            )?),
+            "falcon-sign" => {
+                let keys = falcon_keys(&arg(args, 2, "seed")?)?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                in_numbering(&tx, || {
+                    signed(&sign_transaction(&tx, &Signer::new(&keys, stream))?, &[])
+                })
+            }
+            "falcon-msign" => {
+                let keys = falcon_keys(&arg(args, 2, "seed")?)?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                in_numbering(&tx, || {
+                    let entry = sign_for_multisigning(
+                        &tx,
+                        &keys.classic_address(),
+                        &Signer::new(&keys, stream),
+                    )?;
+                    Ok(json!({ "Signer": entry }))
+                })
+            }
+            "falcon-multisign" => {
+                // Every signer signs with an empty SigningPubKey; the Signers go in
+                // ascending account-ID order, as xrpld requires.
+                let tx = merged(
+                    serde_json::from_str(&arg(args, 2, "tx json")?)?,
+                    &json!({"SigningPubKey": ""}),
+                );
+                in_numbering(&tx, || {
+                    let mut entries = args
+                        .get(3..)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|spec| multisigner(&tx, spec, stream))
+                        .collect::<Result<Vec<_>>>()?;
+                    entries.sort_by_key(|(id, _, _)| *id);
+                    let own: Vec<Vec<u8>> = entries
+                        .iter()
+                        .filter_map(|(_, _, key)| key.clone())
+                        .collect();
+                    let signers: Vec<Value> = entries.into_iter().map(|(_, e, _)| e).collect();
+                    signed(&merged(tx.clone(), &json!({ "Signers": signers })), &own)
+                })
+            }
+            "falcon-batch" => {
+                let outer = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+                let mut tx: Value = serde_json::from_str(&arg(args, 4, "batch json")?)?;
+                let specs = (5..args.len())
+                    .map(|i| arg(args, i, "signer"))
+                    .collect::<Result<Vec<_>>>()?;
+                in_numbering(&tx.clone(), || {
+                    let mut signers = Vec::new();
+                    let mut own: Vec<Vec<u8>> = own_key(&outer, false).into_iter().collect();
+                    for spec in &specs {
+                        let parts: Vec<&str> = spec.split(':').collect();
+                        let [seed, key_type, account] = parts.as_slice() else {
+                            return Err(format!(
+                                "a signer is <seed>:<key type>:<account>, got {spec}"
+                            )
+                            .into());
+                        };
+                        let keys = typed_keys(seed, key_type)?;
+                        signers.push(batch::sign_batch_as(
+                            &tx,
+                            account,
+                            &Signer::new(&keys, stream),
+                        )?);
+                        own.extend(own_key(&keys, false));
+                    }
+                    if !signers.is_empty() {
+                        batch::add_batch_signers(&mut tx, signers)?;
+                    }
+                    let outer_signed = sign_transaction(&tx, &Signer::new(&outer, stream))?;
+                    let inner: Vec<Value> = batch::inner_transactions(&outer_signed)?
+                        .into_iter()
+                        .map(|t| -> Result<Value> {
+                            let b = encode_transaction_json(t)?;
+                            Ok(json!({
+                                "hash": transaction_id(&b).to_string(),
+                                "tx_blob": hex::encode_upper(&b),
+                            }))
+                        })
+                        .collect::<Result<_>>()?;
+                    let ids: Vec<String> = batch::inner_transaction_ids(&outer_signed)?
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let batch_signers_verify = match batch::verify_batch_signers(&outer_signed) {
+                        Ok(valid) => json!(valid),
+                        Err(e) => json!(format!("error: {e}")),
+                    };
+                    let checks = json!({
+                        "batch_signers_verify": batch_signers_verify,
+                        "inner_transactions": inner,
+                        "inner_transaction_ids": ids,
+                    });
+                    Ok(merged(signed(&outer_signed, &own)?, &checks))
+                })
+            }
+            "falcon-claim" => {
+                let keys = falcon_keys(&arg(args, 2, "seed")?)?;
+                let channel = arg(args, 3, "channel id")?;
+                let drops: u64 = arg(args, 4, "drops")?.parse()?;
+                let signature =
+                    sign_payment_channel_claim(&channel, drops, &Signer::new(&keys, stream))?;
+                let public_key = hex::encode_upper(keys.public_key());
+                Ok(json!({
+                    "verify": verify_payment_channel_claim(&channel, drops, &signature, &public_key)?,
+                    "signature_len": signature.len() / 2,
+                    "signature": signature,
+                    "public_key": public_key,
+                    "address": keys.classic_address(),
+                }))
+            }
+            "falcon-validator-token" => {
+                // xrpld reads [validator_token] as base64 of {"manifest": base64,
+                // "validation_secret_key": hex}; with [validator_key_type] falcon the secret
+                // is 1281 bytes and must give the manifest's signing key
+                // (ValidatorKeys.cpp:140-175, Manifest.cpp:398-440 at 8b755aec22).
+                let master = typed_keys(
+                    &arg(args, 2, "master seed")?,
+                    &arg(args, 3, "master key type")?,
+                )?;
+                let signing = falcon_keys(&arg(args, 4, "signing seed")?)?;
+                let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
+                let bytes = manifest::sign_manifest(
+                    &Signer::new(&master, stream),
+                    &Signer::new(&signing, stream),
+                    sequence,
+                    None,
+                )?;
+                let token = json!({
+                    "manifest": base64(&bytes),
+                    "validation_secret_key": hex::encode_upper(signing.private_key()),
+                });
+                let master_name = manifest::manifest_key_name(master.verifying_key());
+                Ok(json!({
+                    "validator_token": base64(token.to_string().as_bytes()),
+                    "validator_key_type": "falcon",
+                    "manifest": hex::encode_upper(&bytes),
+                    "manifest_len": bytes.len(),
+                    "verify": manifest::verify_manifest(&bytes)?,
+                    "sequence": sequence,
+                    "master": public_json(&master)?,
+                    "signing": public_json(&signing)?,
+                    "master_entry_index": keylet::manifest(&master_name).to_string(),
+                    "signing_entry_index": keylet::manifest(signing.public_key()).to_string(),
+                }))
+            }
+            "falcon-manifest" => {
+                let master = typed_keys(
+                    &arg(args, 2, "master seed")?,
+                    &arg(args, 3, "master key type")?,
+                )?;
+                let signing = falcon_keys(&arg(args, 4, "signing seed")?)?;
+                let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
+                let domain = args.get(6).map(|_| arg(args, 6, "domain")).transpose()?;
+                manifest_json(&manifest::sign_manifest(
+                    &Signer::new(&master, stream),
+                    &Signer::new(&signing, stream),
+                    sequence,
+                    domain.as_deref(),
+                )?)
+            }
+            "falcon-revoke" => {
+                let master = typed_keys(
+                    &arg(args, 2, "master seed")?,
+                    &arg(args, 3, "master key type")?,
+                )?;
+                manifest_json(&manifest::revoke_master_key(&Signer::new(&master, stream))?)
+            }
+            "falcon-verify" => {
+                let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
+                // A blob for AlphaNet (NetworkID 24100) decodes only under its numbering.
+                let tx = Definitions::develop()
+                    .decode(&blob)
+                    .or_else(|_| Definitions::alphanet().decode(&blob))?;
+                in_numbering(&tx, || {
+                    let key_len = hex_len(&tx, "SigningPubKey");
+                    let check = verify_transaction_with_keys(&tx, &PqKeys::default())?;
+                    Ok(json!({
+                        "tx_json": tx,
+                        "verify": verify_transaction(&tx)?,
+                        "check": super::check_name(&check),
+                        "signing_pub_key_len": key_len,
+                        "is_falcon_key": tx
+                            .get("SigningPubKey")
+                            .and_then(Value::as_str)
+                            .and_then(|k| hex::decode(k).ok())
+                            .is_some_and(|k| falcon::is_public_key(&k)),
+                        "signature_len": hex_len(&tx, "TxnSignature"),
+                        "reencodes_to_same_blob": encode_transaction_json(&tx)? == blob,
+                        "hash": transaction_id(&blob).to_string(),
+                    }))
+                })
+            }
+            "falcon-forge" => {
+                let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
+                let kind = arg(args, 3, "forgery")?;
+                let tx = Definitions::develop()
+                    .decode(&blob)
+                    .or_else(|_| Definitions::alphanet().decode(&blob))?;
+                in_numbering(&tx.clone(), || forged(tx, &kind))
+            }
+            other => Err(format!(
+                "unknown command {other}: falcon-keygen | falcon-derive | falcon-sign | \
+                 falcon-msign | falcon-multisign | falcon-batch | falcon-claim | \
+                 falcon-validator-token | falcon-manifest | falcon-revoke | falcon-verify | \
+                 falcon-forge"
+            )
+            .into()),
+        }?;
+        Ok(match stream {
+            Some(stream) => merged(out, &stream.report()),
+            None => out,
+        })
+    }
+}
+
 fn run(args: &[String]) -> Result<Value> {
     let cmd = arg(args, 1, "command")?;
     if cmd.starts_with("uov-") {
         return Definitions::alphanet().scope(|| run_uov(&cmd, args));
     }
+    if cmd.starts_with("falcon-") {
+        #[cfg(feature = "falcon")]
+        return falcon_mode::run(&cmd, args);
+        #[cfg(not(feature = "falcon"))]
+        return Err(format!("{cmd}: the Falcon commands need --features falcon").into());
+    }
     match cmd.as_str() {
-        "keys-as" => public_json(&typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?),
+        "keys-as" => public_json(&typed_keys(
+            &arg(args, 2, "seed")?,
+            &arg(args, 3, "key type")?,
+        )?),
         "sign-as" => {
             let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
             let tx: Value = serde_json::from_str(&arg(args, 4, "tx json")?)?;
@@ -779,7 +1360,9 @@ fn run(args: &[String]) -> Result<Value> {
             for spec in args.get(3..).unwrap_or_default() {
                 let parts: Vec<&str> = spec.split(':').collect();
                 let [seed, key_type, mode] = parts.as_slice() else {
-                    return Err(format!("a signer is <seed>:<key type>:<key|ref>, got {spec}").into());
+                    return Err(
+                        format!("a signer is <seed>:<key type>:<key|ref>, got {spec}").into(),
+                    );
                 };
                 let keys = typed_keys(seed, key_type)?;
                 let account = keys.classic_address();
@@ -788,7 +1371,10 @@ fn run(args: &[String]) -> Result<Value> {
                     "ref" => sign_for_multisigning(&tx, &account, &AccountReference::new(keys)?)?,
                     other => return Err(format!("signer mode is key or ref, got {other}").into()),
                 };
-                entries.push((xrpl_core::address::decode_account_id(&account)?, json!({ "Signer": entry })));
+                entries.push((
+                    xrpl_core::address::decode_account_id(&account)?,
+                    json!({ "Signer": entry }),
+                ));
             }
             entries.sort_by_key(|(id, _)| *id);
             let signed = merged(
@@ -829,7 +1415,10 @@ fn run(args: &[String]) -> Result<Value> {
             // xrpld reads [validator_token] as base64 of {"manifest": base64, "validation_secret_key":
             // hex}, and takes a 2560-byte secret for [validator_key_type] dilithium; the manifest's
             // signing key must be the secret's public key (ValidatorKeys.cpp:70-104, Manifest.cpp:284-325).
-            let master = typed_keys(&arg(args, 2, "master seed")?, &arg(args, 3, "master key type")?)?;
+            let master = typed_keys(
+                &arg(args, 2, "master seed")?,
+                &arg(args, 3, "master key type")?,
+            )?;
             let signing = Keypair::from_seed(&seed(&arg(args, 4, "signing seed")?)?)?;
             let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
             let bytes = xrpl_core::manifest::sign_manifest(&master, &signing, sequence, None)?;
@@ -850,7 +1439,10 @@ fn run(args: &[String]) -> Result<Value> {
             }))
         }
         "manifest-revoke" => {
-            let master = typed_keys(&arg(args, 2, "master seed")?, &arg(args, 3, "master key type")?)?;
+            let master = typed_keys(
+                &arg(args, 2, "master seed")?,
+                &arg(args, 3, "master key type")?,
+            )?;
             let bytes = xrpl_core::manifest::revoke_master_key(&master)?;
             Ok(json!({
                 "manifest": hex::encode_upper(&bytes),
@@ -1055,7 +1647,7 @@ fn run(args: &[String]) -> Result<Value> {
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
              multisign | encode | batch-signers | channel-claim | validator-token | \
-             manifest-revoke | uov-*"
+             manifest-revoke | uov-* | falcon-*"
         )
         .into()),
     }
