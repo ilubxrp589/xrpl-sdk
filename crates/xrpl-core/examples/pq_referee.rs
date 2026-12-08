@@ -32,9 +32,30 @@
 //! ... -- manifest    <master seed> <signing seed> <sequence>   a signed validator manifest
 //! ```
 //!
-//! Every seed is read as a dilithium seed (a family seed, `s…`; the key type
-//! travels apart from it, as in `xrpld`'s `key_type`). The keys are throwaway
-//! test keys.
+//! For the transaction drill on a private network of `xrpld` validators
+//! (`post-quantum/privnet/drill.sh`), any key type:
+//!
+//! ```text
+//! ... -- keys-as         <seed> <key type>           address, keys, key id and references
+//! ... -- sign-as         <seed> <key type> '<tx json>'   single-sign
+//! ... -- sign-raw        <seed> <key type> '<tx json>'   sign the transaction as given, its
+//!                                                       SigningPubKey kept (for refusals)
+//! ... -- multisign       '<tx json>' <seed>:<key type>:<key|ref> ...   the multi-signed
+//!                                                       transaction, Signers in order
+//! ... -- encode          '<tx json>'                    its blob and ID
+//! ... -- batch-signers   '<batch json>' <seed>:<key type>:<account>:<key|ref> ...
+//!                                                       the batch with its BatchSigners
+//! ... -- channel-claim   <seed> <key type> <channel id> <drops>   a claim signature
+//! ... -- validator-token <master seed> <master key type> <signing seed> <sequence>
+//!                                                       an xrpld [validator_token] with an
+//!                                                       ML-DSA-44 signing key
+//! ... -- manifest-revoke <master seed> <master key type>   a revocation manifest
+//! ```
+//!
+//! A seed is a family seed (`s…`); the key type travels apart from it, as in
+//! `xrpld`'s `key_type`. Commands without a key type read it as a dilithium
+//! seed. The keys are throwaway test keys; a validator token holds its
+//! signing key's secret.
 //!
 //! UOV under AlphaNet's numbers, for the referee's UOV suite against XRPLF's
 //! `xrplf/alphanet-uov-falcon` @`8b755aec22` (the post-quantum code AlphaNet
@@ -74,13 +95,14 @@
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use xrpl_core::address::{encode_key_token, KeyToken};
 use xrpl_core::codec::definitions::{Definitions, ALPHANET_DEFINITIONS_JSON};
-use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
+use xrpl_core::codec::{decode_transaction_binary, encode_for_signing, encode_transaction_json};
 use xrpl_core::crypto::pq_key::{self, AccountReference, PqKeys, PqPublicKeyEntry};
 use xrpl_core::crypto::signing::public_key_to_account_id;
 use xrpl_core::crypto::{
-    dilithium, sign_for_multisigning, sign_transaction, verify_transaction,
-    verify_transaction_with_keys, KeyType, Keypair, Seed, SignatureCheck,
+    dilithium, sign_for_multisigning, sign_payment_channel_claim, sign_transaction,
+    verify_transaction, verify_transaction_with_keys, KeyType, Keypair, Seed, SignatureCheck,
 };
 use xrpl_core::hashes::{keylet, transaction_id};
 use xrpl_core::ledger::{transaction_tree_hash, verify_ledger_response, witness_separated_blob};
@@ -189,6 +211,71 @@ fn pq_extra(keys: &Keypair) -> Result<Value> {
         "pq_entry_index": keylet::pq_public_key(&id).to_string(),
         "key_form_len": pq_key::KEY_FORM_LEN,
     }))
+}
+
+/// Standard base64 with padding (RFC 4648 §4), as `xrpld`'s `base64Decode`
+/// reads a validator token and the manifest inside it.
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digit = |sextet: u32| {
+        let at = usize::try_from(sextet & 63).unwrap_or(0);
+        char::from(ALPHABET.get(at).copied().unwrap_or(b'A'))
+    };
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (b(0) << 16) | (b(1) << 8) | b(2);
+        out.push(digit(n >> 18));
+        out.push(digit(n >> 12));
+        out.push(if chunk.len() > 1 { digit(n >> 6) } else { '=' });
+        out.push(if chunk.len() > 2 { digit(n) } else { '=' });
+    }
+    out
+}
+
+/// A key's public parts: hex, its node-public token (as `[validators]` lists
+/// it), and for an ML-DSA-44 key its key id and both references.
+fn public_json(keys: &Keypair) -> Result<Value> {
+    let public_key = keys.public_key();
+    let mut out = Map::new();
+    out.insert("address".into(), json!(keys.classic_address()));
+    out.insert("public_key".into(), json!(hex::encode_upper(public_key)));
+    out.insert("public_key_len".into(), json!(public_key.len()));
+    out.insert(
+        "node_public".into(),
+        json!(encode_key_token(KeyToken::NodePublic, public_key)?.as_str()),
+    );
+    if public_key.len() == dilithium::PUBLIC_KEY_LEN {
+        let id = pq_key::key_id(public_key)?;
+        out.insert("key_id".into(), json!(hex::encode_upper(id)));
+        out.insert(
+            "account_reference".into(),
+            json!(hex::encode_upper(pq_key::account_reference(&id))),
+        );
+        out.insert(
+            "validator_reference".into(),
+            json!(hex::encode_upper(pq_key::validator_reference(public_key)?)),
+        );
+        out.insert(
+            "pq_entry_index".into(),
+            json!(keylet::pq_public_key(&id).to_string()),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
+/// One `<seed>:<key type>:<account>:<key|ref>` of `batch-signers`.
+fn batch_signer(batch_tx: &Value, spec: &str) -> Result<xrpl_core::transaction::models::BatchSigner> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [seed, key_type, account, mode] = parts.as_slice() else {
+        return Err(format!("a signer is <seed>:<key type>:<account>:<key|ref>, got {spec}").into());
+    };
+    let keys = typed_keys(seed, key_type)?;
+    Ok(match *mode {
+        "key" => batch::sign_batch_as(batch_tx, account, &keys)?,
+        "ref" => batch::sign_batch_as(batch_tx, account, &AccountReference::new(keys)?)?,
+        other => return Err(format!("signer mode is key or ref, got {other}").into()),
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -661,6 +748,118 @@ fn run(args: &[String]) -> Result<Value> {
         return Definitions::alphanet().scope(|| run_uov(&cmd, args));
     }
     match cmd.as_str() {
+        "keys-as" => public_json(&typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?),
+        "sign-as" => {
+            let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let tx: Value = serde_json::from_str(&arg(args, 4, "tx json")?)?;
+            signed_json(&sign_transaction(&tx, &keys)?, &[])
+        }
+        "sign-raw" => {
+            // Signs exactly the fields given, whatever SigningPubKey holds: for transactions
+            // xrpld must refuse (a key form or a validator reference as SigningPubKey).
+            let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let tx: Value = serde_json::from_str(&arg(args, 4, "tx json")?)?;
+            let signature = keys.sign_signing_data(&encode_for_signing(&tx)?)?;
+            let signed = merged(tx, &json!({"TxnSignature": hex::encode_upper(signature)}));
+            let blob = encode_transaction_json(&signed)?;
+            Ok(json!({
+                "tx_json": signed,
+                "tx_blob": hex::encode_upper(&blob),
+                "hash": transaction_id(&blob).to_string(),
+            }))
+        }
+        "multisign" => {
+            // Every signer signs the transaction with an empty SigningPubKey; the Signers go in
+            // ascending account-ID order, as xrpld requires.
+            let tx = merged(
+                serde_json::from_str(&arg(args, 2, "tx json")?)?,
+                &json!({"SigningPubKey": ""}),
+            );
+            let mut entries = Vec::new();
+            for spec in args.get(3..).unwrap_or_default() {
+                let parts: Vec<&str> = spec.split(':').collect();
+                let [seed, key_type, mode] = parts.as_slice() else {
+                    return Err(format!("a signer is <seed>:<key type>:<key|ref>, got {spec}").into());
+                };
+                let keys = typed_keys(seed, key_type)?;
+                let account = keys.classic_address();
+                let entry = match *mode {
+                    "key" => sign_for_multisigning(&tx, &account, &keys)?,
+                    "ref" => sign_for_multisigning(&tx, &account, &AccountReference::new(keys)?)?,
+                    other => return Err(format!("signer mode is key or ref, got {other}").into()),
+                };
+                entries.push((xrpl_core::address::decode_account_id(&account)?, json!({ "Signer": entry })));
+            }
+            entries.sort_by_key(|(id, _)| *id);
+            let signed = merged(
+                tx,
+                &json!({"Signers": entries.into_iter().map(|(_, e)| e).collect::<Vec<_>>()}),
+            );
+            signed_json(&signed, &[])
+        }
+        "encode" => {
+            let tx: Value = serde_json::from_str(&arg(args, 2, "tx json")?)?;
+            let blob = encode_transaction_json(&tx)?;
+            Ok(json!({
+                "tx_blob": hex::encode_upper(&blob),
+                "hash": transaction_id(&blob).to_string(),
+            }))
+        }
+        "batch-signers" => {
+            let mut batch_tx: Value = serde_json::from_str(&arg(args, 2, "batch json")?)?;
+            let signers = args
+                .get(3..)
+                .unwrap_or_default()
+                .iter()
+                .map(|spec| batch_signer(&batch_tx, spec))
+                .collect::<Result<Vec<_>>>()?;
+            batch::add_batch_signers(&mut batch_tx, signers)?;
+            Ok(json!({ "tx_json": batch_tx }))
+        }
+        "channel-claim" => {
+            let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let channel = arg(args, 4, "channel id")?;
+            let drops: u64 = arg(args, 5, "drops")?.parse()?;
+            Ok(json!({
+                "signature": sign_payment_channel_claim(&channel, drops, &keys)?,
+                "public_key": hex::encode_upper(keys.public_key()),
+            }))
+        }
+        "validator-token" => {
+            // xrpld reads [validator_token] as base64 of {"manifest": base64, "validation_secret_key":
+            // hex}, and takes a 2560-byte secret for [validator_key_type] dilithium; the manifest's
+            // signing key must be the secret's public key (ValidatorKeys.cpp:70-104, Manifest.cpp:284-325).
+            let master = typed_keys(&arg(args, 2, "master seed")?, &arg(args, 3, "master key type")?)?;
+            let signing = Keypair::from_seed(&seed(&arg(args, 4, "signing seed")?)?)?;
+            let sequence: u32 = arg(args, 5, "sequence")?.parse()?;
+            let bytes = xrpl_core::manifest::sign_manifest(&master, &signing, sequence, None)?;
+            let token = json!({
+                "manifest": base64(&bytes),
+                "validation_secret_key": hex::encode_upper(signing.private_key()),
+            });
+            Ok(json!({
+                "validator_token": base64(token.to_string().as_bytes()),
+                "manifest": hex::encode_upper(&bytes),
+                "manifest_len": bytes.len(),
+                "verify": xrpl_core::manifest::verify_manifest(&bytes)?,
+                "sequence": sequence,
+                "master": public_json(&master)?,
+                "signing": public_json(&signing)?,
+                "master_entry_index": keylet::manifest(master.public_key()).to_string(),
+                "signing_entry_index": keylet::manifest(signing.public_key()).to_string(),
+            }))
+        }
+        "manifest-revoke" => {
+            let master = typed_keys(&arg(args, 2, "master seed")?, &arg(args, 3, "master key type")?)?;
+            let bytes = xrpl_core::manifest::revoke_master_key(&master)?;
+            Ok(json!({
+                "manifest": hex::encode_upper(&bytes),
+                "manifest_len": bytes.len(),
+                "verify": xrpl_core::manifest::verify_manifest(&bytes)?,
+                "decoded": xrpl_core::manifest::decode_manifest(&bytes)?,
+                "master_entry_index": keylet::manifest(master.public_key()).to_string(),
+            }))
+        }
         "keygen" => keys_json(&Seed::generate_with_type(KeyType::Dilithium)),
         "derive" => keys_json(&seed(&arg(args, 2, "seed")?)?),
         "sign" => {
@@ -854,7 +1053,9 @@ fn run(args: &[String]) -> Result<Value> {
         other => Err(format!(
             "unknown command {other}: keygen | derive | sign | msign | verify | sign-ref | \
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
-             ledger-verify | manifest"
+             ledger-verify | manifest | keys-as | sign-as | sign-raw | \
+             multisign | encode | batch-signers | channel-claim | validator-token | \
+             manifest-revoke | uov-*"
         )
         .into()),
     }
