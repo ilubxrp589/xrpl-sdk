@@ -100,8 +100,25 @@
 //! ... -- uov-ledger-verify <file>            verify_ledger_response, AlphaNet numbers
 //! ```
 //!
+//! UOV signing draws a fresh 16-byte salt from the operating system for
+//! every signature. For a reproducible signature, put `--salt <hex>` right
+//! after `uov-sign`, `uov-msign` or `uov-pqkeyset-a`: each UOV signature the
+//! command makes then takes the next 16 bytes of that stream as its salt, and
+//! the answer reports `salt_used` and `salt_left` (bytes). The same salt gives
+//! the same signature byte for byte (pqov's `ov_sign_core` once `randombytes`
+//! has given it the salt), so a signature can be compared with xrpl.js's
+//! `signWithSalt` for the same key, message and salt. Never reuse a salt for
+//! anything but a test.
+//!
 //! An argument `@<path>` is read from that file (a manifest of two UOV keys
 //! is 186,948 hex digits, more than one command-line argument may hold).
+//!
+//! Any key type, for a payment channel claim signature another library made:
+//!
+//! ```text
+//! ... -- claim-verify <channel id> <drops> <signature hex> <public key hex>
+//!                                            verify_payment_channel_claim
+//! ```
 //!
 //! Falcon-512 (the `falcon` feature: `--features falcon`), for the Falcon
 //! referee and the Falcon transaction drill against XRPLF's
@@ -183,8 +200,9 @@ use xrpl_core::codec::{decode_transaction_binary, encode_for_signing, encode_tra
 use xrpl_core::crypto::pq_key::{self, AccountReference, PqKeys, PqPublicKeyEntry};
 use xrpl_core::crypto::signing::public_key_to_account_id;
 use xrpl_core::crypto::{
-    dilithium, sign_for_multisigning, sign_payment_channel_claim, sign_transaction,
-    verify_transaction, verify_transaction_with_keys, KeyType, Keypair, Seed, SignatureCheck,
+    dilithium, sign_for_multisigning, sign_payment_channel_claim, sign_transaction, uov,
+    verify_payment_channel_claim, verify_transaction, verify_transaction_with_keys, KeyType,
+    Keypair, Seed, SignatureCheck, SigningKey,
 };
 use xrpl_core::hashes::{keylet, transaction_id};
 use xrpl_core::ledger::{transaction_tree_hash, verify_ledger_response, witness_separated_blob};
@@ -437,6 +455,93 @@ fn uov_keys(seed: &str) -> Result<Keypair> {
     typed_keys(seed, "uov")
 }
 
+/// An injected stream of UOV salts (`--salt <hex>`): each UOV signature takes
+/// the next [`uov::SALT_LEN`] bytes.
+struct SaltStream {
+    bytes: Vec<u8>,
+    used: std::cell::Cell<usize>,
+}
+
+impl SaltStream {
+    fn new(text: &str) -> Result<Self> {
+        let bytes = hex::decode(text.trim())?;
+        if bytes.is_empty() || bytes.len() % uov::SALT_LEN != 0 {
+            return Err(format!(
+                "--salt takes whole salts of {} bytes, got {} bytes",
+                uov::SALT_LEN,
+                bytes.len()
+            )
+            .into());
+        }
+        Ok(Self {
+            bytes,
+            used: std::cell::Cell::new(0),
+        })
+    }
+
+    /// The next salt.
+    fn next_salt(&self) -> std::result::Result<[u8; uov::SALT_LEN], xrpl_core::CoreError> {
+        let used = self.used.get();
+        let salt = self
+            .bytes
+            .get(used..used + uov::SALT_LEN)
+            .and_then(|s| <[u8; uov::SALT_LEN]>::try_from(s).ok())
+            .ok_or_else(|| {
+                xrpl_core::CoreError::SigningFailed(format!(
+                    "the --salt stream ran out after {} signatures",
+                    used / uov::SALT_LEN
+                ))
+            })?;
+        self.used.set(used + uov::SALT_LEN);
+        Ok(salt)
+    }
+
+    fn report(&self) -> Value {
+        let used = self.used.get();
+        json!({"salt_used": used, "salt_left": self.bytes.len() - used})
+    }
+}
+
+/// A UOV key pair that signs as it always does, except that it takes its salt
+/// from the injected stream when there is one.
+struct SaltSigner<'a> {
+    keys: &'a Keypair,
+    salts: Option<&'a SaltStream>,
+}
+
+impl SigningKey for SaltSigner<'_> {
+    fn public_key(&self) -> &[u8] {
+        self.keys.public_key()
+    }
+
+    fn verifying_key(&self) -> &[u8] {
+        self.keys.verifying_key()
+    }
+
+    fn sign_signing_data(&self, data: &[u8]) -> std::result::Result<Vec<u8>, xrpl_core::CoreError> {
+        match self.salts {
+            // A UOV key's private key is its 32-byte seed.
+            Some(salts) => uov::sign_with_salt(self.keys.private_key(), data, &salts.next_salt()?),
+            None => self.keys.sign_signing_data(data),
+        }
+    }
+}
+
+/// `args` without `--salt <hex>` after the command, and the stream.
+fn take_salts(args: &[String]) -> Result<(Vec<String>, Option<SaltStream>)> {
+    if args.get(2).map(String::as_str) != Some("--salt") {
+        return Ok((args.to_vec(), None));
+    }
+    let salts = SaltStream::new(&arg(args, 3, "salt hex")?)?;
+    let rest = args
+        .iter()
+        .take(2)
+        .chain(args.iter().skip(4))
+        .cloned()
+        .collect();
+    Ok((rest, Some(salts)))
+}
+
 /// The public parts of a seed's UOV keys, and where they sit on AlphaNet's
 /// ledger. The 32-byte UOV seed (SHA-512Half of the family seed's 16 bytes)
 /// is a secret: only its SHA-256 is printed.
@@ -598,8 +703,21 @@ fn section_item(section: &Value, name: &str) -> Value {
     }
 }
 
-/// The UOV commands, run inside AlphaNet's definitions.
+/// The UOV commands, run inside AlphaNet's definitions; `--salt <hex>` right
+/// after `uov-sign`, `uov-msign` or `uov-pqkeyset-a` gives their salts.
 fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
+    let (args, salts) = take_salts(args)?;
+    if salts.is_some() && !matches!(cmd, "uov-sign" | "uov-msign" | "uov-pqkeyset-a") {
+        return Err(format!("{cmd} takes no --salt").into());
+    }
+    let out = run_uov_command(cmd, &args, salts.as_ref())?;
+    Ok(match salts {
+        Some(salts) => merged(out, &salts.report()),
+        None => out,
+    })
+}
+
+fn run_uov_command(cmd: &str, args: &[String], salts: Option<&SaltStream>) -> Result<Value> {
     match cmd {
         "uov-keygen" => uov_keys_json(&Seed::generate_with_type(KeyType::Uov)),
         "uov-derive" => uov_keys_json(&Seed::from_base58_with_type(
@@ -610,7 +728,7 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
             let keys = uov_keys(&arg(args, 2, "seed")?)?;
             let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
             // A UOV key signs by its reference: SigningPubKey = F1 ‖ key id.
-            let signed = sign_transaction(&tx, &keys)?;
+            let signed = sign_transaction(&tx, &SaltSigner { keys: &keys, salts })?;
             let out = merged(
                 signed_json(&signed, &[keys.verifying_key().to_vec()])?,
                 &json!({"signature_len": hex_len(&signed, "TxnSignature")}),
@@ -620,7 +738,11 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
         "uov-msign" => {
             let keys = uov_keys(&arg(args, 2, "seed")?)?;
             let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
-            let entry = sign_for_multisigning(&tx, &keys.classic_address(), &keys)?;
+            let entry = sign_for_multisigning(
+                &tx,
+                &keys.classic_address(),
+                &SaltSigner { keys: &keys, salts },
+            )?;
             Ok(json!({ "Signer": entry }))
         }
         "uov-pqkeyset-a" => {
@@ -634,7 +756,8 @@ fn run_uov(cmd: &str, args: &[String]) -> Result<Value> {
                 pq_key_set::publish_key(account, keys.verifying_key())?,
                 &fields,
             );
-            let signed = pq_key_set::sign_with_published_key(&tx, &keys)?;
+            let signed =
+                pq_key_set::sign_with_published_key(&tx, &SaltSigner { keys: &keys, salts })?;
             pq_key_set::check_pq_key_set(&signed)?;
             Ok(merged(signed_json(&signed, &[])?, &uov_extra(&keys)?))
         }
@@ -1624,6 +1747,18 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
                 "public_key": hex::encode_upper(keys.public_key()),
             }))
         }
+        "claim-verify" => {
+            // A claim signature another library made (CLM\0 ‖ channel ‖ drops), any key type.
+            let channel = arg(args, 2, "channel id")?;
+            let drops: u64 = arg(args, 3, "drops")?.parse()?;
+            let signature = arg(args, 4, "signature hex")?;
+            let public_key = arg(args, 5, "public key hex")?;
+            Ok(json!({
+                "verify": verify_payment_channel_claim(&channel, drops, signature.trim(), public_key.trim())?,
+                "signature_len": signature.trim().len() / 2,
+                "public_key_len": public_key.trim().len() / 2,
+            }))
+        }
         "validator-token" => {
             // xrpld reads [validator_token] as base64 of {"manifest": base64, "validation_secret_key":
             // hex}, and takes a 2560-byte secret for [validator_key_type] dilithium; the manifest's
@@ -1859,7 +1994,7 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
             "unknown command {other}: keygen | derive | sign | msign | verify | sign-ref | \
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
-             multisign | encode | batch-signers | channel-claim | validator-token | \
+             multisign | encode | batch-signers | channel-claim | claim-verify | validator-token | \
              manifest-revoke | uov-* | falcon-*"
         )
         .into()),
@@ -2125,6 +2260,112 @@ mod tests {
                 "falcon-validator-token {options:?}"
             );
             assert_eq!(v["numbering"], numbering);
+        }
+    }
+
+    #[test]
+    fn a_uov_salt_reproduces_the_signature() {
+        let seed = text(&ok(&["uov-keygen"]), "seed");
+        let keys = ok(&["uov-derive", &seed]);
+        let address = text(&keys, "address");
+        let pay = json!({"TransactionType": "Payment", "Account": address,
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1000000", "Fee": "12",
+            "Sequence": 5, "Flags": 0, "NetworkID": 24100})
+        .to_string();
+        let salt = "A0A1A2A3A4A5A6A7A8A9AAABACADAEAF";
+        let a = ok(&["uov-sign", "--salt", salt, &seed, &pay]);
+        let b = ok(&["uov-sign", "--salt", salt, &seed, &pay]);
+        assert_eq!(
+            a["tx_blob"], b["tx_blob"],
+            "the same salt gives the same bytes"
+        );
+        assert_eq!(a["check_with_own_key"], "Valid");
+        assert!(
+            text(&a["tx_json"], "TxnSignature").ends_with(salt),
+            "a signature ends in its salt"
+        );
+        assert_eq!(
+            (a["salt_used"].clone(), a["salt_left"].clone()),
+            (json!(16), json!(0))
+        );
+        let other = ok(&[
+            "uov-sign",
+            "--salt",
+            "B0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF",
+            &seed,
+            &pay,
+        ]);
+        assert_ne!(other["tx_blob"], a["tx_blob"]);
+        assert_ne!(
+            ok(&["uov-sign", &seed, &pay])["tx_blob"],
+            a["tx_blob"],
+            "without --salt, a fresh salt"
+        );
+        // A Signers entry and a PQKeySet proof (a) take it too.
+        let m = ok(&["uov-msign", "--salt", salt, &seed, &pay]);
+        assert_eq!(
+            m["Signer"],
+            ok(&["uov-msign", "--salt", salt, &seed, &pay])["Signer"]
+        );
+        assert!(text(&m["Signer"], "TxnSignature").ends_with(salt));
+        let fields = json!({"Account": address, "Sequence": 5, "Fee": "46603", "Flags": 0,
+            "NetworkID": 24100})
+        .to_string();
+        let p = ok(&["uov-pqkeyset-a", "--salt", salt, &seed, &fields]);
+        assert_eq!(
+            p["tx_blob"],
+            ok(&["uov-pqkeyset-a", "--salt", salt, &seed, &fields])["tx_blob"]
+        );
+        assert_eq!(p["check_without_keys"], "Valid");
+        // Refused: a salt that is not 16 bytes long, two salts' worth used by one, --salt elsewhere.
+        assert!(call(&["uov-sign", "--salt", "A0A1", &seed, &pay]).is_err());
+        let two = format!("{salt}{salt}");
+        assert_eq!(
+            ok(&["uov-sign", "--salt", &two, &seed, &pay])["salt_left"],
+            json!(16)
+        );
+        assert!(call(&["uov-derive", "--salt", salt, &seed]).is_err());
+    }
+
+    #[test]
+    fn claim_verify_checks_a_claim_signature_of_any_key_type() {
+        let seed = text(&ok(&["uov-keygen"]), "seed");
+        let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+        let check = |signature: &str, public_key: &str, drops: &str| -> Value {
+            ok(&["claim-verify", channel, drops, signature, public_key])["verify"].clone()
+        };
+        for key_type in ["secp256k1", "ed25519", "dilithium"] {
+            let c = ok(&["channel-claim", &seed, key_type, channel, "1000000"]);
+            let (signature, public_key) = (text(&c, "signature"), text(&c, "public_key"));
+            assert_eq!(
+                check(&signature, &public_key, "1000000"),
+                json!(true),
+                "{key_type}"
+            );
+            assert_eq!(
+                check(&signature, &public_key, "1000001"),
+                json!(false),
+                "{key_type}: another amount"
+            );
+        }
+        #[cfg(feature = "falcon")]
+        {
+            let f = text(&ok(&["falcon-keygen"]), "seed");
+            let c = ok(&["falcon-claim", &f, channel, "3000000"]);
+            let (signature, public_key) = (text(&c, "signature"), text(&c, "public_key"));
+            assert_eq!(
+                check(&signature, &public_key, "3000000"),
+                json!(true),
+                "falcon"
+            );
+            let mut flipped = signature.into_bytes();
+            flipped[700] = if flipped[700] == b'0' { b'1' } else { b'0' };
+            let flipped = String::from_utf8(flipped).expect("hex");
+            assert_eq!(
+                check(&flipped, &public_key, "3000000"),
+                json!(false),
+                "falcon, a byte changed"
+            );
         }
     }
 
