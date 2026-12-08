@@ -77,10 +77,60 @@
 //! assert_eq!(verify_transaction_with_keys(&signed, &PqKeys::default())?, SignatureCheck::Valid);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! # UOV: AlphaNet and `xrplf/uov`
+//!
+//! Every function here follows the active definitions' [`Profile`]
+//! ([`Definitions::scope`](crate::codec::Definitions::scope)): the default
+//! ([`Profile::Quantum`]) is the ML-DSA-44 `PQKeySet` above. Under AlphaNet's
+//! definitions ([`Definitions::alphanet`](crate::codec::Definitions::alphanet),
+//! `xrplf/alphanet-uov-falcon` @`8b755aec22`) the same transaction publishes
+//! **UOV** keys, with these differences (`PQKeySet.cpp` at that commit):
+//!
+//! | | `xrplf/quantum` (default) | AlphaNet | `xrplf/uov` @`666fc1d9d2` |
+//! |---|---|---|---|
+//! | transaction | `PQKeySet` 96 | `PQKeySet` **242** | `PublicKeySet` 96 |
+//! | key form | `F0 02` ‖ ML-DSA-44 key (1314 B) | `F0 01` ‖ UOV key (46,593 B) | as AlphaNet |
+//! | key id | of the raw key | of the **key form** | as AlphaNet |
+//! | proof (b) signature | 2420 bytes | **135** bytes | 135 bytes |
+//! | publication fee | ⌊base × len / 10⌋ | **len** (1 drop per byte) | ⌊base × len / 10⌋ |
+//! | fields | `PQPublicKey`, `PQKeyID`, `PQKeySignature` | same names, nth 246, 254, 247 | `KeyForm`, `KeyID`, `KeySignature` |
+//! | ledger entry, key space | `PQPublicKey` 0x0092, `'k'` | `PQPublicKey` **0x0214**, **`'8'`** | `PublishedKey` 0x0092, `'k'` |
+//! | no entry for a reference | `terNO_PQ_KEY` −80 | `terNO_PQ_KEY` **−1** | `terNO_PUBLISHED_KEY` −80 |
+//! | amendment | `Quantum` | `QuantumUOV` | `QuantumUOV` |
+//!
+//! Both proofs and every rule of [`check_pq_key_set`] are otherwise the same:
+//! proof (b) signs `"SMT\0"` ‖ the signed fields ‖ `Account`
+//! (`PQKeySet.cpp:112-128` at `8b755aec22`; `PublicKeySet.cpp:117-127` at
+//! `666fc1d9d2`). On AlphaNet a publishing `PQKeySet`'s metadata carries the
+//! whole key (its `PQPublicKeyData` has no `kSmdNever` there,
+//! `sfields.macro:340` at `8b755aec22`).
+//!
+//! ```
+//! use xrpl_core::codec::Definitions;
+//! use xrpl_core::crypto::pq_key::PqKeys;
+//! use xrpl_core::crypto::{verify_transaction_with_keys, KeyType, Keypair, Seed, SignatureCheck};
+//! use xrpl_core::transaction::pq_key_set;
+//!
+//! // A UOV account publishes its key on AlphaNet, proof (a).
+//! let keys = Keypair::from_seed(&Seed::from_bytes([1; 16], KeyType::Uov))?;
+//! Definitions::alphanet().scope(|| -> Result<(), xrpl_core::CoreError> {
+//!     let mut tx = pq_key_set::publish_key(&keys.classic_address(), keys.verifying_key())?;
+//!     tx["Fee"] = serde_json::json!((10 + pq_key_set::publication_fee_drops(10, 46_593)).to_string());
+//!     tx["Sequence"] = serde_json::json!(5);
+//!     tx["NetworkID"] = serde_json::json!(24100);
+//!     let signed = pq_key_set::sign_with_published_key(&tx, &keys)?;
+//!     pq_key_set::check_pq_key_set(&signed)?;
+//!     assert_eq!(signed["Fee"], "46603");
+//!     assert_eq!(verify_transaction_with_keys(&signed, &PqKeys::default())?, SignatureCheck::Valid);
+//!     Ok(())
+//! })?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::address::decode_account_id;
+use crate::codec::definitions::{KeyPublishing, Profile};
 use crate::codec::encode_for_signing;
-use crate::crypto::dilithium::SIGNATURE_LEN;
 use crate::crypto::pq_key::{self, AccountReference};
 use crate::crypto::signing_key::{sign_with, sign_with_async};
 use crate::crypto::verifier::Verifier;
@@ -88,8 +138,37 @@ use crate::crypto::{sign_transaction, verify_signing_data, AsyncSigningKey, Sign
 use crate::CoreError;
 use serde_json::{json, Value};
 
-/// `PQKeySet`'s transaction type name.
+/// `PQKeySet`'s transaction type name (`xrplf/quantum` and AlphaNet;
+/// `xrplf/uov` calls it `PublicKeySet`: see [`Profile::key_publishing`]).
 pub const TRANSACTION_TYPE: &str = "PQKeySet";
+
+/// The active profile, or the error for definitions that have no
+/// key-publishing transaction.
+fn profile() -> Result<Profile, CoreError> {
+    Profile::active().ok_or_else(|| {
+        CoreError::ValidationError(
+            "the active definitions have no key-publishing transaction (PQKeySet or \
+             PublicKeySet): use the definitions of a network that has one"
+                .into(),
+        )
+    })
+}
+
+/// The proof-of-possession signature length of a key type: 2420 for
+/// ML-DSA-44, 135 for UOV.
+fn signature_len(key_type: u8) -> usize {
+    if key_type == pq_key::UOV_IP {
+        crate::crypto::uov::SIGNATURE_LEN
+    } else {
+        crate::crypto::dilithium::SIGNATURE_LEN
+    }
+}
+
+/// The name of the active profile's proof-of-possession field
+/// (`PQKeySignature`, or `KeySignature` on `xrplf/uov`), if it has one.
+pub(crate) fn signature_field() -> Option<&'static str> {
+    Profile::active().map(|p| p.key_publishing().signature_field)
+}
 
 /// A publishing `PQKeySet` pays one more base fee for each this many bytes of
 /// its key form (`kPQKeySetBytesPerBaseFee`, `PQKeySet.cpp:35`).
@@ -100,6 +179,12 @@ pub const BYTES_PER_BASE_FEE: u64 = 10;
 /// ([`publication_fee_drops`], or `autofill` in `xrpl-client`) and `Sequence`,
 /// then prove the key with [`sign_with_published_key`] or
 /// [`add_pq_key_signature`].
+///
+/// Under a UOV profile (AlphaNet, `xrplf/uov`), `public_key` is a UOV key
+/// (46,591 bytes) or its key form, such as a UOV [`Keypair`](crate::crypto::Keypair)'s
+/// `verifying_key()`, and the transaction is that profile's (`PQKeySet` or
+/// `PublicKeySet` with `KeyForm`). Pass `verifying_key()` in every profile:
+/// for an ML-DSA-44 key pair it is its public key.
 ///
 /// ```
 /// use xrpl_core::transaction::pq_key_set::publish_key;
@@ -112,19 +197,33 @@ pub const BYTES_PER_BASE_FEE: u64 = 10;
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidKeyLength`] unless `public_key` is 1312 bytes; an
+/// [`CoreError::InvalidKeyLength`] unless `public_key` is a key (or key
+/// form) of the type the active profile publishes (1312 bytes for
+/// ML-DSA-44, 46,591 for UOV); [`CoreError::ValidationError`] for a key of
+/// the other type, or definitions without a key-publishing transaction; an
 /// address error for an `account` that is not a classic address.
 pub fn publish_key(account: &str, public_key: &[u8]) -> Result<Value, CoreError> {
+    let profile = profile()?;
     decode_account_id(account)?;
-    Ok(json!({
-        "TransactionType": TRANSACTION_TYPE,
-        "Account": account,
-        "PQPublicKey": hex::encode_upper(pq_key::key_form(public_key)?),
-    }))
+    let form = pq_key::key_form(public_key)?;
+    if pq_key::key_form_type(&form) != Some(profile.published_key_type()) {
+        return Err(CoreError::ValidationError(format!(
+            "the {profile:?} profile publishes keys of type {} only, and this is a key of type {}",
+            profile.published_key_type(),
+            pq_key::key_form_type(&form).unwrap_or_default()
+        )));
+    }
+    let names = profile.key_publishing();
+    let mut tx = serde_json::Map::new();
+    tx.insert("TransactionType".into(), json!(names.transaction));
+    tx.insert("Account".into(), json!(account));
+    tx.insert(names.key_field.into(), json!(hex::encode_upper(form)));
+    Ok(Value::Object(tx))
 }
 
 /// The `PQKeySet` that deletes the `PQPublicKey` entry of `key_id` (which
 /// `account` must own): `PQKeyID` = the key id. It pays the normal fee.
+/// Under `xrplf/uov`'s definitions it is a `PublicKeySet` with `KeyID`.
 ///
 /// ```
 /// use xrpl_core::transaction::pq_key_set::delete_key;
@@ -137,14 +236,17 @@ pub fn publish_key(account: &str, public_key: &[u8]) -> Result<Value, CoreError>
 ///
 /// # Errors
 ///
-/// An address error for an `account` that is not a classic address.
+/// An address error for an `account` that is not a classic address;
+/// [`CoreError::ValidationError`] for definitions without a key-publishing
+/// transaction.
 pub fn delete_key(account: &str, key_id: &[u8; 20]) -> Result<Value, CoreError> {
+    let names = profile()?.key_publishing();
     decode_account_id(account)?;
-    Ok(json!({
-        "TransactionType": TRANSACTION_TYPE,
-        "Account": account,
-        "PQKeyID": hex::encode_upper(key_id),
-    }))
+    let mut tx = serde_json::Map::new();
+    tx.insert("TransactionType".into(), json!(names.transaction));
+    tx.insert("Account".into(), json!(account));
+    tx.insert(names.key_id_field.into(), json!(hex::encode_upper(key_id)));
+    Ok(Value::Object(tx))
 }
 
 /// The drops a publishing `PQKeySet` pays on top of
@@ -154,15 +256,24 @@ pub fn delete_key(account: &str, key_id: &[u8; 20]) -> Result<Value, CoreError> 
 /// 10-drop base fee, 1314 drops, so 1324 with the base fee itself. A
 /// deleting `PQKeySet` pays nothing extra. Saturates instead of overflowing.
 ///
+/// This is the active profile's rule ([`Profile::publication_fee_drops`]):
+/// on AlphaNet one drop per byte of the key form, whatever the base fee
+/// (46,593 drops for a UOV key form).
+///
 /// ```
+/// use xrpl_core::codec::Definitions;
 /// use xrpl_core::transaction::pq_key_set::publication_fee_drops;
 ///
 /// assert_eq!(publication_fee_drops(10, 1314), 1314);
 /// assert_eq!(publication_fee_drops(12, 1314), 1576); // ⌊15768 / 10⌋
+/// assert_eq!(Definitions::alphanet().scope(|| publication_fee_drops(12, 46_593)), 46_593);
 /// ```
 #[must_use]
 pub fn publication_fee_drops(base_fee_drops: u64, key_form_len: usize) -> u64 {
-    super::cost::pq_key_set_publication_drops(base_fee_drops, key_form_len)
+    match Profile::active() {
+        Some(profile) => profile.publication_fee_drops(base_fee_drops, key_form_len),
+        None => super::cost::pq_key_set_publication_drops(base_fee_drops, key_form_len),
+    }
 }
 
 /// Check the rules of `PQKeySet::preflight` that need no ledger
@@ -175,6 +286,10 @@ pub fn publication_fee_drops(base_fee_drops: u64, key_form_len: usize) -> u64 {
 /// - `PQKeySignature` exactly 2420 bytes;
 /// - without `PQKeySignature`, `SigningPubKey` the account reference to the
 ///   published key (proof (a)).
+///
+/// Under a UOV profile the key form is `F0 01` and 46,591 bytes and the
+/// signature 135 bytes (`PQKeySet.cpp:63-107` at `8b755aec22`;
+/// `PublicKeySet.cpp:62-115` at `666fc1d9d2`, with that branch's names).
 ///
 /// ```
 /// use serde_json::json;
@@ -194,33 +309,57 @@ pub fn publication_fee_drops(base_fee_drops: u64, key_form_len: usize) -> u64 {
 /// transaction that is not a `PQKeySet`; [`CoreError::InvalidHex`] for a field
 /// that is not hex.
 pub fn check_pq_key_set(tx: &Value) -> Result<(), CoreError> {
-    let malformed = |m: &str| Err(CoreError::ValidationError(format!("PQKeySet: {m} (temMALFORMED)")));
-    if tx.get("TransactionType").and_then(Value::as_str) != Some(TRANSACTION_TYPE) {
-        return Err(CoreError::ValidationError("not a PQKeySet".into()));
+    let profile = profile()?;
+    let names = profile.key_publishing();
+    let kind = names.transaction;
+    let malformed = |m: String| {
+        Err(CoreError::ValidationError(format!(
+            "{kind}: {m} (temMALFORMED)"
+        )))
+    };
+    if tx.get("TransactionType").and_then(Value::as_str) != Some(kind) {
+        return Err(CoreError::ValidationError(format!("not a {kind}")));
     }
-    let key = hex_field(tx, "PQPublicKey")?;
-    let signature = hex_field(tx, "PQKeySignature")?;
-    if key.is_some() == tx.get("PQKeyID").is_some() {
-        return malformed("exactly one of PQPublicKey and PQKeyID is required");
+    let key = hex_field(tx, names.key_field)?;
+    let signature = hex_field(tx, names.signature_field)?;
+    let (key_field, signature_field) = (names.key_field, names.signature_field);
+    if key.is_some() == tx.get(names.key_id_field).is_some() {
+        return malformed(format!(
+            "exactly one of {key_field} and {} is required",
+            names.key_id_field
+        ));
     }
     let Some(key) = key else {
         if signature.is_some() {
-            return malformed("PQKeySignature without PQPublicKey");
+            return malformed(format!("{signature_field} without {key_field}"));
         }
         return Ok(());
     };
-    let Some(raw) = pq_key::key_form_public_key(&key) else {
-        return malformed("PQPublicKey is not a key form (F0 02 and a 1312-byte key)");
-    };
+    let key_type = profile.published_key_type();
+    if pq_key::key_form_type(&key) != Some(key_type) {
+        return malformed(format!(
+            "{key_field} is not a key form of the type this network publishes ({})",
+            if key_type == pq_key::UOV_IP {
+                "F0 01 and a 46,591-byte UOV key"
+            } else {
+                "F0 02 and a 1312-byte ML-DSA-44 key"
+            }
+        ));
+    }
     if let Some(signature) = signature {
-        if signature.len() != SIGNATURE_LEN {
-            return malformed("PQKeySignature is not 2420 bytes");
+        if signature.len() != signature_len(key_type) {
+            return malformed(format!(
+                "{signature_field} is not {} bytes",
+                signature_len(key_type)
+            ));
         }
         return Ok(());
     }
-    let reference = pq_key::account_reference(&pq_key::key_id(raw)?);
+    let reference = pq_key::account_reference(&pq_key::key_id(&key)?);
     if hex_field(tx, "SigningPubKey")?.as_deref() != Some(&reference[..]) {
-        return malformed("the key signs neither the transaction nor PQKeySignature");
+        return malformed(format!(
+            "the key signs neither the transaction nor {signature_field}"
+        ));
     }
     Ok(())
 }
@@ -252,7 +391,7 @@ pub fn sign_with_published_key<K: SigningKey + ?Sized>(
     tx: &Value,
     key: &K,
 ) -> Result<Value, CoreError> {
-    published_by(tx, SigningKey::public_key(key))?;
+    published_by(tx, key.verifying_key())?;
     sign_transaction(tx, &AccountReference::new(KeyRef(key))?)
 }
 
@@ -287,9 +426,13 @@ pub fn sign_with_published_key<K: SigningKey + ?Sized>(
 /// [`CoreError::ValidationError`] if `tx` is not a `PQKeySet` or lacks its
 /// `Account`, `SigningPubKey`, `Fee` or `Sequence`; the codec's errors.
 pub fn pq_key_signature_data(tx: &Value) -> Result<Vec<u8>, CoreError> {
-    let invalid = |m: &str| CoreError::ValidationError(format!("PQKeySet: {m}"));
-    if tx.get("TransactionType").and_then(Value::as_str) != Some(TRANSACTION_TYPE) {
-        return Err(invalid("a PQKeySignature is on a PQKeySet only"));
+    let names: KeyPublishing = profile()?.key_publishing();
+    let invalid = |m: &str| CoreError::ValidationError(format!("{}: {m}", names.transaction));
+    if tx.get("TransactionType").and_then(Value::as_str) != Some(names.transaction) {
+        return Err(invalid(&format!(
+            "a {} is on a {} only",
+            names.signature_field, names.transaction
+        )));
     }
     for field in ["SigningPubKey", "Fee", "Sequence"] {
         if tx.get(field).is_none_or(Value::is_null) {
@@ -343,7 +486,7 @@ pub fn add_pq_key_signature<K: SigningKey + ?Sized>(
     tx: &Value,
     key: &K,
 ) -> Result<Value, CoreError> {
-    published_by(tx, SigningKey::public_key(key))?;
+    published_by(tx, key.verifying_key())?;
     let data = pq_key_signature_data(tx)?;
     with_pq_key_signature(tx, &sign_with(key, &data)?)
 }
@@ -381,13 +524,17 @@ pub fn add_pq_key_signature<K: SigningKey + ?Sized>(
 ///
 /// As [`add_pq_key_signature`], and [`CoreError::SigningKeyFailed`] for a
 /// signature that does not verify.
-pub async fn add_pq_key_signature_async<K: AsyncSigningKey + ?Sized>(
-    tx: &Value,
-    key: &K,
-) -> Result<Value, CoreError> {
-    published_by(tx, AsyncSigningKey::public_key(key))?;
-    let data = pq_key_signature_data(tx)?;
-    with_pq_key_signature(tx, &sign_with_async(key, &data).await?)
+pub fn add_pq_key_signature_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a Value,
+    key: &'a K,
+) -> impl core::future::Future<Output = Result<Value, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = published_by(tx, AsyncSigningKey::verifying_key(key))
+        .and_then(|()| pq_key_signature_data(tx));
+    async move {
+        let data = prepared?;
+        with_pq_key_signature(tx, &sign_with_async(key, &data).await?)
+    }
 }
 
 /// Whether a `PQKeySet`'s `PQKeySignature` is the published key's over
@@ -418,10 +565,12 @@ pub async fn add_pq_key_signature_async<K: AsyncSigningKey + ?Sized>(
 /// [`CoreError::ValidationError`] for a transaction with no `PQKeySignature`;
 /// the errors of [`pq_key_signature_data`]; [`CoreError::InvalidHex`].
 pub fn verify_pq_key_signature(tx: &Value) -> Result<bool, CoreError> {
-    if tx.get("PQKeySignature").is_none() {
-        return Err(CoreError::ValidationError(
-            "PQKeySet: no PQKeySignature".into(),
-        ));
+    let names = profile()?.key_publishing();
+    if tx.get(names.signature_field).is_none() {
+        return Err(CoreError::ValidationError(format!(
+            "{}: no {}",
+            names.transaction, names.signature_field
+        )));
     }
     pq_key_signature_valid(tx, &mut Verifier::for_transaction(tx, None))
 }
@@ -435,36 +584,44 @@ pub(crate) fn pq_key_signature_valid(
     let Some(key) = verifier.published_key() else {
         return Ok(false);
     };
-    let Some(signature) = hex_field(tx, "PQKeySignature")? else {
+    let Some(field) = signature_field() else {
+        return Ok(false);
+    };
+    let Some(signature) = hex_field(tx, field)? else {
         return Ok(false);
     };
     verify_signing_data(key, &pq_key_signature_data(tx)?, &signature)
 }
 
-/// Refuse `tx` unless it is a `PQKeySet` that publishes `public_key`.
-fn published_by(tx: &Value, public_key: &[u8]) -> Result<(), CoreError> {
-    let form = hex_field(tx, "PQPublicKey")?;
-    let published = form.as_deref().and_then(pq_key::key_form_public_key);
-    if tx.get("TransactionType").and_then(Value::as_str) != Some(TRANSACTION_TYPE)
-        || published != Some(public_key)
+/// Refuse `tx` unless it is the active profile's key-publishing transaction
+/// and publishes the key `verifying_key` verifies for (an ML-DSA-44 key's
+/// 1312 bytes, or a UOV key form).
+fn published_by(tx: &Value, verifying_key: &[u8]) -> Result<(), CoreError> {
+    let profile = profile()?;
+    let names = profile.key_publishing();
+    let form = hex_field(tx, names.key_field)?;
+    let published = form
+        .as_deref()
+        .filter(|f| pq_key::key_form_type(f) == Some(profile.published_key_type()))
+        .and_then(pq_key::key_form_verifying_key);
+    if tx.get("TransactionType").and_then(Value::as_str) != Some(names.transaction)
+        || published != Some(verifying_key)
     {
-        return Err(CoreError::ValidationError(
-            "PQKeySet: the transaction does not publish this key (PQPublicKey is not the key \
-             form of the signing key)"
-                .into(),
-        ));
+        return Err(CoreError::ValidationError(format!(
+            "{}: the transaction does not publish this key ({} is not the key form of the \
+             signing key)",
+            names.transaction, names.key_field
+        )));
     }
     Ok(())
 }
 
 fn with_pq_key_signature(tx: &Value, signature: &[u8]) -> Result<Value, CoreError> {
+    let field = profile()?.key_publishing().signature_field;
     let mut tx = tx.clone();
     tx.as_object_mut()
         .ok_or_else(|| CoreError::ValidationError("a transaction is a JSON object".into()))?
-        .insert(
-            "PQKeySignature".into(),
-            Value::String(hex::encode_upper(signature)),
-        );
+        .insert(field.into(), Value::String(hex::encode_upper(signature)));
     Ok(tx)
 }
 
@@ -474,7 +631,7 @@ fn hex_field(tx: &Value, name: &str) -> Result<Option<Vec<u8>>, CoreError> {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let text = v.as_str().ok_or_else(|| {
-                CoreError::ValidationError(format!("PQKeySet: {name} must be a hex string"))
+                CoreError::ValidationError(format!("{name} must be a hex string"))
             })?;
             hex::decode(text)
                 .map(Some)

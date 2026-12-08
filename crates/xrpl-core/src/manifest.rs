@@ -33,6 +33,34 @@
 //! [`keylet::manifest`](crate::hashes::keylet::manifest)(master) and
 //! (unless it is a revocation) at `keylet::manifest`(signing key).
 //!
+//! # UOV validator keys
+//!
+//! On XRPLF's UOV branches (AlphaNet's `xrplf/alphanet-uov-falcon`
+//! @`8b755aec22`, and `xrplf/uov` @`666fc1d9d2`) either key may be a UOV key
+//! (with the `pq` feature). A manifest then holds the key's 46,593-byte key
+//! form `F0 01` ‖ key, never a reference, and the key signs `"MAN\0"` ‖ the
+//! fields (key forms included, so about 46.7 to 93.5 KB) with a 135-byte
+//! signature (`Manifest.cpp:269-299` at the 12-05 `xrplf/uov` pin). A UOV
+//! master key needs a UOV signing key; a secp256k1, Ed25519 or ML-DSA-44
+//! master may name a UOV signing key (`manifestKeysEnabled`,
+//! `Manifest.cpp:212-232` at `8b755aec22`). The largest manifest `xrpld` takes is
+//! [`MAX_MANIFEST_LEN`] (96,000 bytes) under `QuantumUOV`.
+//!
+//! `xrpld` names a UOV key by its 33-byte validator reference `F2` ‖
+//! SHA-512Half(key form) ([`manifest_key_name`]): in validator lists, in
+//! `[validators]`, as a validation's signing key, and as the ledger key of
+//! its `Manifest` entries. A `SetManifest` of a UOV master is paid by the
+//! account of that reference ([`set_manifest_account`];
+//! `SetManifest.cpp:111-118, 166-171` at `8b755aec22`), the account no key
+//! can sign for, whose ID equals the validator's NodeID.
+//!
+//! The `Manifest` entries differ by network: on AlphaNet each copy holds the
+//! key forms in `PublicKey` and `SigningPubKey`; on `xrplf/uov` it holds the
+//! references there and the forms in `MasterKeyForm` and `SigningKeyForm`
+//! (`ledger_entries.macro:643-661`, `SetManifest.cpp:443-516` at
+//! `666fc1d9d2`). [`manifest_from_entry`] rebuilds the signed manifest from
+//! either.
+//!
 //! ```
 //! use xrpl_core::crypto::{Keypair, Seed};
 //! use xrpl_core::manifest;
@@ -50,12 +78,20 @@
 use crate::codec::{decode_transaction_binary, encode_for_signing, encode_transaction_json};
 use crate::crypto::signing_key::{checked_public_key, sign_with};
 use crate::crypto::{verify_signing_data, SigningKey};
+use crate::types::AccountId;
 use crate::CoreError;
 use serde_json::{json, Map, Value};
 
 /// The sequence that revokes a master key (`Manifest::revoked`,
 /// `Manifest.cpp:255-261`).
 pub const REVOKED_SEQUENCE: u32 = u32::MAX;
+
+/// The largest manifest `xrpld` takes where `QuantumUOV` is enabled
+/// (`kMaxManifestBytes`, `Manifest.h:302` at `8b755aec22`): room for a UOV
+/// master and a UOV signing key (93,474 bytes; 93,608 with a `Version` and a
+/// 128-byte `Domain`). Without it, 358 bytes (classical keys) or 7,616 with
+/// `Quantum` (ML-DSA-44 keys).
+pub const MAX_MANIFEST_LEN: usize = 96_000;
 
 /// The bytes both keys of a manifest sign: `"MAN\0"` (`HashPrefix::Manifest`,
 /// `HashPrefix.h:84`) ‖ the manifest's fields without `MasterSignature` and
@@ -90,7 +126,10 @@ pub fn manifest_signing_data(manifest: &Value) -> Result<Vec<u8>, CoreError> {
 /// {"manifest": hex}`, a `[validator_token]`, `TMManifests`).
 ///
 /// With the `pq` feature either key may be an ML-DSA-44 key; the manifest
-/// then holds its full 1312 bytes (a manifest never holds a reference).
+/// then holds its full 1312 bytes (a manifest never holds a reference). A
+/// UOV key (a UOV [`Keypair`](crate::crypto::Keypair), whose public key is a
+/// reference) goes in as its key form, its verifying key; a UOV master key
+/// needs a UOV signing key.
 ///
 /// ```
 /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -107,9 +146,10 @@ pub fn manifest_signing_data(manifest: &Value) -> Result<Vec<u8>, CoreError> {
 /// # Errors
 ///
 /// [`CoreError::ValidationError`] for a `sequence` of [`REVOKED_SEQUENCE`]
-/// (see [`revoke_master_key`]) or two keys that are the same; the keys' own
-/// errors ([`CoreError::SigningKeyFailed`] for a public key that is not one
-/// the XRP Ledger takes).
+/// (see [`revoke_master_key`]), two keys that are the same, or a UOV master
+/// with a signing key that is not UOV; the keys' own errors
+/// ([`CoreError::SigningKeyFailed`] for a public key that is not one the XRP
+/// Ledger takes).
 pub fn sign_manifest<M: SigningKey + ?Sized, S: SigningKey + ?Sized>(
     master: &M,
     signing: &S,
@@ -121,16 +161,24 @@ pub fn sign_manifest<M: SigningKey + ?Sized, S: SigningKey + ?Sized>(
             "a manifest at sequence u32::MAX revokes the master key: use revoke_master_key".into(),
         ));
     }
-    let master_key = manifest_key(master.public_key())?;
-    let signing_key = manifest_key(signing.public_key())?;
+    let master_key = manifest_key(master)?;
+    let signing_key = manifest_key(signing)?;
     if master_key == signing_key {
         return Err(CoreError::ValidationError(
             "a manifest's signing key must differ from its master key".into(),
         ));
     }
+    if is_uov_key_form(master_key) && !is_uov_key_form(signing_key) {
+        return Err(CoreError::ValidationError(
+            "a UOV master key signs only for a UOV signing key (manifestKeysEnabled)".into(),
+        ));
+    }
     let mut fields = Map::new();
     fields.insert("PublicKey".into(), json!(hex::encode_upper(master_key)));
-    fields.insert("SigningPubKey".into(), json!(hex::encode_upper(signing_key)));
+    fields.insert(
+        "SigningPubKey".into(),
+        json!(hex::encode_upper(signing_key)),
+    );
     fields.insert("Sequence".into(), json!(sequence));
     if let Some(domain) = domain {
         fields.insert("Domain".into(), json!(hex::encode_upper(domain)));
@@ -139,7 +187,10 @@ pub fn sign_manifest<M: SigningKey + ?Sized, S: SigningKey + ?Sized>(
     let signature = sign_with(signing, &data)?;
     fields.insert("Signature".into(), json!(hex::encode_upper(signature)));
     let master_signature = sign_with(master, &data)?;
-    fields.insert("MasterSignature".into(), json!(hex::encode_upper(master_signature)));
+    fields.insert(
+        "MasterSignature".into(),
+        json!(hex::encode_upper(master_signature)),
+    );
     encode_transaction_json(&Value::Object(fields))
 }
 
@@ -161,27 +212,195 @@ pub fn sign_manifest<M: SigningKey + ?Sized, S: SigningKey + ?Sized>(
 ///
 /// The key's own errors.
 pub fn revoke_master_key<M: SigningKey + ?Sized>(master: &M) -> Result<Vec<u8>, CoreError> {
-    let master_key = manifest_key(master.public_key())?;
+    let master_key = manifest_key(master)?;
     let mut fields = Map::new();
     fields.insert("PublicKey".into(), json!(hex::encode_upper(master_key)));
     fields.insert("Sequence".into(), json!(REVOKED_SEQUENCE));
     let data = manifest_signing_data(&Value::Object(fields.clone()))?;
     let master_signature = sign_with(master, &data)?;
-    fields.insert("MasterSignature".into(), json!(hex::encode_upper(master_signature)));
+    fields.insert(
+        "MasterSignature".into(),
+        json!(hex::encode_upper(master_signature)),
+    );
     encode_transaction_json(&Value::Object(fields))
 }
 
 /// A key a manifest may hold: one the XRP Ledger takes, never a reference
 /// (`F1` or `F2`): manifests always carry full keys (`isKeyAllowed` matches
-/// only real key algorithms, `KeyAlgorithm.cpp:31-53`).
-fn manifest_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
-    let key = checked_public_key(public_key)?;
-    if key.len() == 21 && key.first() == Some(&0xF1) {
+/// only real key algorithms, `KeyAlgorithm.cpp:31-53`). A UOV key, whose
+/// public key is a reference, is held as its key form (its verifying key).
+fn manifest_key<K: SigningKey + ?Sized>(key: &K) -> Result<&[u8], CoreError> {
+    let public_key = checked_public_key(key.public_key())?;
+    if public_key.len() == 21 && public_key.first() == Some(&0xF1) {
+        #[cfg(feature = "pq")]
+        {
+            let form = key.verifying_key();
+            let id = crate::crypto::pq_key::account_reference_key_id(public_key);
+            if is_uov_key_form(form) && crate::crypto::pq_key::key_id(form).ok() == id {
+                return Ok(form);
+            }
+        }
         return Err(CoreError::SigningKeyFailed(
             "a manifest holds full keys, never an account reference".into(),
         ));
     }
-    Ok(key)
+    Ok(public_key)
+}
+
+/// Whether `key` is a UOV key form (`F0 01` and 46,591 bytes).
+fn is_uov_key_form(key: &[u8]) -> bool {
+    #[cfg(feature = "pq")]
+    {
+        crate::crypto::pq_key::key_form_type(key) == Some(crate::crypto::pq_key::UOV_IP)
+    }
+    #[cfg(not(feature = "pq"))]
+    {
+        let _ = key;
+        false
+    }
+}
+
+/// The name `xrpld` gives a key a manifest holds (`manifestMasterKey`,
+/// `SetManifest.cpp:111-118` at `8b755aec22`; `deserializeManifest`): a UOV
+/// key form is named by its 33-byte validator reference `F2` ‖
+/// SHA-512Half(key form); any other key by itself. The name is what a
+/// validator list, `[validators]` and a validation carry, and what
+/// [`keylet::manifest`](crate::hashes::keylet::manifest) takes.
+///
+/// ```
+/// use xrpl_core::manifest::manifest_key_name;
+///
+/// let secp256k1 = hex::decode("0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020")?;
+/// assert_eq!(manifest_key_name(&secp256k1), secp256k1);
+/// # Ok::<(), hex::FromHexError>(())
+/// ```
+#[must_use]
+pub fn manifest_key_name(key: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "pq")]
+    if is_uov_key_form(key) {
+        if let Ok(reference) = crate::crypto::pq_key::validator_reference(key) {
+            return reference.to_vec();
+        }
+    }
+    key.to_vec()
+}
+
+/// The account of a manifest's `SetManifest` envelope, which pays its fee:
+/// the account ID of the master key's [name](manifest_key_name)
+/// (`calcAccountID(masterKey)`, `SetManifest.cpp:166-171` at `8b755aec22`;
+/// `canonicalSetManifest`). For a UOV master key that is RIPEMD-160(SHA-256)
+/// of its 33-byte validator reference, the same 20 bytes as the validator's
+/// NodeID; no key can sign transactions for that account.
+///
+/// ```
+/// use xrpl_core::crypto::{Keypair, Seed};
+/// use xrpl_core::manifest;
+///
+/// let master = Keypair::from_seed(&Seed::from_base58("sp5fghtJtpUorTwvof1NpDXAzNwf5")?)?;
+/// let signing = Keypair::from_seed(&Seed::from_bytes([4; 16], xrpl_core::crypto::KeyType::Secp256k1))?;
+/// let bytes = manifest::sign_manifest(&master, &signing, 1, None)?;
+/// assert_eq!(manifest::set_manifest_account(&bytes)?, master.account_id());
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// A codec error for bytes that do not decode;
+/// [`CoreError::ValidationError`] for a manifest without a master key.
+pub fn set_manifest_account(manifest: &[u8]) -> Result<AccountId, CoreError> {
+    let json = decode_manifest(manifest)?;
+    let master = json
+        .get("PublicKey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::ValidationError("a manifest without PublicKey".into()))?;
+    let master = hex::decode(master).map_err(|e| CoreError::InvalidHex(e.to_string()))?;
+    Ok(AccountId::from_bytes(
+        crate::crypto::signing::public_key_to_account_id(&manifest_key_name(&master)),
+    ))
+}
+
+/// The canonical `Fee` of a manifest's `SetManifest`: `base_fee` × (100 +
+/// 10 × the manifest's bytes) drops (`canonicalSetManifestFee`,
+/// `SetManifest.cpp:184-212` at `8b755aec22`; the same rule on the develop
+/// numbers), where `base_fee` is the voted reference fee. `None` where
+/// `xrpld` has none: a zero base fee, an empty manifest, or a fee that
+/// overflows or exceeds 100 billion XRP.
+///
+/// ```
+/// use xrpl_core::manifest::set_manifest_fee_drops;
+///
+/// // An Ed25519/Ed25519 manifest of 208 bytes (SetManifest_test.cpp:965-992).
+/// assert_eq!(set_manifest_fee_drops(10, 208), Some(21_800));
+/// // A UOV master and a UOV signing key: 93,474 bytes.
+/// assert_eq!(set_manifest_fee_drops(10, 93_474), Some(9_348_400));
+/// assert_eq!(set_manifest_fee_drops(0, 208), None);
+/// ```
+#[must_use]
+pub fn set_manifest_fee_drops(base_fee: u64, manifest_len: usize) -> Option<u64> {
+    const MAX_DROPS: u64 = 100_000_000_000_000_000;
+    let bytes = u64::try_from(manifest_len).ok().filter(|b| *b > 0)?;
+    let units = bytes.checked_mul(10)?.checked_add(100)?;
+    let fee = units.checked_mul(base_fee).filter(|f| *f > 0)?;
+    (fee <= MAX_DROPS && i64::try_from(fee).is_ok()).then_some(fee)
+}
+
+/// The manifest a `Manifest` ledger entry holds, as `xrpld` rebuilds it
+/// (`manifestFromLedgerEntry`, `Manifest.cpp:548-568` at `8b755aec22`;
+/// `manifestFromSLE`, `Manifest.cpp:600-617` at `666fc1d9d2`): `Sequence`,
+/// `PublicKey`, `MasterSignature`, and when present `SigningPubKey`,
+/// `Signature`, `Domain` and `Version`, serialized canonically. Where the
+/// entry has `MasterKeyForm` or `SigningKeyForm` (`xrplf/uov`, a UOV key
+/// stored by its reference), the key form takes the reference's place, as
+/// in the bytes the keys signed. The signatures are not checked here:
+/// [`verify_manifest`] checks them. `entry` is the entry's JSON (the `node`
+/// of `ledger_entry`).
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::crypto::{KeyType, Keypair, Seed};
+/// use xrpl_core::manifest;
+///
+/// let master = Keypair::from_seed(&Seed::from_bytes([1; 16], KeyType::Ed25519))?;
+/// let signing = Keypair::from_seed(&Seed::from_bytes([2; 16], KeyType::Secp256k1))?;
+/// let bytes = manifest::sign_manifest(&master, &signing, 7, None)?;
+/// let mut entry = manifest::decode_manifest(&bytes)?;
+/// entry["LedgerEntryType"] = json!("Manifest");
+/// entry["Account"] = json!(master.classic_address());
+/// entry["Flags"] = json!(0);
+/// assert_eq!(manifest::manifest_from_entry(&entry)?, bytes);
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CoreError::ValidationError`] for an entry without `Sequence`,
+/// `PublicKey` or `MasterSignature`; the codec's errors.
+pub fn manifest_from_entry(entry: &Value) -> Result<Vec<u8>, CoreError> {
+    let mut fields = Map::new();
+    let copy = |fields: &mut Map<String, Value>, to: &str, from: &[&str]| {
+        if let Some(value) = from.iter().find_map(|name| entry.get(*name)) {
+            fields.insert(to.to_string(), value.clone());
+        }
+    };
+    copy(&mut fields, "Sequence", &["Sequence"]);
+    copy(&mut fields, "PublicKey", &["MasterKeyForm", "PublicKey"]);
+    copy(&mut fields, "MasterSignature", &["MasterSignature"]);
+    copy(
+        &mut fields,
+        "SigningPubKey",
+        &["SigningKeyForm", "SigningPubKey"],
+    );
+    copy(&mut fields, "Signature", &["Signature"]);
+    copy(&mut fields, "Domain", &["Domain"]);
+    copy(&mut fields, "Version", &["Version"]);
+    for required in ["Sequence", "PublicKey", "MasterSignature"] {
+        if !fields.contains_key(required) {
+            return Err(CoreError::ValidationError(format!(
+                "a Manifest entry without {required}"
+            )));
+        }
+    }
+    encode_transaction_json(&Value::Object(fields))
 }
 
 /// A manifest's fields as JSON (hex for the keys, signatures and domain).

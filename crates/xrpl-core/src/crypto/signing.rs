@@ -1339,7 +1339,9 @@ fn transaction_signatures_valid(
     // A PQKeySet's proof (b): the key it publishes signs as Account's own
     // multi-signer would (STTx.cpp:316-324).
     #[cfg(feature = "pq")]
-    let signed = if signed && tx.get("PQKeySignature").is_some() {
+    let signed = if signed
+        && crate::transaction::pq_key_set::signature_field().is_some_and(|f| tx.get(f).is_some())
+    {
         crate::transaction::pq_key_set::pq_key_signature_valid(tx, verifier)?
     } else {
         signed
