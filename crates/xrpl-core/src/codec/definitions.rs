@@ -117,11 +117,17 @@ pub struct FieldDef {
 /// UInt64 fields rippled's JSON writes in base 10 (`kSmdBaseTen` in
 /// sfields.macro); every other UInt64 is hex. (`server_definitions` does not
 /// say which; this list is the same for every set of definitions.)
+///
+/// The list is kept by hand. At rippled 3.5.0 it is exactly these five
+/// (`sfields.macro:157-165`): `grep kSmdBaseTen
+/// include/xrpl/protocol/detail/sfields.macro` when the definitions move to a
+/// new release.
 pub(crate) const UINT64_BASE_TEN: &[&str] = &[
     "MaximumAmount",
     "OutstandingAmount",
     "MPTAmount",
     "LockedAmount",
+    "ConfidentialOutstandingAmount",
 ];
 
 /// rippled 3.5.0's `server_definitions` result, as embedded in this crate,

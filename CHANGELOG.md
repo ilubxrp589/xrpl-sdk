@@ -263,6 +263,20 @@ may break the API, and says so under "Changed (breaking)").
   invalid key length before).
 
 ### Fixed
+- **`ConfidentialOutstandingAmount` is read and written in base 10, as
+  rippled does.** rippled 3.5.0 flags five UInt64 fields `kSmdBaseTen`
+  (`sfields.macro:157-165`): its JSON writes them as decimal strings and
+  reads them back as decimal. The codec's list had the four MPT amount
+  fields (`MaximumAmount`, `OutstandingAmount`, `MPTAmount`,
+  `LockedAmount`) but not `ConfidentialOutstandingAmount` (nth 32, new in
+  3.5.0 for confidential MPTs), so the codec encoded "100" there as hex
+  0x100 (256, not 100), and decoded the field's bytes to a hex string where
+  rippled's JSON has a decimal one. Only an `MPTokenIssuance` carries this
+  field, and only under the ConfidentialTransfer amendment, which is not
+  enabled on mainnet. A new test checks every UInt64 in the definitions
+  against the base-10 list both ways, and the list's doc says how to
+  re-check it when the definitions move to a new rippled release. Found
+  while moving our validator engine onto this codec.
 - **0.9.1 merged into the post-quantum branch (2026-12-09).** 0.9.1 released
   for 0.9.x the two fixes below that this branch made first (its code here
   is this branch's, which covers the post-quantum keys too), and moved
