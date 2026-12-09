@@ -135,8 +135,10 @@ SHA-512Half.
 - secp256k1 keys must be 33 bytes, compressed (`0x02`/`0x03`), the only form
   `rippled` accepts; signatures must be strict DER and low-S.
 - Ed25519 uses `verify_strict`, which also refuses small-order keys and
-  `R` values. It can refuse a signature `rippled` would accept from such a
-  key; it never accepts one `rippled` refuses.
+  `R` values, and refuses the weak keys `rippled` 3.5.0 refuses once
+  `fixCleanup3_5_0` is enabled (`is_weak_public_key`: ten small-order
+  encodings and any unreduced `y`). It can refuse a signature `rippled`
+  would accept from such a key; it never accepts one `rippled` refuses.
 - A malformed key or signature is an error; a well-formed signature that
   does not match is `Ok(false)`.
 

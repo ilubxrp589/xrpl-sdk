@@ -13,11 +13,12 @@
 //!
 //! Reading the words back, [`decode`] accepts what `rippled` accepts: any
 //! case, any whitespace between words, and `1`, `0`, `5` for `L`, `O`, `S`.
-//! It also reads `YOU`, the last short word of the dictionary, which
-//! `rippled` 3.4.1 cannot: its dictionary search stops one word short
-//! (`RFC1751::etob`), so about one key in 170 that `wallet_propose` writes
-//! does not read back there. `wallet_propose` then takes the words as a
-//! passphrase and returns a different seed without an error.
+//! It also reads `YOU`, the last short word of the dictionary. `rippled`
+//! before 3.5.0 could not: its dictionary search stopped one word short
+//! (`RFC1751::etob`), so about one key in 170 that `wallet_propose` wrote
+//! did not read back there, and it took the words as a passphrase and
+//! returned a different seed without an error. `rippled` 3.5.0 reads them
+//! as written, as this crate does.
 
 use super::wordlists::RFC1751_WORDS;
 use crate::CoreError;

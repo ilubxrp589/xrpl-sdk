@@ -1,4 +1,4 @@
-// @generated from rippled 3.4.1's server_definitions (LEDGER_ENTRY_FORMATS) by
+// @generated from rippled 3.5.0's server_definitions (LEDGER_ENTRY_FORMATS) by
 // crates/xrpl-core/scripts/gen_ledger_objects.py: one struct per ledger entry type, its fields as
 // rippled lists them, and each type's ledger entry flags (LEDGER_ENTRY_FLAGS) as a flags type.
 // Regenerate: python3 gen_ledger_objects.py <server_definitions.json> <this file>
@@ -970,6 +970,12 @@ pub struct Escrow {
         skip_serializing_if = "Option::is_none"
     )]
     pub finish_after: Option<u32>,
+    /// `Bytecode`: bytes, hex. Optional.
+    #[serde(rename = "Bytecode", default, skip_serializing_if = "Option::is_none")]
+    pub bytecode: Option<String>,
+    /// Data, hex (`Data`: bytes, hex). Optional.
+    #[serde(rename = "Data", default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
     /// A tag the sender uses to tell its own payments apart (`SourceTag`: a number). Optional.
     #[serde(rename = "SourceTag", default, skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<u32>,
@@ -1086,6 +1092,19 @@ pub struct FeeSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub reserve_increment_drops: Option<Amount>,
+    /// `GasLimit`: a number. Optional.
+    #[serde(rename = "GasLimit", default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<u32>,
+    /// `BytecodeSizeLimit`: a number. Optional.
+    #[serde(
+        rename = "BytecodeSizeLimit",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bytecode_size_limit: Option<u32>,
+    /// `GasPrice`: a number. Optional.
+    #[serde(rename = "GasPrice", default, skip_serializing_if = "Option::is_none")]
+    pub gas_price: Option<u32>,
     /// The last transaction that changed this entry (`PreviousTxnID`: 256 bits, hex). Optional.
     #[serde(
         rename = "PreviousTxnID",
@@ -1353,11 +1372,30 @@ pub struct Loan {
     pub loan_scale: Option<i32>,
 }
 
+flags_type!(
+    /// The flags of a [`LoanBroker`] entry (`Flags`).
+    ///
+    /// ```
+    /// use xrpl_core::flags::Flags;
+    /// use xrpl_core::types::ledger_object::LoanBrokerFlags;
+    ///
+    /// let flags = LoanBrokerFlags::LOAN_BROKER_PRIVATE;
+    /// assert!(flags.contains(LoanBrokerFlags::LOAN_BROKER_PRIVATE));
+    /// assert!(!LoanBrokerFlags::empty().contains(flags));
+    /// assert_eq!(u32::from(flags), 0x0001_0000);
+    /// ```
+    LoanBrokerFlags {
+        /// `lsfLoanBrokerPrivate`: A private loan broker (`tfLoanBrokerPrivate`): only members of its permissioned domain (`DomainID`) may borrow from it.
+        LOAN_BROKER_PRIVATE = 0x00010000,
+    }
+);
+
 /// `LoanBroker` ledger entry.
 ///
 /// ```
 /// use serde_json::json;
-/// use xrpl_core::types::ledger_object::LoanBroker;
+/// use xrpl_core::flags::Flags;
+/// use xrpl_core::types::ledger_object::{LoanBroker, LoanBrokerFlags};
 ///
 /// let entry: LoanBroker = serde_json::from_value(json!({
 ///     "LedgerEntryType": "LoanBroker",
@@ -1366,13 +1404,14 @@ pub struct Loan {
 ///     "Account": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
 ///     "Owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
 ///     "LoanSequence": 1,
-///     "Flags": 0, "PreviousTxnLgrSeq": 92436010, "OwnerNode": "0", "VaultNode": "0",
+///     "Flags": 65536, "PreviousTxnLgrSeq": 92436010, "OwnerNode": "0", "VaultNode": "0",
 ///     "PreviousTxnID": "ED3269BC0709DF99EBEE6B0320532389F655498356575A094ABB995A70431D99"
 /// }))?;
 /// assert_eq!(
 ///     entry.vault_id.to_string(),
 ///     "1C09AD34A51B4B01A2C6675E748087AC85DBDD9247AC2D42D8CF3CA9F7AE8B3B"
 /// );
+/// assert!(entry.flags.contains(LoanBrokerFlags::LOAN_BROKER_PRIVATE));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1383,7 +1422,7 @@ pub struct LoanBroker {
     pub index: Option<Hash256>,
     /// Flag bits (`Flags`: a number). Required.
     #[serde(rename = "Flags")]
-    pub flags: u32,
+    pub flags: LoanBrokerFlags,
     /// `Sponsor`: a classic address. Optional.
     #[serde(rename = "Sponsor", default, skip_serializing_if = "Option::is_none")]
     pub sponsor: Option<AccountId>,
@@ -1462,6 +1501,9 @@ pub struct LoanBroker {
         skip_serializing_if = "Option::is_none"
     )]
     pub cover_rate_liquidation: Option<u32>,
+    /// A permissioned domain's ID (`DomainID`: 256 bits, hex). Optional.
+    #[serde(rename = "DomainID", default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<Hash256>,
 }
 
 flags_type!(
@@ -1576,6 +1618,27 @@ pub struct MPToken {
         skip_serializing_if = "Option::is_none"
     )]
     pub auditor_encrypted_balance: Option<String>,
+    /// `IssuerKeyMirrorEpoch`: a number. Optional.
+    #[serde(
+        rename = "IssuerKeyMirrorEpoch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issuer_key_mirror_epoch: Option<u32>,
+    /// `AuditorKeyMirrorEpoch`: a number. Optional.
+    #[serde(
+        rename = "AuditorKeyMirrorEpoch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auditor_key_mirror_epoch: Option<u32>,
+    /// `IssuerMirrorEncryptionKey`: bytes, hex. Optional.
+    #[serde(
+        rename = "IssuerMirrorEncryptionKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issuer_mirror_encryption_key: Option<String>,
     /// `HolderEncryptionKey`: bytes, hex. Optional.
     #[serde(
         rename = "HolderEncryptionKey",
@@ -1583,6 +1646,13 @@ pub struct MPToken {
         skip_serializing_if = "Option::is_none"
     )]
     pub holder_encryption_key: Option<String>,
+    /// `RecoveryKey`: bytes, hex. Optional.
+    #[serde(
+        rename = "RecoveryKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recovery_key: Option<String>,
 }
 
 flags_type!(
@@ -1731,6 +1801,27 @@ pub struct MPTokenIssuance {
         skip_serializing_if = "Option::is_none"
     )]
     pub auditor_encryption_key: Option<String>,
+    /// `IssuerKeyEpoch`: a number. Optional.
+    #[serde(
+        rename = "IssuerKeyEpoch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issuer_key_epoch: Option<u32>,
+    /// `AuditorKeyEpoch`: a number. Optional.
+    #[serde(
+        rename = "AuditorKeyEpoch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auditor_key_epoch: Option<u32>,
+    /// `InitialIssuerEncryptionKey`: bytes, hex. Optional.
+    #[serde(
+        rename = "InitialIssuerEncryptionKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub initial_issuer_encryption_key: Option<String>,
     /// `ConfidentialOutstandingAmount`: a 64-bit number as rippled writes it (hex; base 10 for MPT amounts). Optional.
     #[serde(
         rename = "ConfidentialOutstandingAmount",
@@ -2628,6 +2719,64 @@ pub struct Ticket {
     pub previous_txn_lgr_seq: u32,
 }
 
+/// `TransactionProposal` ledger entry.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::types::ledger_object::TransactionProposal;
+///
+/// let entry: TransactionProposal = serde_json::from_value(json!({
+///     "LedgerEntryType": "TransactionProposal",
+///     "Owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "ProposedTransaction": {
+///         "TransactionType": "Payment",
+///         "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+///         "Destination": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
+///         "Amount": "1000000",
+///         "Fee": "12",
+///         "Sequence": 0,
+///         "TicketSequence": 7,
+///         "SigningPubKey": ""
+///     },
+///     "Expiration": 843322252,
+///     "Flags": 0, "PreviousTxnLgrSeq": 92436010, "OwnerNode": "0",
+///     "PreviousTxnID": "ED3269BC0709DF99EBEE6B0320532389F655498356575A094ABB995A70431D99"
+/// }))?;
+/// assert_eq!(entry.proposed_transaction["TicketSequence"], 7);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TransactionProposal {
+    /// The object's ID (rippled's `index`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Hash256>,
+    /// Flag bits (`Flags`: a number). Required.
+    #[serde(rename = "Flags")]
+    pub flags: u32,
+    /// `Sponsor`: a classic address. Optional.
+    #[serde(rename = "Sponsor", default, skip_serializing_if = "Option::is_none")]
+    pub sponsor: Option<AccountId>,
+    /// The last transaction that changed this entry (`PreviousTxnID`: 256 bits, hex). Required.
+    #[serde(rename = "PreviousTxnID")]
+    pub previous_txn_id: Hash256,
+    /// The ledger of the last transaction that changed this entry (`PreviousTxnLgrSeq`: a number). Required.
+    #[serde(rename = "PreviousTxnLgrSeq")]
+    pub previous_txn_lgr_seq: u32,
+    /// The account that owns the entry (`Owner`: a classic address). Required.
+    #[serde(rename = "Owner")]
+    pub owner: AccountId,
+    /// `ProposedTransaction`: an object. Required.
+    #[serde(rename = "ProposedTransaction")]
+    pub proposed_transaction: Value,
+    /// When it expires (ledger time: seconds since 2000-01-01) (`Expiration`: a number). Required.
+    #[serde(rename = "Expiration")]
+    pub expiration: u32,
+    /// Which page of the owner's directory lists this entry (`OwnerNode`: a 64-bit number as rippled writes it (hex; base 10 for MPT amounts)). Required.
+    #[serde(rename = "OwnerNode")]
+    pub owner_node: String,
+}
+
 flags_type!(
     /// The flags of a [`Vault`] entry (`Flags`).
     ///
@@ -2732,6 +2881,20 @@ pub struct Vault {
         skip_serializing_if = "Option::is_none"
     )]
     pub loss_unrealized: Option<String>,
+    /// `YieldUnrealized`: a decimal number, as a string. Optional.
+    #[serde(
+        rename = "YieldUnrealized",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub yield_unrealized: Option<String>,
+    /// `AssetsDeployed`: a decimal number, as a string. Optional.
+    #[serde(
+        rename = "AssetsDeployed",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub assets_deployed: Option<String>,
     /// `ShareMPTID`: 192 bits, hex. Required.
     #[serde(rename = "ShareMPTID")]
     pub share_mpt_id: Hash192,
@@ -2887,12 +3050,12 @@ pub struct XChainOwnedCreateAccountClaimID {
     pub previous_txn_lgr_seq: u32,
 }
 
-/// Every ledger entry type rippled 3.4.1 defines, by `LedgerEntryType`.
+/// Every ledger entry type rippled 3.5.0 defines, by `LedgerEntryType`.
 ///
 /// ```
 /// use xrpl_core::types::ledger_object::NAMES;
 ///
-/// assert_eq!(NAMES.len(), 31);
+/// assert_eq!(NAMES.len(), 32);
 /// assert!(NAMES.contains(&"AccountRoot"));
 /// ```
 pub const NAMES: &[&str] = &[
@@ -2924,6 +3087,7 @@ pub const NAMES: &[&str] = &[
     "SignerList",
     "Sponsorship",
     "Ticket",
+    "TransactionProposal",
     "Vault",
     "XChainOwnedClaimID",
     "XChainOwnedCreateAccountClaimID",
@@ -2960,6 +3124,7 @@ macro_rules! each_entry_type {
             SignerList,
             Sponsorship,
             Ticket,
+            TransactionProposal,
             Vault,
             XChainOwnedClaimID,
             XChainOwnedCreateAccountClaimID

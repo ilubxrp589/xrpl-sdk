@@ -184,7 +184,7 @@ fn encode_fields(
 ///
 /// # Errors
 ///
-/// [`CoreError::UnknownField`] for a name `rippled` 3.4.1 does not define
+/// [`CoreError::UnknownField`] for a name `rippled` 3.5.0 does not define
 /// (keys `rippled` adds to its responses, such as `hash` or `meta`, are
 /// skipped), and a codec error for any value `rippled` would refuse: an
 /// integer out of its field's range, a malformed amount, and so on.

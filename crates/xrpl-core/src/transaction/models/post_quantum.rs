@@ -1,5 +1,5 @@
 //! The post-quantum transactions of XRPLF's `xrpld` branches, typed. They
-//! are not in `rippled` 3.4.1's definitions, which `formats.rs` is generated
+//! are not in `rippled` 3.5.0's definitions, which `formats.rs` is generated
 //! from, so they are written here by hand, in the same style:
 //!
 //! - [`PQKeySet`]: publish a post-quantum public key in the ledger, or delete

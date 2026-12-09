@@ -1,6 +1,6 @@
 //! Typed ledger entries, as rippled's JSON spells them (`ledger_entry`,
 //! `account_objects`, `ledger_data`). One struct per `LedgerEntryType`:
-//! the 31 of rippled 3.4.1, generated from its `LEDGER_ENTRY_FORMATS` (see
+//! the 32 of rippled 3.5.0, generated from its `LEDGER_ENTRY_FORMATS` (see
 //! `formats.rs`), and the three of XRPLF's post-quantum branches
 //! ([`PQPublicKey`], [`PublishedKey`], [`Manifest`];
 //! [`POST_QUANTUM_NAMES`]).
@@ -174,7 +174,7 @@ macro_rules! ledger_object_enum {
     };
 }
 // `ledger_object_enum` over rippled's types and the post-quantum ones, which
-// `formats.rs` (generated from rippled 3.4.1) does not list.
+// `formats.rs` (generated from rippled 3.5.0) does not list.
 macro_rules! with_post_quantum_entries {
     ($($name:ident),*) => {
         ledger_object_enum!($($name,)* Manifest, PQPublicKey, PublishedKey);

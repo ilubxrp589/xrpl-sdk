@@ -2,7 +2,7 @@
 //! [`PQPublicKey`] (`xrplf/quantum` and AlphaNet), [`PublishedKey`] (the
 //! same entry under `xrplf/uov`'s names) and [`Manifest`] (the
 //! `OnChainManifests` amendment, in every layout). They are not in `rippled`
-//! 3.4.1's definitions, which `formats.rs` is generated from, so they are
+//! 3.5.0's definitions, which `formats.rs` is generated from, so they are
 //! written here by hand, in the same style. Like every entry they read from
 //! `xrpld`'s JSON (`ledger_entry`, `account_objects`, `ledger_data`) by
 //! name, so one struct serves every numbering that uses its names.

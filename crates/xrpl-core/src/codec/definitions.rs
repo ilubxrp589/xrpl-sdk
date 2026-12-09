@@ -21,7 +21,7 @@
 //! A [`Definitions`] holds one numbering. Three are bundled:
 //!
 //! - [`Definitions::develop`], the default and what the SDK always spoke:
-//!   `rippled` 3.4.1's `server_definitions` with the post-quantum items of
+//!   `rippled` 3.5.0's `server_definitions` with the post-quantum items of
 //!   XRPLF's `xrplf/quantum` at `683bd971f0` (ML-DSA-44 `PQKeySet`, on-chain
 //!   manifests). Mainnet, Testnet and Devnet use these numbers for every item
 //!   they have.
@@ -124,7 +124,7 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
     "LockedAmount",
 ];
 
-/// rippled 3.4.1's `server_definitions` result, as embedded in this crate,
+/// rippled 3.5.0's `server_definitions` result, as embedded in this crate,
 /// with the post-quantum protocol of XRPLF's `xrplf/quantum` branch at
 /// `683bd971f0` added to it:
 ///
@@ -141,11 +141,14 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
 ///   `terINSUF_RESERVE` (−81) and `terNO_PQ_KEY` (−80) (`TER.h`).
 ///
 /// Those entries were copied from the `server_definitions` answer of an
-/// `xrpld` built from that commit. Nothing else of that branch was added
-/// (its develop-only types, such as `TransactionProposalCreate`, are not
-/// here). The additions change no existing code, field or bytes: a network
-/// without the new transactions never sends them. These are
-/// [`Definitions::develop`].
+/// `xrpld` built from that commit. Nothing else of that branch was added.
+/// None of them takes a number 3.5.0 uses (3.5.0's new items stop below
+/// them: `ProposalID` Hash256 42, Blobs 47-50, `ProposedTransaction`
+/// STObject 39), and `xrplf/quantum` at `ab285170bf`, which merged the
+/// 3.5.0 release, answers the same number for every item here (its
+/// `server_definitions`, 2026-12-09). The additions change no existing
+/// code, field or bytes: a network without the new transactions never sends
+/// them. These are [`Definitions::develop`].
 ///
 /// ```
 /// use xrpl_core::codec::definitions::DEFINITIONS_JSON;
@@ -1390,7 +1393,7 @@ pub(crate) fn permission_value_code_with(defs: &Definitions, name: &str) -> Resu
     )))
 }
 
-/// The code of a transaction result (engine result), as `rippled` 3.4.1
+/// The code of a transaction result (engine result), as `rippled` 3.5.0
 /// defines it (the develop definitions; [`Definitions::transaction_result_code`]
 /// for others): `tesSUCCESS` is 0, the `tec` codes (failed, in a ledger, fee
 /// charged) run from 100, and the others (never in a ledger) are negative.
@@ -1413,7 +1416,7 @@ pub fn transaction_result_code(name: &str) -> Result<i32, CoreError> {
 }
 
 /// The name of a transaction result code (`0` is `tesSUCCESS`), if `rippled`
-/// 3.4.1 defines one (the develop definitions;
+/// 3.5.0 defines one (the develop definitions;
 /// [`Definitions::transaction_result_name`] for others).
 ///
 /// ```

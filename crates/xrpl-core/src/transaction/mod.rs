@@ -1,6 +1,6 @@
 //! Transactions:
 //!
-//! - [`models`]: a typed struct for each of `rippled` 3.4.1's 82 transaction
+//! - [`models`]: a typed struct for each of `rippled` 3.5.0's 86 transaction
 //!   types, generated from its own definitions, with every field and flag,
 //!   `new` for the required fields and `with_…` for the rest, and
 //!   [`models::TxModel::validate`] for `rippled`'s checks that need no ledger.

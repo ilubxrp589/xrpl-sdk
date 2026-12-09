@@ -95,14 +95,90 @@ pub fn sign(private_key: &[u8], message: &[u8]) -> Result<Vec<u8>, CoreError> {
     Ok(signing_key.sign(message).to_bytes().to_vec())
 }
 
+/// The two `y` coordinates of the four points of order 8, little-endian (as
+/// a key encodes them).
+const ORDER_8_Y: [[u8; 32]; 2] = [
+    [
+        0x26, 0xE8, 0x95, 0x8F, 0xC2, 0xB2, 0x27, 0xB0, 0x45, 0xC3, 0xF4, 0x89, 0xF2, 0xEF, 0x98,
+        0xF0, 0xD5, 0xDF, 0xAC, 0x05, 0xD3, 0xC6, 0x33, 0x39, 0xB1, 0x38, 0x02, 0x88, 0x6D, 0x53,
+        0xFC, 0x05,
+    ],
+    [
+        0xC7, 0x17, 0x6A, 0x70, 0x3D, 0x4D, 0xD8, 0x4F, 0xBA, 0x3C, 0x0B, 0x76, 0x0D, 0x10, 0x67,
+        0x0F, 0x2A, 0x20, 0x53, 0xFA, 0x2C, 0x39, 0xCC, 0xC6, 0x4E, 0xC7, 0xFD, 0x77, 0x92, 0xAC,
+        0x03, 0x7A,
+    ],
+];
+
+/// Whether `public_key` is a weak Ed25519 key, as `rippled` 3.5.0's
+/// `isWeakEd25519Key` decides: one of the ten encodings of a small-order
+/// point with a reduced `y` (`kEd25519SmallOrderPoints`), or any encoding
+/// whose `y` is not reduced (`y ≥ 2^255 − 19`). Once the `fixCleanup3_5_0`
+/// amendment is enabled, `rippled` refuses a transaction signed, or
+/// multi-signed, with such a key (`temBAD_SIGNATURE`). `public_key` is 33
+/// bytes (0xED + point) or the raw 32-byte point; anything else, a
+/// secp256k1 key included, is not a weak Ed25519 key. Keys derived from a
+/// seed are never weak.
+///
+/// ```
+/// use xrpl_core::crypto::{ed25519, Keypair, Seed};
+///
+/// let keys = Keypair::from_seed(&Seed::from_base58("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?)?;
+/// assert!(!ed25519::is_weak_public_key(keys.public_key()));
+/// // The identity point (y = 1), and a y that is not reduced (2^255 − 1).
+/// let mut identity = [0u8; 33];
+/// identity[0] = 0xED;
+/// identity[1] = 1;
+/// assert!(ed25519::is_weak_public_key(&identity));
+/// let mut unreduced = [0xFFu8; 33];
+/// unreduced[0] = 0xED;
+/// unreduced[32] = 0x7F;
+/// assert!(ed25519::is_weak_public_key(&unreduced));
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[must_use]
+pub fn is_weak_public_key(public_key: &[u8]) -> bool {
+    // By length first: a raw 32-byte point may itself start with 0xED.
+    let raw = match public_key.len() {
+        33 if public_key.first() == Some(&0xED) => public_key.get(1..),
+        32 => Some(public_key),
+        _ => None,
+    };
+    let Some(point) = raw.and_then(|r| <&[u8; 32]>::try_from(r).ok()) else {
+        return false;
+    };
+    // y without the sign bit of x.
+    let mut y = *point;
+    if let Some(last) = y.last_mut() {
+        *last &= 0x7F;
+    }
+    // y ≥ p = 2^255 − 19: little-endian ED FF … FF 7F, or above.
+    let (low, rest) = y.split_at(1);
+    let (middle, top) = rest.split_at(30);
+    if top == [0x7F] && middle.iter().all(|b| *b == 0xFF) && low.first().is_some_and(|b| *b >= 0xED)
+    {
+        return true;
+    }
+    // The small-order points with a reduced y: y = 1 (the identity),
+    // y = p − 1 (order 2), y = 0 (order 4), and the order-8 ones; with
+    // either sign bit (for x = 0 the set bit is a second spelling).
+    let mut minus_one = [0xFF; 32];
+    minus_one[0] = 0xEC;
+    minus_one[31] = 0x7F;
+    let mut one = [0; 32];
+    one[0] = 1;
+    [one, minus_one, [0; 32], ORDER_8_Y[0], ORDER_8_Y[1]].contains(&y)
+}
+
 /// Verify an Ed25519 signature over `message`. `public_key` is 33 bytes
 /// (0xED + point, as on the ledger) or the raw 32-byte point. A malformed
 /// key is an error; a signature that is not 64 bytes, or does not match,
-/// is `Ok(false)`.
+/// or a weak key ([`is_weak_public_key`]) is `Ok(false)`.
 ///
 /// Verification is strict (`verify_strict`: no small-order keys or `R`),
-/// which can refuse a signature `rippled` would take from such a key, never
-/// the other way round.
+/// which can refuse a signature `rippled` would take, never the other way
+/// round. Weak keys are refused as `rippled` 3.5.0 refuses them once
+/// `fixCleanup3_5_0` is enabled.
 ///
 /// ```
 /// use xrpl_core::crypto::{ed25519, Keypair, Seed};
@@ -138,6 +214,9 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<boo
             expected: 33,
             got: public_key.len(),
         })?;
+    if is_weak_public_key(&key_bytes) {
+        return Ok(false);
+    }
     let verifying_key = VerifyingKey::from_bytes(&key_bytes)
         .map_err(|e| CoreError::SigningFailed(e.to_string()))?;
     let Ok(sig_bytes) = <[u8; 64]>::try_from(signature) else {
@@ -151,6 +230,62 @@ pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    // rippled 3.5.0 include/xrpl/protocol/PublicKey.h kEd25519SmallOrderPoints.
+    const RIPPLED_WEAK: [&str; 10] = [
+        "ED0100000000000000000000000000000000000000000000000000000000000000",
+        "ED0100000000000000000000000000000000000000000000000000000000000080",
+        "EDECFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7F",
+        "EDECFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "ED0000000000000000000000000000000000000000000000000000000000000000",
+        "ED0000000000000000000000000000000000000000000000000000000000000080",
+        "ED26E8958FC2B227B045C3F489F2EF98F0D5DFAC05D3C63339B13802886D53FC05",
+        "EDC7176A703D4DD84FBA3C0B760D10670F2A2053FA2C39CCC64EC7FD7792AC037A",
+        "ED26E8958FC2B227B045C3F489F2EF98F0D5DFAC05D3C63339B13802886D53FC85",
+        "EDC7176A703D4DD84FBA3C0B760D10670F2A2053FA2C39CCC64EC7FD7792AC03FA",
+    ];
+
+    #[test]
+    fn weak_keys_are_rippleds() {
+        for key in RIPPLED_WEAK {
+            let key = hex::decode(key).unwrap();
+            assert!(is_weak_public_key(&key), "{}", hex::encode(&key));
+            assert!(is_weak_public_key(&key[1..]), "raw {}", hex::encode(&key));
+            assert!(!verify(&key, b"m", &[0u8; 64]).unwrap_or(false));
+        }
+        // y from p (ED FF..FF 7F) up to 2^255 - 1, with either sign bit: all weak.
+        for low in 0xEDu8..=0xFF {
+            for sign in [0x7F, 0xFF] {
+                let mut key = [0xFFu8; 33];
+                key[0] = 0xED;
+                key[1] = low;
+                key[32] = sign;
+                assert!(is_weak_public_key(&key), "{}", hex::encode(key));
+            }
+        }
+        // A raw 32-byte y = p starts with 0xED itself.
+        let mut raw_p = [0xFFu8; 32];
+        raw_p[0] = 0xED;
+        raw_p[31] = 0x7F;
+        assert!(is_weak_public_key(&raw_p));
+        let mut prefixed = [0xED; 33];
+        prefixed[1..].copy_from_slice(&raw_p);
+        assert!(is_weak_public_key(&prefixed));
+        // p - 1 is y = -1 (order 2, listed); p - 2 is an ordinary y.
+        let mut below = [0xFFu8; 33];
+        below[0] = 0xED;
+        below[1] = 0xEB;
+        below[32] = 0x7F;
+        assert!(!is_weak_public_key(&below));
+        // Derived keys, wrong lengths and secp256k1 keys are not weak.
+        let (_, public_key) = derive_keypair(&[7u8; 16]).unwrap();
+        assert!(!is_weak_public_key(&public_key));
+        assert!(!is_weak_public_key(&[0xED; 34]));
+        assert!(!is_weak_public_key(&[]));
+        let mut secp = hex::decode(RIPPLED_WEAK[0]).unwrap();
+        secp[0] = 0x02;
+        assert!(!is_weak_public_key(&secp));
+    }
 
     #[test]
     fn ed25519_derive_and_sign_verify() {

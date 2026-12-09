@@ -679,6 +679,13 @@ pub struct AccountCurrenciesResult {
     /// Whether the data is from a validated ledger (final).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<bool>,
+    /// The `limit` the server used (`rippled` 3.5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Where the next page starts (`rippled` 3.5.0): pass it back in the
+    /// request; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Value>,
 }
 
 /// [`account_channels`](https://xrpl.org/docs/references/http-websocket-apis/public-api-methods/account-methods/account_channels):
@@ -886,4 +893,11 @@ pub struct NoRippleCheckResult {
     /// Whether the data is from a validated ledger (final).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<bool>,
+    /// The `limit` the server used (`rippled` 3.5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Where the next page starts (`rippled` 3.5.0): pass it back in the
+    /// request; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Value>,
 }

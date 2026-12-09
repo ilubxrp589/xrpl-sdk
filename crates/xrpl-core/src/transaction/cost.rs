@@ -1,16 +1,24 @@
 //! What `rippled` charges for a transaction: its base cost, as `rippled`
-//! 3.4.1's `calculateBaseFee` computes it, before load and open-ledger
+//! 3.5.0's `calculateBaseFee` computes it, before load and open-ledger
 //! escalation scale it.
 //!
 //! | Transaction | Base cost |
 //! |---|---|
 //! | Most | one base fee, plus one per multi-signer (`Signers`) and per signer of a multi-signed `SponsorSignature` |
 //! | `AccountDelete`, `AMMCreate`, `LedgerStateFix` | one owner reserve (signers add nothing) |
+//! | `EscrowCreate` with a `Bytecode` of *n* bytes | as most, plus 9 base fees and 5 × *n* drops |
 //! | `EscrowFinish` with a `Fulfillment` of *n* bytes | as most, plus 32 + *n* / 16 base fees |
-//! | `ConfidentialMPTConvert`, `…ConvertBack`, `…Send`, `…Clawback`, `…MergeInbox` | as most, plus 9 base fees |
+//! | `EscrowFinish` with `Gas` | as most, plus the `Gas` allowance at the ledger's gas price, rounded up to a whole drop |
+//! | `ConfidentialMPTConvert`, `…ConvertBack`, `…Send`, `…Clawback`, `…MergeInbox`, `…HolderKeyUpdate`, `…MirrorUpdate` | as most, plus 9 base fees |
 //! | `LoanSet` | as most, plus one base fee per signature in `CounterpartySignature` |
 //! | `Batch` | two base fees, one per outer multi-signer, each inner transaction's own cost, one per `BatchSigners` signature |
 //! | `PQKeySet` that publishes a key (`xrplf/quantum`) | as most, plus ⌊base fee × the bytes of its `PQPublicKey` / 10⌋ **drops**: not a whole number of base fees, so [`transaction_cost`] leaves it out and [`transaction_fee_drops`] adds it |
+//!
+//! `Bytecode` and `Gas` belong to the `SmartEscrow` amendment, which
+//! `rippled` 3.5.0 knows but does not support (it cannot be enabled with
+//! 3.5.0). The gas price is the ledger's `FeeSettings.GasPrice`, in
+//! millionths of a drop per unit of gas; servers report it as
+//! `validated_ledger.gas_price` once `SmartEscrow` is enabled.
 //!
 //! Two costs depend on the ledger and are not computed here:
 //! `SetRegularKey` signed with the master key is free once (until the
@@ -27,35 +35,96 @@ use crate::codec::definitions::Profile;
 use crate::CoreError;
 use serde_json::Value;
 
-/// A transaction's base cost: so many base fees and so many owner reserves.
+/// A transaction's base cost: so many base fees, owner reserves and drops,
+/// and so much gas.
 ///
 /// ```
 /// use xrpl_core::transaction::cost::{transaction_cost, TransactionCost};
 ///
 /// let delete = serde_json::json!({"TransactionType": "AccountDelete", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"});
 /// let cost = transaction_cost(&delete, 0)?;
-/// assert_eq!(cost, TransactionCost { base_fees: 0, owner_reserves: 1 });
+/// assert_eq!(cost, TransactionCost::new(0, 1));
 /// // At 10 drops per base fee and 200,000 per owner reserve:
 /// assert_eq!(cost.drops(10, 200_000), 200_000);
 /// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct TransactionCost {
     /// Base fees (`FeeSettings.BaseFeeDrops`; the reference transaction costs one).
     pub base_fees: u64,
     /// Owner reserves (`FeeSettings.ReserveIncrementDrops`).
     pub owner_reserves: u64,
+    /// Drops on top: 5 per byte of an `EscrowCreate`'s `Bytecode`.
+    pub extra_drops: u64,
+    /// Units of gas (an `EscrowFinish`'s `Gas` allowance), charged at the
+    /// ledger's gas price: see [`Self::gas_drops`].
+    pub gas: u64,
+    /// How many transactions carry that gas: `rippled` rounds each one's
+    /// charge up to a whole drop.
+    gas_charges: u64,
 }
 
 impl TransactionCost {
-    /// The cost in drops, at `base_fee` drops per base fee and
-    /// `owner_reserve` drops per owner reserve. Saturates instead of
-    /// overflowing.
+    /// A cost of `base_fees` base fees and `owner_reserves` owner reserves,
+    /// with no drops or gas on top.
     ///
     /// ```
     /// use xrpl_core::transaction::cost::TransactionCost;
     ///
-    /// let delete = TransactionCost { base_fees: 0, owner_reserves: 1 };
+    /// let cost = TransactionCost::new(1, 0);
+    /// assert_eq!((cost.base_fees, cost.owner_reserves, cost.extra_drops, cost.gas), (1, 0, 0, 0));
+    /// ```
+    #[must_use]
+    pub const fn new(base_fees: u64, owner_reserves: u64) -> Self {
+        Self {
+            base_fees,
+            owner_reserves,
+            extra_drops: 0,
+            gas: 0,
+            gas_charges: 0,
+        }
+    }
+
+    /// With `extra_drops` drops on top.
+    ///
+    /// ```
+    /// use xrpl_core::transaction::cost::TransactionCost;
+    ///
+    /// // An EscrowCreate with 1,000 bytes of Bytecode: 10 base fees and 5,000 drops.
+    /// let cost = TransactionCost::new(10, 0).with_extra_drops(5_000);
+    /// assert_eq!(cost.drops(10, 200_000), 5_100);
+    /// ```
+    #[must_use]
+    pub const fn with_extra_drops(mut self, extra_drops: u64) -> Self {
+        self.extra_drops = extra_drops;
+        self
+    }
+
+    /// With `gas` units of gas, charged as one transaction's allowance.
+    ///
+    /// ```
+    /// use xrpl_core::transaction::cost::TransactionCost;
+    ///
+    /// let cost = TransactionCost::new(1, 0).with_gas(1_000);
+    /// assert_eq!(cost.gas_drops(1_500), 2); // 1,000 × 1,500 millionths = 1.5 drops, rounded up
+    /// ```
+    #[must_use]
+    pub const fn with_gas(mut self, gas: u64) -> Self {
+        self.gas = gas;
+        self.gas_charges = if gas == 0 { 0 } else { 1 };
+        self
+    }
+
+    /// The cost in drops, at `base_fee` drops per base fee and
+    /// `owner_reserve` drops per owner reserve, plus [`Self::extra_drops`].
+    /// Gas is not included: add [`Self::gas_drops`] when [`Self::gas`] is
+    /// not 0. Saturates instead of overflowing.
+    ///
+    /// ```
+    /// use xrpl_core::transaction::cost::TransactionCost;
+    ///
+    /// let delete = TransactionCost::new(0, 1);
     /// assert_eq!(delete.drops(10, 200_000), 200_000);
     /// ```
     #[must_use]
@@ -63,6 +132,29 @@ impl TransactionCost {
         self.base_fees
             .saturating_mul(base_fee)
             .saturating_add(self.owner_reserves.saturating_mul(owner_reserve))
+            .saturating_add(self.extra_drops)
+    }
+
+    /// What the gas costs in drops at `gas_price` (the ledger's
+    /// `FeeSettings.GasPrice`: millionths of a drop per unit of gas),
+    /// rounded up to a whole drop as `rippled` rounds it. Exact for one
+    /// transaction; for a `Batch` whose inner transactions carry gas,
+    /// `rippled` rounds each one up separately, and this is at most one
+    /// drop per such inner transaction (after the first) more.
+    ///
+    /// ```
+    /// use xrpl_core::transaction::cost::TransactionCost;
+    ///
+    /// let cost = TransactionCost::new(1, 0).with_gas(2_000_000);
+    /// assert_eq!(cost.gas_drops(10), 20);
+    /// assert_eq!(TransactionCost::new(1, 0).gas_drops(10), 0);
+    /// ```
+    #[must_use]
+    pub fn gas_drops(&self, gas_price: u64) -> u64 {
+        let drops = (u128::from(self.gas) * u128::from(gas_price)).div_ceil(1_000_000);
+        u64::try_from(drops)
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.gas_charges.saturating_sub(1))
     }
 }
 
@@ -71,15 +163,17 @@ const OWNER_RESERVE_TYPES: [&str; 3] = ["AccountDelete", "AMMCreate", "LedgerSta
 
 /// The Confidential MPT types, which cost 9 base fees more
 /// (`kConfidentialFeeMultiplier`).
-const CONFIDENTIAL_TYPES: [&str; 5] = [
+const CONFIDENTIAL_TYPES: [&str; 7] = [
     "ConfidentialMPTConvert",
     "ConfidentialMPTConvertBack",
     "ConfidentialMPTSend",
     "ConfidentialMPTClawback",
     "ConfidentialMPTMergeInbox",
+    "ConfidentialMPTHolderKeyUpdate",
+    "ConfidentialMPTMirrorUpdate",
 ];
 
-/// The base cost of `tx` (JSON) as `rippled` 3.4.1 computes it, for the
+/// The base cost of `tx` (JSON) as `rippled` 3.5.0 computes it, for the
 /// transaction as it will be submitted. The multi-signers are counted from
 /// its `Signers`; when they are not on it yet, pass how many there will be
 /// as `signers` (0 for a single-signed transaction). The larger count is
@@ -90,19 +184,20 @@ const CONFIDENTIAL_TYPES: [&str; 5] = [
 /// use xrpl_core::transaction::cost::{transaction_cost, TransactionCost};
 ///
 /// let payment = json!({"TransactionType": "Payment", "Account": "rA"});
-/// assert_eq!(transaction_cost(&payment, 0)?, TransactionCost { base_fees: 1, owner_reserves: 0 });
+/// assert_eq!(transaction_cost(&payment, 0)?, TransactionCost::new(1, 0));
 /// assert_eq!(transaction_cost(&payment, 3)?.base_fees, 4);
 ///
 /// let delete = json!({"TransactionType": "AccountDelete", "Account": "rA"});
-/// assert_eq!(transaction_cost(&delete, 3)?, TransactionCost { base_fees: 0, owner_reserves: 1 });
+/// assert_eq!(transaction_cost(&delete, 3)?, TransactionCost::new(0, 1));
 /// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
 ///
 /// # Errors
 ///
 /// [`CoreError::ValidationError`] if `tx` has no `TransactionType`, or a
-/// `Batch` has no `RawTransactions`; [`CoreError::InvalidHex`] for a
-/// `Fulfillment` that is not hex.
+/// `Batch` has no `RawTransactions`, or `Gas` is not a whole number;
+/// [`CoreError::InvalidHex`] for a `Fulfillment` or `Bytecode` that is not
+/// hex.
 pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, CoreError> {
     let invalid = |m: &str| CoreError::ValidationError(m.to_string());
     let kind = tx
@@ -110,10 +205,7 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("the transaction has no TransactionType"))?;
     if OWNER_RESERVE_TYPES.contains(&kind) {
-        return Ok(TransactionCost {
-            base_fees: 0,
-            owner_reserves: 1,
-        });
+        return Ok(TransactionCost::new(0, 1));
     }
     let own_signers = count(
         tx.get("Signers")
@@ -127,25 +219,30 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
             .map_or(0, Vec::len),
     );
     // Transactor::calculateBaseFee: one, plus one per signer and sponsor signer.
-    let mut cost = TransactionCost {
-        base_fees: 1u64
-            .saturating_add(own_signers.max(count(signers)))
+    let mut cost = TransactionCost::new(
+        1u64.saturating_add(own_signers.max(count(signers)))
             .saturating_add(sponsor_signers),
-        owner_reserves: 0,
-    };
+        0,
+    );
     let add =
         |cost: &mut TransactionCost, n: u64| cost.base_fees = cost.base_fees.saturating_add(n);
     match kind {
+        "EscrowCreate" => {
+            // EscrowCreate::calculateBaseFee: ten base fees in all, and 5 drops a byte.
+            if let Some(bytes) = hex_len(tx, "Bytecode")? {
+                add(&mut cost, 9);
+                cost.extra_drops = cost.extra_drops.saturating_add(bytes.saturating_mul(5));
+            }
+        }
         "EscrowFinish" => {
-            if let Some(fulfillment) = tx.get("Fulfillment").and_then(Value::as_str) {
-                if fulfillment.len() % 2 != 0 || !fulfillment.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(CoreError::InvalidHex(
-                        "Fulfillment is not an even number of hex digits".to_string(),
-                    ));
-                }
-                let bytes = count(fulfillment.len() / 2);
+            if let Some(bytes) = hex_len(tx, "Fulfillment")? {
                 add(&mut cost, 32u64.saturating_add(bytes / 16));
+            }
+            if let Some(gas) = tx.get("Gas") {
+                // As the encoder (and rippled) reads a UInt32: a number or a decimal string.
+                let gas = crate::codec::encode::read_uint32(gas)
+                    .ok_or_else(|| invalid("Gas is a whole number of at most 32 bits"))?;
+                cost = cost.with_gas(u64::from(gas));
             }
         }
         k if CONFIDENTIAL_TYPES.contains(&k) => add(&mut cost, 9),
@@ -173,6 +270,9 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
                 cost.owner_reserves = cost
                     .owner_reserves
                     .saturating_add(inner_cost.owner_reserves);
+                cost.extra_drops = cost.extra_drops.saturating_add(inner_cost.extra_drops);
+                cost.gas = cost.gas.saturating_add(inner_cost.gas);
+                cost.gas_charges = cost.gas_charges.saturating_add(inner_cost.gas_charges);
             }
             for signer in tx
                 .get("BatchSigners")
@@ -281,6 +381,19 @@ fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+/// The length in bytes of hex field `name`, if `tx` has it.
+fn hex_len(tx: &Value, name: &str) -> Result<Option<u64>, CoreError> {
+    let Some(hex) = tx.get(name).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidHex(format!(
+            "{name} is not an even number of hex digits"
+        )));
+    }
+    Ok(Some(count(hex.len() / 2)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -293,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rules_of_rippled_3_4_1() {
+    fn the_rules_of_rippled_3_5_0() {
         assert_eq!(cost(json!({"TransactionType": "Payment"})), (1, 0));
         assert_eq!(
             cost(json!({"TransactionType": "Payment", "Signers": [{}, {}, {}]})),
@@ -322,10 +435,41 @@ mod tests {
             0
         )
         .is_err());
+        for kind in CONFIDENTIAL_TYPES {
+            assert_eq!(cost(json!({"TransactionType": kind})), (10, 0), "{kind}");
+        }
+        // 3.5.0's SmartEscrow: 1,000 bytes of Bytecode = 10 base fees and 5,000 drops.
+        let create = json!({"TransactionType": "EscrowCreate", "Bytecode": "00".repeat(1000)});
+        let c = transaction_cost(&create, 0).unwrap();
         assert_eq!(
-            cost(json!({"TransactionType": "ConfidentialMPTSend"})),
-            (10, 0)
+            (c.base_fees, c.extra_drops, c.drops(10, 0)),
+            (10, 5_000, 5_100)
         );
+        assert_eq!(cost(json!({"TransactionType": "EscrowCreate"})), (1, 0));
+        assert!(transaction_cost(
+            &json!({"TransactionType": "EscrowCreate", "Bytecode": "0"}),
+            0
+        )
+        .is_err());
+        // Gas: allowance × price / 1,000,000, rounded up (EscrowFinish::calculateBaseFee).
+        let finish = json!({"TransactionType": "EscrowFinish", "Gas": 1_000_001});
+        let c = transaction_cost(&finish, 0).unwrap();
+        assert_eq!(
+            (c.base_fees, c.gas, c.gas_drops(1), c.gas_drops(0)),
+            (1, 1_000_001, 2, 0)
+        );
+        assert_eq!(c.drops(10, 0), 10, "drops() leaves the gas out");
+        let as_text = json!({"TransactionType": "EscrowFinish", "Gas": "1000001"});
+        assert_eq!(transaction_cost(&as_text, 0).unwrap().gas, 1_000_001);
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!("ten"),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let tx = json!({"TransactionType": "EscrowFinish", "Gas": bad});
+            assert!(transaction_cost(&tx, 0).is_err(), "{tx}");
+        }
         assert_eq!(
             cost(
                 json!({"TransactionType": "LoanSet", "CounterpartySignature": {"Signers": [{}, {}]}})
@@ -389,12 +533,31 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_adds_up_its_inner_drops_and_gas() {
+        let batch = json!({
+            "TransactionType": "Batch",
+            "RawTransactions": [
+                {"RawTransaction": {"TransactionType": "EscrowCreate", "Bytecode": "00".repeat(10)}},
+                {"RawTransaction": {"TransactionType": "EscrowFinish", "Gas": 500_000}},
+                {"RawTransaction": {"TransactionType": "EscrowFinish", "Gas": 500_000}},
+            ],
+        });
+        let c = transaction_cost(&batch, 0).unwrap();
+        // 2 + EscrowCreate 10 + two EscrowFinish 1 each; 50 drops of bytecode.
+        assert_eq!((c.base_fees, c.extra_drops, c.gas), (14, 50, 1_000_000));
+        // rippled: ceil(0.5 × 3) + ceil(0.5 × 3) = 2 + 2 = 4 drops; the bound is ceil(3) + 1.
+        assert_eq!(c.gas_drops(3), 4);
+        // At 2 millionths: 1 + 1 = 2 drops, and the bound is 2 + 1.
+        assert_eq!(c.gas_drops(2), 3);
+    }
+
+    #[test]
     fn drops() {
-        let c = TransactionCost {
-            base_fees: 3,
-            owner_reserves: 1,
-        };
+        let c = TransactionCost::new(3, 1);
         assert_eq!(c.drops(10, 200_000), 200_030);
         assert_eq!(c.drops(u64::MAX, 1), u64::MAX);
+        assert_eq!(c.with_extra_drops(7).drops(10, 200_000), 200_037);
+        let gas = TransactionCost::new(0, 0).with_gas(u64::MAX);
+        assert_eq!(gas.gas_drops(u64::MAX), u64::MAX);
     }
 }
