@@ -253,17 +253,14 @@ fn manifest_key<K: SigningKey + ?Sized>(key: &K) -> Result<&[u8], CoreError> {
     Ok(public_key)
 }
 
-/// Whether `key` is a UOV key form (`F0 01` and 46,591 bytes).
+/// The length of a UOV key form: `F0 01` and the 46,591-byte key.
+const UOV_KEY_FORM_LEN: usize = 2 + 46_591;
+
+/// Whether `key` is a UOV key form (`F0 01` and 46,591 bytes;
+/// `inlineKeyType`, `PQPublicKey.cpp:374-382` at `8b755aec22`). Its shape
+/// only, so it answers without the `pq` feature too.
 fn is_uov_key_form(key: &[u8]) -> bool {
-    #[cfg(feature = "pq")]
-    {
-        crate::crypto::pq_key::key_form_type(key) == Some(crate::crypto::pq_key::UOV_IP)
-    }
-    #[cfg(not(feature = "pq"))]
-    {
-        let _ = key;
-        false
-    }
+    key.len() == UOV_KEY_FORM_LEN && key.starts_with(&[0xF0, 0x01])
 }
 
 /// The name `xrpld` gives a key a manifest holds (`manifestMasterKey`,
@@ -271,22 +268,32 @@ fn is_uov_key_form(key: &[u8]) -> bool {
 /// key form is named by its 33-byte validator reference `F2` ‖
 /// SHA-512Half(key form); any other key by itself. The name is what a
 /// validator list, `[validators]` and a validation carry, and what
-/// [`keylet::manifest`](crate::hashes::keylet::manifest) takes.
+/// [`keylet::manifest`](crate::hashes::keylet::manifest) takes. Naming
+/// needs only a hash, not UOV's arithmetic, so it holds without the `pq`
+/// feature too: a build without it reads AlphaNet's UOV manifests (their
+/// `SetManifest` account, their `Manifest` entries' keys) as `xrpld` does.
 ///
 /// ```
+/// use xrpl_core::crypto::sha512_half;
 /// use xrpl_core::manifest::manifest_key_name;
 ///
 /// let secp256k1 = hex::decode("0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020")?;
 /// assert_eq!(manifest_key_name(&secp256k1), secp256k1);
+/// // A UOV key form (F0 01 and 46,591 bytes): F2 and the SHA-512Half of the form.
+/// let mut form = vec![0xF0, 0x01];
+/// form.extend([5u8; 46_591]);
+/// let name = manifest_key_name(&form);
+/// assert_eq!((name.len(), name[0]), (33, 0xF2));
+/// assert_eq!(name[1..], sha512_half(&form));
 /// # Ok::<(), hex::FromHexError>(())
 /// ```
 #[must_use]
 pub fn manifest_key_name(key: &[u8]) -> Vec<u8> {
-    #[cfg(feature = "pq")]
     if is_uov_key_form(key) {
-        if let Ok(reference) = crate::crypto::pq_key::validator_reference(key) {
-            return reference.to_vec();
-        }
+        let mut name = Vec::with_capacity(33);
+        name.push(0xF2);
+        name.extend_from_slice(&crate::crypto::sha512_half(key));
+        return name;
     }
     key.to_vec()
 }

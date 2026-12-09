@@ -517,6 +517,13 @@ fn uov_manifests() {
         manifest::manifest_from_entry(&alphanet_entry).unwrap(),
         bytes
     );
+    // Typed: AlphaNet's layout reads as a `Manifest` entry and rebuilds it.
+    let typed = xrpl_core::types::LedgerObject::from_value(alphanet_entry.clone()).unwrap();
+    let xrpl_core::types::LedgerObject::Manifest(typed) = typed else {
+        panic!("not typed")
+    };
+    assert_eq!(typed.manifest_bytes().unwrap(), bytes);
+    assert!(typed.owner_node.is_none() && typed.master_key_form.is_none());
     let alphanet = Definitions::alphanet();
     let stored = alphanet.encode(&alphanet_entry).unwrap();
     assert_eq!(stored[..3], [0x11, 0x02, 0x1A]);
@@ -532,6 +539,19 @@ fn uov_manifests() {
     uov_entry["SigningKeyForm"] = json!(hex::encode_upper(signing.verifying_key()));
     uov_entry["OwnerNode"] = json!("0000000000000000");
     assert_eq!(manifest::manifest_from_entry(&uov_entry).unwrap(), bytes);
+    // Typed: xrplf/uov's layout too.
+    let typed = xrpl_core::types::LedgerObject::from_value(uov_entry.clone()).unwrap();
+    let xrpl_core::types::LedgerObject::Manifest(typed) = typed else {
+        panic!("not typed")
+    };
+    assert_eq!(typed.manifest_bytes().unwrap(), bytes);
+    assert_eq!(typed.public_key, hex::encode_upper(reference));
+    assert_eq!(
+        xrpl_core::types::LedgerObject::Manifest(typed)
+            .to_value()
+            .unwrap(),
+        uov_entry
+    );
     let uov_dev = Definitions::uov_develop();
     let stored = uov_dev.encode(&uov_entry).unwrap();
     assert_eq!(uov_dev.decode(&stored).unwrap(), uov_entry);

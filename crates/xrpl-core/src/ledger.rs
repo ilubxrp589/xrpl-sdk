@@ -411,14 +411,19 @@ impl LedgerTransaction {
     }
 }
 
-/// Check the answer of `rippled`'s `ledger` method (API version 2), asked
-/// with `binary`, `transactions` and `expand` all `true`: the header
-/// (`ledger_data`) hashes to the `ledger_hash` the server named, each
-/// transaction (`tx_blob`) to the `hash` beside it, and the transactions
-/// with their metadata (`meta_blob`) rebuild the header's
-/// `transaction_hash`. Then the transactions are exactly the
-/// ledger's. Compare [`VerifiedLedger::hash`] with a hash from a source you
-/// trust to know the ledger is the network's.
+/// Check the answer of `rippled`'s `ledger` method, asked with `binary`,
+/// `transactions` and `expand` all `true`: the header (`ledger_data`)
+/// hashes to the `ledger_hash` the server named, each transaction
+/// (`tx_blob`) to the `hash` beside it, and the transactions with their
+/// metadata rebuild the header's `transaction_hash`. Then the transactions
+/// are exactly the ledger's. Compare [`VerifiedLedger::hash`] with a hash
+/// from a source you trust to know the ledger is the network's.
+///
+/// Both API versions are read: version 2 names each transaction's binary
+/// metadata `meta_blob`, version 1 `meta` (as a hex string, where its JSON
+/// form is an object), and `rippled` 3.4.1 writes `hash` beside each
+/// `tx_blob` only in version 2 (`LedgerToJson.cpp:147-156` at
+/// `683bd971f0`, which writes it in both).
 ///
 /// A ledger whose parent has the [`WITNESS_SEPARATION`] amendment stores
 /// each transaction without its signatures (see the
@@ -449,12 +454,13 @@ impl LedgerTransaction {
 ///
 /// # Errors
 ///
-/// [`CoreError::ValidationError`] when the answer is not that shape, the
-/// header does not hash to `ledger_hash`, a transaction neither hashes to the
-/// `hash` beside it nor is stored without its signatures, or the
-/// transactions do not rebuild `transaction_hash` (one is missing, added or
-/// changed); a codec error when a blob that does not hash to its `hash`
-/// does not decode.
+/// [`CoreError::ValidationError`] when the answer is not that shape (a
+/// transaction with neither `meta_blob` nor a hex `meta` says so: the
+/// ledger was asked for without `binary`), the header does not hash to
+/// `ledger_hash`, a transaction neither hashes to the `hash` beside it nor
+/// is stored without its signatures, or the transactions do not rebuild
+/// `transaction_hash` (one is missing, added or changed); a codec error
+/// when a blob that does not hash to its `hash` does not decode.
 pub fn verify_ledger_response(result: &serde_json::Value) -> Result<VerifiedLedger, CoreError> {
     let invalid = |m: &str| CoreError::ValidationError(format!("ledger: {m}"));
     let hex_field = |value: Option<&serde_json::Value>, name: &str| -> Result<Vec<u8>, CoreError> {
@@ -486,7 +492,17 @@ pub fn verify_ledger_response(result: &serde_json::Value) -> Result<VerifiedLedg
         .ok_or_else(|| invalid("no transactions (ask with transactions and expand)"))?
     {
         let tx_blob = hex_field(entry.get("tx_blob"), "tx_blob")?;
-        let meta = hex_field(entry.get("meta_blob"), "meta_blob")?;
+        // API v2: `meta_blob`; API v1: `meta`, hex (its JSON form is an object).
+        let meta = match (entry.get("meta_blob"), entry.get("meta")) {
+            (Some(blob), _) => hex_field(Some(blob), "meta_blob")?,
+            (None, Some(meta)) if meta.is_string() => hex_field(Some(meta), "meta")?,
+            _ => {
+                return Err(invalid(
+                    "a transaction has no binary metadata: neither meta_blob (API version 2) \
+                     nor meta as hex (API version 1); ask with binary, transactions and expand",
+                ))
+            }
+        };
         let own = crate::hashes::transaction_id(&tx_blob);
         let named = entry
             .get("hash")

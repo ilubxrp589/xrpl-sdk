@@ -44,7 +44,10 @@ pub fn transaction_id(blob: &[u8]) -> Hash256 {
 }
 
 /// The ID (hash) of a signed transaction given as JSON. An unsigned one is an
-/// error, except a pseudo-transaction or a Batch's inner transaction, which
+/// error, except a pseudo-transaction, a Batch's inner transaction and a
+/// `SetManifest` (the `OnChainManifests` amendment of XRPLF's post-quantum
+/// branches, whose envelope carries empty `SigningPubKey` and
+/// `TxnSignature`: the manifest's own signatures are its authority), which
 /// never carry a signature.
 ///
 /// ```
@@ -61,8 +64,9 @@ pub fn transaction_id(blob: &[u8]) -> Hash256 {
 /// # Errors
 ///
 /// [`CoreError::ValidationError`] for a transaction with no `TxnSignature` or
-/// `Signers` (other than a pseudo-transaction or a Batch's inner transaction),
-/// and the errors of [`encode_transaction_json`] when it does not encode.
+/// `Signers` (other than a pseudo-transaction, a Batch's inner transaction
+/// or a `SetManifest`), and the errors of [`encode_transaction_json`] when
+/// it does not encode.
 pub fn hash_signed_tx(tx: &Value) -> Result<Hash256, CoreError> {
     require_signed(tx)?;
     Ok(transaction_id(&encode_transaction_json(tx)?))
@@ -119,10 +123,13 @@ fn require_signed(tx: &Value) -> Result<(), CoreError> {
         Some(Value::Array(a)) => !a.is_empty(),
         _ => false,
     };
+    // A SetManifest is no pseudo-transaction, but no key signs its envelope
+    // either (`SetManifest::checkSign`, `SetManifest.cpp:240-246` at
+    // `683bd971f0`).
     let pseudo = tx
         .get("TransactionType")
         .and_then(Value::as_str)
-        .is_some_and(|t| PSEUDO_TRANSACTIONS.contains(&t));
+        .is_some_and(|t| PSEUDO_TRANSACTIONS.contains(&t) || t == "SetManifest");
     let inner_batch = tx
         .get("Flags")
         .and_then(crate::codec::encode::read_uint32)

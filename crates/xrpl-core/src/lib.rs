@@ -19,8 +19,8 @@
 //! | [`crypto`] | Ed25519 and secp256k1 keys from seeds; signing exactly as `rippled` verifies; payment channel claims |
 //! | [`codec`] | JSON ↔ binary for transactions and ledger entries, driven by `rippled` 3.4.1's definitions |
 //! | [`hashes`] | transaction IDs, and [`hashes::keylet`]: the ID of every kind of ledger entry |
-//! | [`types`] | [`Amount`] (XRP, token, MPT), [`AccountId`], [`Currency`], hashes, and [`LedgerObject`]: all 31 ledger entry types, typed |
-//! | [`transaction`] | [`transaction::models`]: a typed struct for each of `rippled`'s 82 transaction types, with its flags; [`transaction::batch`]: `Batch` (XLS-56); [`transaction::loan`]: co-signing a `LoanSet` (XLS-66); [`transaction::cost`]: what `rippled` charges |
+//! | [`types`] | [`Amount`] (XRP, token, MPT), [`AccountId`], [`Currency`], hashes, and [`LedgerObject`]: `rippled`'s 31 ledger entry types and the 3 of XRPLF's post-quantum branches, typed |
+//! | [`transaction`] | [`transaction::models`]: a typed struct for each of `rippled`'s 82 transaction types, with its flags, and for the 3 post-quantum ones (`PQKeySet`, `PublicKeySet`, `SetManifest`); [`transaction::batch`]: `Batch` (XLS-56); [`transaction::loan`]: co-signing a `LoanSet` (XLS-66); [`transaction::cost`]: what `rippled` charges |
 //! | [`utils`] | XRP ↔ drops, ledger time, text ↔ hex, rates, NFTokenIDs, balance changes, reserves |
 //! | [`error`] | [`CoreError`] |
 //!
@@ -176,6 +176,12 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
+// Without `std` the modules that need it (the codec, hashes, transactions,
+// `LedgerObject`, …) are not built, so the links that the always-built
+// docs make to them have nothing to resolve to. Every documented build
+// (docs.rs: `std`, `pq`, `falcon`) has them, and `cargo doc` with `std`
+// checks each one; a `no_std` build's docs are never published.
+#![cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 // docs.rs labels each feature- or platform-gated item with what it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

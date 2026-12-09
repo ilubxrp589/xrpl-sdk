@@ -19,8 +19,13 @@
 //! | with `fixCleanup3_4_0` ([`SigningRules::Current`]) | `"SPN\0"` | `"SPM\0"`, then the signer's account ID |
 //! | before it ([`SigningRules::BeforeFixCleanup3_4_0`]) | `"STX\0"` | `"SMT\0"`, then the signer's account ID |
 //!
-//! Each multi-signer of a `SponsorSignature` adds one base fee to the
-//! transaction's cost ([`cost`](super::cost)).
+//! A sponsor that signs through its signer list multi-signs: each member
+//! signs with [`sign_for_sponsor`] (the prefix, the signed fields and the
+//! member's own account ID), and [`add_sponsor_signers`] puts the
+//! signatures in `SponsorSignature.Signers`, in account-ID order. Each
+//! multi-signer of a `SponsorSignature` adds one base fee to the
+//! transaction's cost ([`cost`](super::cost)), which the sender sets before
+//! anyone signs.
 //!
 //! With the `pq` feature the sponsor may sign with an ML-DSA-44 key, and by
 //! account reference (`crypto::pq_key::AccountReference`),
@@ -50,8 +55,9 @@ use crate::codec::encode_for_signing;
 use crate::crypto::signing_key::{checked_public_key, sign_with, sign_with_async};
 use crate::crypto::verifier::Verifier;
 use crate::crypto::{AsyncSigningKey, SigningKey, MAX_MULTISIGNERS};
+use crate::transaction::models::Signer;
 use crate::CoreError;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// The prefix of a single sponsor signature under `rules`
 /// (`HashPrefix::SponsorTxSign`, `"SPN\0"`, or `TxSign` before the fix).
@@ -272,6 +278,255 @@ fn with_single_signature(
         }),
     );
     Ok(tx)
+}
+
+/// What one multi-signature of a sponsor covers: the multi-signing prefix
+/// of `rules` (`"SPM\0"` under [`SigningRules::Current`]), the
+/// transaction's signed fields, and the 20-byte account ID of `signer`, the
+/// member of the sponsor's signer list who signs (`buildMultiSigningData`
+/// with `signingPrefix(Sponsor, true, rules)`, `Sign.cpp:54-73, 133-147`;
+/// `STTx::checkMultiSign`, `STTx.cpp:717-739` at `683bd971f0`). For a remote
+/// signer; [`sign_for_sponsor`] does it all with a local key.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::codec::encode_for_signing;
+/// use xrpl_core::transaction::loan::SigningRules;
+/// use xrpl_core::transaction::sponsor::sponsor_multisigning_data;
+/// use xrpl_core::types::AccountId;
+///
+/// let tx = json!({"TransactionType": "AccountSet", "Account": "rLUEXYuLiQptky37CqLcm9USQpPiz5rkpD",
+///     "Sponsor": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "Fee": "30", "Sequence": 3,
+///     "SigningPubKey": "ED5F5AC8B98974A3CA843326D9B88CEBD0560177B973EE0B149F782CFAA06DC66A"});
+/// let member = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+/// let data = sponsor_multisigning_data(&tx, member, SigningRules::Current)?;
+/// assert_eq!(&data[..4], b"SPM\0");
+/// assert_eq!(data[4..data.len() - 20], encode_for_signing(&tx)?[4..]);
+/// assert!(data.ends_with(AccountId::from_address(member)?.as_bytes()));
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`sponsor_signing_data`], and an address error
+/// ([`CoreError::InvalidAddress`], `InvalidBase58` or `InvalidChecksum`) for
+/// a `signer` that is not a classic address.
+pub fn sponsor_multisigning_data(
+    tx: &Value,
+    signer: &str,
+    rules: SigningRules,
+) -> Result<Vec<u8>, CoreError> {
+    check_ready(tx)?;
+    let id = decode_account_id(signer)?;
+    let fields = signed_fields(tx)?;
+    let mut data = Vec::with_capacity(4 + fields.len() + 20);
+    data.extend_from_slice(&multi_signing_prefix(rules));
+    data.extend_from_slice(&fields);
+    data.extend_from_slice(&id);
+    Ok(data)
+}
+
+/// Sign `tx` for a sponsor that signs through its signer list, as `signer`,
+/// a member of that list, with `key` (`signer`'s master key or regular key:
+/// any key type, an ML-DSA-44 or UOV key by account reference included):
+/// one of the `Signers` of the `SponsorSignature`. Collect enough of them
+/// to meet the list's quorum, then combine them with
+/// [`add_sponsor_signers`].
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::crypto::{Keypair, Seed};
+/// use xrpl_core::transaction::loan::SigningRules;
+/// use xrpl_core::transaction::sponsor;
+///
+/// // The sponsor (rU6K7…) signs through its signer list; Carol and Dave are on it.
+/// let carol = Keypair::from_seed(&Seed::from_base58("sp5fghtJtpUorTwvof1NpDXAzNwf5")?)?;
+/// let dave = Keypair::from_seed(&Seed::from_base58("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?)?;
+/// let mut tx = json!({"TransactionType": "AccountSet", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "Sponsor": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "Fee": "30", "Sequence": 3,
+///     "SigningPubKey": "0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020"});
+/// let rules = SigningRules::Current;
+/// let signatures = vec![
+///     sponsor::sign_for_sponsor(&tx, &carol.classic_address(), &carol, rules)?,
+///     sponsor::sign_for_sponsor(&tx, &dave.classic_address(), &dave, rules)?,
+/// ];
+/// sponsor::add_sponsor_signers(&mut tx, signatures)?;
+/// assert_eq!(tx["SponsorSignature"]["Signers"].as_array().map(Vec::len), Some(2));
+/// assert!(sponsor::verify_sponsor_signature(&tx, rules)?);
+/// assert!(!sponsor::verify_sponsor_signature(&tx, SigningRules::BeforeFixCleanup3_4_0)?);
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// The errors of [`sponsor_multisigning_data`], and the key's own
+/// ([`CoreError::SigningKeyFailed`] for a public key the XRP Ledger does not
+/// take).
+pub fn sign_for_sponsor<K: SigningKey + ?Sized>(
+    tx: &Value,
+    signer: &str,
+    key: &K,
+    rules: SigningRules,
+) -> Result<Signer, CoreError> {
+    let data = sponsor_multisigning_data(tx, signer, rules)?;
+    let public_key = checked_public_key(SigningKey::public_key(key))?;
+    let signature = sign_with(key, &data)?;
+    Ok(Signer::new(
+        signer,
+        hex::encode_upper(public_key),
+        hex::encode_upper(signature),
+    ))
+}
+
+/// [`sign_for_sponsor`] with an [`AsyncSigningKey`] (a remote key), whose
+/// signature is checked against its verifying key.
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::transaction::loan::SigningRules;
+/// use xrpl_core::transaction::sponsor;
+///
+/// # async fn run() -> Result<(), xrpl_core::CoreError> {
+/// # use xrpl_core::crypto::{Keypair, Seed};
+/// // Carol, on the sponsor's signer list; a Keypair stands in for a remote key.
+/// let carol = Keypair::from_seed(&Seed::from_base58("sp5fghtJtpUorTwvof1NpDXAzNwf5")?)?;
+/// let mut tx = json!({"TransactionType": "AccountSet", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "Sponsor": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "Fee": "20", "Sequence": 3,
+///     "SigningPubKey": "0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020"});
+/// let rules = SigningRules::Current;
+/// let signature = sponsor::sign_for_sponsor_async(&tx, &carol.classic_address(), &carol, rules).await?;
+/// sponsor::add_sponsor_signers(&mut tx, vec![signature])?;
+/// assert!(sponsor::verify_sponsor_signature(&tx, rules)?);
+/// # Ok(())
+/// # }
+/// # fn block_on<F: core::future::Future>(f: F) -> F::Output {
+/// #     use core::task::{Context, Poll, Waker};
+/// #     let mut f = core::pin::pin!(f);
+/// #     loop {
+/// #         if let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+/// #             return v;
+/// #         }
+/// #     }
+/// # }
+/// # block_on(run()).unwrap();
+/// ```
+///
+/// # Errors
+///
+/// As [`sign_for_sponsor`], and [`CoreError::SigningKeyFailed`] for a
+/// signature that does not verify.
+pub fn sign_for_sponsor_async<'a, K: AsyncSigningKey + ?Sized>(
+    tx: &'a Value,
+    signer: &'a str,
+    key: &'a K,
+    rules: SigningRules,
+) -> impl core::future::Future<Output = Result<Signer, CoreError>> + 'a {
+    // Encoded now, with the definitions active at the call.
+    let prepared = sponsor_multisigning_data(tx, signer, rules)
+        .and_then(|data| Ok((data, checked_public_key(AsyncSigningKey::public_key(key))?)));
+    async move {
+        let (data, public_key) = prepared?;
+        let signature = sign_with_async(key, &data).await?;
+        Ok(Signer::new(
+            signer,
+            hex::encode_upper(public_key),
+            hex::encode_upper(signature),
+        ))
+    }
+}
+
+/// Put `signers` ([`sign_for_sponsor`]) into the transaction's multi-signed
+/// `SponsorSignature`, in ascending account-ID order (as `xrpld` requires;
+/// the order of addresses as text differs). Signers already there are
+/// kept, so signatures can be gathered in several rounds; each account may
+/// sign once, and there may be 1 to 32 in all. The result is
+/// `{"Signers": [{"Signer": {Account, SigningPubKey, TxnSignature}}, …]}`,
+/// with no `SigningPubKey` or `TxnSignature` of its own: an empty or absent
+/// `SigningPubKey` is what makes `xrpld` read it as multi-signed
+/// (`STTx::checkSign`, `STTx.cpp:280-298` at `683bd971f0`).
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::crypto::{Keypair, Seed};
+/// use xrpl_core::transaction::loan::SigningRules;
+/// use xrpl_core::transaction::sponsor;
+///
+/// let carol = Keypair::from_seed(&Seed::from_base58("sp5fghtJtpUorTwvof1NpDXAzNwf5")?)?;
+/// let mut tx = json!({"TransactionType": "AccountSet", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "Sponsor": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "Fee": "20", "Sequence": 3,
+///     "SigningPubKey": "0330E7FC9D56BB25D6893BA3F317AE5BCF33B3291BD63DB32654A313222F7FD020"});
+/// let signature = sponsor::sign_for_sponsor(&tx, &carol.classic_address(), &carol, SigningRules::Current)?;
+/// sponsor::add_sponsor_signers(&mut tx, vec![signature.clone()])?;
+/// assert_eq!(tx["SponsorSignature"]["Signers"][0]["Signer"]["Account"], carol.classic_address());
+/// assert!(sponsor::add_sponsor_signers(&mut tx, vec![signature]).is_err()); // Carol twice
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`CoreError::ValidationError`] if `tx` names no `Sponsor`, its
+/// `SponsorSignature` is single-signed or its `Signers` do not parse, an
+/// account appears twice, or there would be no signers or more than 32; an
+/// address error for a signer's account that is not a classic address.
+pub fn add_sponsor_signers(tx: &mut Value, signers: Vec<Signer>) -> Result<(), CoreError> {
+    let invalid = |m: String| CoreError::ValidationError(format!("SponsorSignature: {m}"));
+    if !tx.get("Sponsor").is_some_and(Value::is_string) {
+        return Err(invalid("the transaction names no Sponsor".into()));
+    }
+    let mut all: Vec<Signer> = Vec::new();
+    if let Some(existing) = tx.get("SponsorSignature").and_then(Value::as_object) {
+        if is_single_signed(existing) {
+            return Err(invalid(
+                "already single-signed; a sponsor signs once, either way".into(),
+            ));
+        }
+        for entry in existing
+            .get("Signers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let signer = entry.get("Signer").cloned().unwrap_or(Value::Null);
+            all.push(serde_json::from_value(signer).map_err(|e| invalid(format!("Signers: {e}")))?);
+        }
+    }
+    all.extend(signers);
+    if all.is_empty() || all.len() > MAX_MULTISIGNERS {
+        return Err(invalid(format!(
+            "a multi-signed SponsorSignature has 1 to {MAX_MULTISIGNERS} signers, got {}",
+            all.len()
+        )));
+    }
+    let mut keyed = all
+        .into_iter()
+        .map(|s| Ok((decode_account_id(&s.account)?, s)))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    keyed.sort_by_key(|(id, _)| *id);
+    if keyed
+        .windows(2)
+        .any(|w| matches!(w, [(x, _), (y, _)] if x == y))
+    {
+        return Err(invalid("an account signs a SponsorSignature once".into()));
+    }
+    let wrapped = keyed
+        .into_iter()
+        .map(|(_, s)| serde_json::to_value(s).map(|v| json!({ "Signer": v })))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| CoreError::CodecError(e.to_string()))?;
+    tx.as_object_mut()
+        .ok_or_else(|| CoreError::ValidationError("a transaction is a JSON object".into()))?
+        .insert("SponsorSignature".into(), json!({ "Signers": wrapped }));
+    Ok(())
+}
+
+/// Whether a `SponsorSignature` object holds a single signature (a
+/// `TxnSignature`, or a non-empty `SigningPubKey`).
+fn is_single_signed(signature: &Map<String, Value>) -> bool {
+    signature.contains_key("TxnSignature")
+        || signature
+            .get("SigningPubKey")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.is_empty())
 }
 
 /// Whether the transaction's `SponsorSignature` is one `xrpld` accepts under

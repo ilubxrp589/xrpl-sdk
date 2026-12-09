@@ -1,6 +1,8 @@
 //! Typed transactions: a struct for each of the 82 transaction types in
-//! `rippled` 3.4.1, generated from its own definitions (`formats.rs`), and
-//! [`Tx`] over all of them.
+//! `rippled` 3.4.1, generated from its own definitions (`formats.rs`), one
+//! for each of the three post-quantum transactions of XRPLF's branches
+//! ([`PQKeySet`], [`PublicKeySet`], [`SetManifest`]; [`POST_QUANTUM_NAMES`]),
+//! and [`Tx`] over all of them.
 //!
 //! Each struct holds the fields every transaction has in [`Common`], then
 //! its own fields under `rippled`'s names. `new` takes the required ones;
@@ -41,9 +43,11 @@
 //! lenient: what does not fit stays available as [`Tx::Other`].
 
 mod formats;
+mod post_quantum;
 mod validate;
 
 pub use formats::*;
+pub use post_quantum::*;
 
 pub use crate::types::Asset;
 use crate::types::{Amount, Hash128, Hash192, Hash256};
@@ -1413,7 +1417,14 @@ macro_rules! tx_enum {
         }
     };
 }
-each_transaction_type!(tx_enum);
+// `tx_enum` over `rippled`'s types and the post-quantum ones, which
+// `formats.rs` (generated from `rippled` 3.4.1) does not list.
+macro_rules! with_post_quantum_types {
+    ($($name:ident),*) => {
+        tx_enum!($($name,)* PQKeySet, PublicKeySet, SetManifest);
+    };
+}
+each_transaction_type!(with_post_quantum_types);
 
 /// Key paths of `original` that `back` does not have.
 pub(crate) fn dropped_paths(original: &Value, back: &Value) -> Vec<String> {

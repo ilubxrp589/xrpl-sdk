@@ -390,6 +390,155 @@ pub struct KeyPublishing {
     pub unresolved: &'static str,
 }
 
+/// A result that the post-quantum transactions and signatures by reference
+/// can end with, by what it means. Its name and its code depend on the
+/// numbering ([`name`](Self::name), [`code`](Self::code)):
+///
+/// | | develop (`Quantum`) | AlphaNet | `xrplf/uov` (`UovDevelop`) |
+/// |---|---|---|---|
+/// | [`NoPublishedKey`](Self::NoPublishedKey) | `terNO_PQ_KEY` −80 | `terNO_PQ_KEY` −1 | `terNO_PUBLISHED_KEY` −80 |
+/// | [`InsufficientReserve`](Self::InsufficientReserve) | `terINSUF_RESERVE` −81 | — | `terINSUF_RESERVE` −81 |
+/// | [`ManifestFeeMismatch`](Self::ManifestFeeMismatch) | `telMANIFEST_FEE_MISMATCH` −382 | −301 | −382 |
+/// | [`PastManifestSequence`](Self::PastManifestSequence) | `tefPAST_MANIFEST_SEQ` −171 | −103 | −171 |
+/// | [`RevokedManifest`](Self::RevokedManifest) | `tefREVOKED_MANIFEST` −170 | −104 | −170 |
+/// | [`ManifestKeyInUse`](Self::ManifestKeyInUse) | `tefMANIFEST_KEY_IN_USE` −169 | −105 | −169 |
+///
+/// (`TER.h:55, 189-191, 241-243` and `TER.cpp:142-144, 163, 237-238` at
+/// `683bd971f0`, `8b755aec22` and `666fc1d9d2`.) A `ter` result is not
+/// final: `xrpld` holds the transaction and tries it again in later
+/// ledgers, so `terNO_PQ_KEY` applies once someone publishes the key.
+///
+/// ```
+/// use xrpl_core::codec::definitions::{PqResult, Profile};
+///
+/// let unresolved = PqResult::NoPublishedKey;
+/// assert_eq!(unresolved.name(Profile::Quantum), Some("terNO_PQ_KEY"));
+/// assert_eq!(unresolved.code(Profile::AlphaNet), Some(-1));
+/// assert_eq!(unresolved.name(Profile::UovDevelop), Some("terNO_PUBLISHED_KEY"));
+/// assert_eq!(PqResult::from_name("tefPAST_MANIFEST_SEQ"), Some(PqResult::PastManifestSequence));
+/// assert_eq!(PqResult::InsufficientReserve.code(Profile::AlphaNet), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PqResult {
+    /// A signature names a key by its account reference and no
+    /// published-key entry holds it: the signature is not checked and the
+    /// transaction not applied, until the key is published
+    /// (`STTx.cpp:479-482`, `Transactor.cpp:989-1020` at `683bd971f0`).
+    NoPublishedKey,
+    /// The master key's account cannot hold the owner reserve of the two
+    /// `Manifest` entries a `SetManifest` makes (develop numbers only:
+    /// `SetManifest.cpp:369` at `683bd971f0`; AlphaNet's entries hold no
+    /// reserve).
+    InsufficientReserve,
+    /// A `SetManifest`'s fee is not, or cannot be confirmed as, the canonical
+    /// one for the server's fee settings (`SetManifest::checkFee`,
+    /// `SetManifest.cpp:507-537` at `683bd971f0`): an envelope that passed a
+    /// server's ingress, met in an open ledger whose fee settings differ.
+    /// `submit` (and a relay) refuses another fee before that, at ingress:
+    /// `invalidTransaction`, "fails local checks: Fee is not the canonical
+    /// SetManifest fee for this server's open ledger"
+    /// (`checkManifestIngressFee`, `OnChainManifests.cpp:129-179` at
+    /// `683bd971f0`; `:48-95` at `8b755aec22`).
+    ManifestFeeMismatch,
+    /// The manifest's sequence is not newer than the one in the ledger.
+    PastManifestSequence,
+    /// The manifest is for a revoked master key.
+    RevokedManifest,
+    /// A key the manifest names is in use by another manifest.
+    ManifestKeyInUse,
+}
+
+impl PqResult {
+    /// Every value, in the order of the table above.
+    pub const ALL: [PqResult; 6] = [
+        PqResult::NoPublishedKey,
+        PqResult::InsufficientReserve,
+        PqResult::ManifestFeeMismatch,
+        PqResult::PastManifestSequence,
+        PqResult::RevokedManifest,
+        PqResult::ManifestKeyInUse,
+    ];
+
+    /// Its name under `profile`'s numbering, or `None` where that numbering
+    /// has no such result.
+    #[must_use]
+    pub fn name(self, profile: Profile) -> Option<&'static str> {
+        match (self, profile) {
+            (PqResult::NoPublishedKey, Profile::UovDevelop) => Some("terNO_PUBLISHED_KEY"),
+            (PqResult::NoPublishedKey, _) => Some("terNO_PQ_KEY"),
+            (PqResult::InsufficientReserve, Profile::AlphaNet) => None,
+            (PqResult::InsufficientReserve, _) => Some("terINSUF_RESERVE"),
+            (PqResult::ManifestFeeMismatch, _) => Some("telMANIFEST_FEE_MISMATCH"),
+            (PqResult::PastManifestSequence, _) => Some("tefPAST_MANIFEST_SEQ"),
+            (PqResult::RevokedManifest, _) => Some("tefREVOKED_MANIFEST"),
+            (PqResult::ManifestKeyInUse, _) => Some("tefMANIFEST_KEY_IN_USE"),
+        }
+    }
+
+    /// Its code under `profile`'s numbering, read from that profile's
+    /// bundled definitions ([`Profile::definitions`]), or `None` where it
+    /// has no such result.
+    #[must_use]
+    pub fn code(self, profile: Profile) -> Option<i32> {
+        let name = self.name(profile)?;
+        profile.definitions().transaction_result_code(name).ok()
+    }
+
+    /// The result a name stands for, under any numbering (`terNO_PQ_KEY`
+    /// and `terNO_PUBLISHED_KEY` are both [`NoPublishedKey`](Self::NoPublishedKey)).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<PqResult> {
+        Some(match name {
+            "terNO_PQ_KEY" | "terNO_PUBLISHED_KEY" => PqResult::NoPublishedKey,
+            "terINSUF_RESERVE" => PqResult::InsufficientReserve,
+            "telMANIFEST_FEE_MISMATCH" => PqResult::ManifestFeeMismatch,
+            "tefPAST_MANIFEST_SEQ" => PqResult::PastManifestSequence,
+            "tefREVOKED_MANIFEST" => PqResult::RevokedManifest,
+            "tefMANIFEST_KEY_IN_USE" => PqResult::ManifestKeyInUse,
+            _ => return None,
+        })
+    }
+
+    /// The result a code stands for under `profile`'s numbering.
+    ///
+    /// ```
+    /// use xrpl_core::codec::definitions::{PqResult, Profile};
+    ///
+    /// assert_eq!(PqResult::from_code(Profile::AlphaNet, -1), Some(PqResult::NoPublishedKey));
+    /// assert_eq!(PqResult::from_code(Profile::Quantum, -1), None); // −80 under the develop numbers
+    /// ```
+    #[must_use]
+    pub fn from_code(profile: Profile, code: i32) -> Option<PqResult> {
+        PqResult::ALL
+            .into_iter()
+            .find(|r| r.code(profile) == Some(code))
+    }
+
+    /// What `xrpld` says it means (`TER.cpp` at `683bd971f0`; AlphaNet's
+    /// text for [`NoPublishedKey`](Self::NoPublishedKey) names UOV keys).
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            PqResult::NoPublishedKey => "The key that the signature references is not in the ledger.",
+            PqResult::InsufficientReserve => {
+                "The account cannot hold the reserve of this entry; it may succeed once it holds more XRP."
+            }
+            PqResult::ManifestFeeMismatch => {
+                "Unsigned SetManifest fee is not, or cannot be confirmed as, canonical for this \
+                 server's ledger fee settings."
+            }
+            PqResult::PastManifestSequence => {
+                "The submitted manifest's sequence is not newer than the current."
+            }
+            PqResult::RevokedManifest => "The submitted manifest is for a revoked master key.",
+            PqResult::ManifestKeyInUse => {
+                "A key the submitted manifest names is already in use by another manifest."
+            }
+        }
+    }
+}
+
 /// One numbering: what each transaction type, ledger entry type, field and
 /// result is called and numbered on a network. Cheap to clone (shared).
 /// See the [module documentation](self).
