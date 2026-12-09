@@ -5,11 +5,15 @@
 //! Set `XRPL_PQ_XRPLD` to its admin RPC URL (`http://127.0.0.1:<port>`); without
 //! it every test here passes at once, saying it was skipped. The server's own
 //! `server_definitions` decide what runs: under the develop numbers
-//! (`xrplf/quantum` @`683bd971f0`) the ML-DSA-44 checks; under AlphaNet's
+//! (`xrplf/quantum` @`683bd971f0`, and @`ab285170bf` with rippled 3.5.0
+//! merged in) the ML-DSA-44 checks; under AlphaNet's
 //! (`xrplf/alphanet-uov-falcon` @`8b755aec22`) the UOV, Falcon-512 (with the
 //! `falcon` feature) and ML-DSA-44 checks. A check that needs an amendment the
 //! server has not enabled (`WitnessSeparation`, `OnChainManifests`,
-//! `Sponsor`) says so and is skipped.
+//! `Sponsor`, `BatchV1_1`) says so and is skipped; where the outcome depends
+//! on `fixCleanup3_5_0` (an empty `SigningPubKey` beside the `Signers` of a
+//! `BatchSigner` or a `SponsorSignature`) the test reads whether it is
+//! enabled and expects that outcome.
 //!
 //! The tests share one ledger and its genesis account, so they run one at a
 //! time (a lock), and a background task closes a ledger every 700 ms
@@ -24,7 +28,8 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use xrpl_sdk::models::{
-    AccountSet, Payment, SetManifest, SignedManifest, SignerEntry, SignerListSet, Tx, TxModel,
+    AccountSet, BatchFlags, Payment, SetManifest, SignedManifest, SignerEntry, SignerListSet, Tx,
+    TxModel,
 };
 use xrpl_sdk::requests::{
     LedgerEntryRequest, ManifestEntryRequest, PqPublicKeyRequest, Request, SubmitRequest,
@@ -44,7 +49,7 @@ use xrpl_sdk::xrpl_core::ledger::{
 use xrpl_sdk::xrpl_core::manifest;
 use xrpl_sdk::xrpl_core::transaction::{pq_key_set, sponsor};
 use xrpl_sdk::{
-    Amount, Client, ClientError, Definitions, KeyType, LedgerIndex, LedgerObject, Transport,
+    batch, Amount, Client, ClientError, Definitions, KeyType, LedgerIndex, LedgerObject, Transport,
     TransportFuture, TxResult, Wallet, XrplHttpClient,
 };
 
@@ -619,7 +624,9 @@ async fn publish(env: &Env, keys: &Keypair, step: &str) -> TxResult {
 /// `codec_definitions` and `Definitions::from_server_definitions` read the
 /// server's numbers, checked against the hash it carries, and they agree
 /// with the bundled numbering of the server's profile on every
-/// post-quantum item.
+/// post-quantum item; under the develop numbers, on every item the bundled
+/// definitions (rippled 3.5.0's with the post-quantum ones) and the server
+/// both have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codec_definitions_are_the_servers_and_check_their_hash() {
     let Some(mut env) = Env::new("codec_definitions").await else {
@@ -705,6 +712,62 @@ async fn codec_definitions_are_the_servers_and_check_their_hash() {
             "{name}"
         );
         results.push(json!([name, result.code(env.profile)]));
+    }
+    // Under the develop numbers, the bundled definitions (rippled 3.5.0's
+    // and the post-quantum items) against the server's whole answer: every
+    // item both have has the same number and flags.
+    if env.profile == Profile::Quantum {
+        let ours: Value =
+            serde_json::from_str(xrpl_sdk::xrpl_core::codec::definitions::DEFINITIONS_JSON)
+                .unwrap();
+        let fields = |defs: &Value| -> std::collections::BTreeMap<String, Value> {
+            defs["FIELDS"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| (f[0].as_str().unwrap().to_string(), f[1].clone()))
+                .collect()
+        };
+        let mut sections = Vec::new();
+        for section in [
+            "TYPES",
+            "TRANSACTION_TYPES",
+            "LEDGER_ENTRY_TYPES",
+            "TRANSACTION_RESULTS",
+        ] {
+            let entries = |defs: &Value| -> std::collections::BTreeMap<String, Value> {
+                defs[section]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            sections.push((section, entries(&ours), entries(&answer)));
+        }
+        sections.push(("FIELDS", fields(&ours), fields(&answer)));
+        let (mut same, mut differ, mut only_ours, mut only_server) =
+            (0usize, Vec::new(), Vec::new(), Vec::new());
+        for (section, a, b) in &sections {
+            for (name, value) in a {
+                match b.get(name) {
+                    Some(v) if v == value => same += 1,
+                    Some(v) => differ.push(json!([section, name, value, v])),
+                    None => only_ours.push(json!([section, name])),
+                }
+            }
+            only_server.extend(
+                b.keys()
+                    .filter(|k| !a.contains_key(*k))
+                    .map(|k| json!([section, k])),
+            );
+        }
+        env.check(
+            "bundled develop definitions against the server's",
+            json!({"same": same, "differ": differ, "only_bundled": only_ours,
+                "only_server": only_server}),
+        );
+        assert!(differ.is_empty(), "{differ:?}");
     }
     let profile = format!("{:?}", env.profile);
     env.check(
@@ -1213,6 +1276,248 @@ async fn multisigning_takes_every_key_type() {
     env.finish().await;
 }
 
+/// The members of a signer list: each one's signing key and account.
+type Members = Vec<(Box<dyn SigningKey>, String)>;
+
+/// A `Batch` (all or nothing) in which `outer` pays `approver` `drops` and
+/// `approver` pays half of it back, `approver` approving through its signer
+/// list: each member signs with `batch::sign_batch_for`, and
+/// `multisigned_batch_signer` and `add_batch_signers` put the signatures in.
+/// Filled by `autofill` (sequences, last ledger, network) with the fee
+/// `batch_fee` gives for one signature per member. Not yet signed by `outer`.
+async fn multisigned_batch(
+    env: &Env,
+    outer: &Keypair,
+    approver: &str,
+    members: &[(Box<dyn SigningKey>, String)],
+    drops: u64,
+) -> Value {
+    let inner = |account: &str, destination: &str, amount: u64| {
+        let mut tx = json!({"TransactionType": "Payment", "Account": account,
+            "Destination": destination, "Amount": amount.to_string()});
+        if env.network_id > 1024 {
+            tx["NetworkID"] = json!(env.network_id);
+        }
+        json!({ "RawTransaction": tx })
+    };
+    let outer_address = outer.classic_address();
+    let mut tx = json!({"TransactionType": "Batch", "Account": outer_address,
+        "Flags": u32::from(BatchFlags::ALL_OR_NOTHING),
+        "Fee": batch::batch_fee(env.base_fee, 2, members.len()).to_string(),
+        "RawTransactions": [inner(&outer_address, approver, drops),
+            inner(approver, &outer_address, drops / 2)]});
+    env.autofill(&mut tx).await.unwrap();
+    let signatures = members
+        .iter()
+        .map(|(key, address)| {
+            env.defs
+                .scope(|| batch::sign_batch_for(&tx, approver, address, &**key))
+                .unwrap()
+        })
+        .collect();
+    let signer = batch::multisigned_batch_signer(approver, signatures).unwrap();
+    // 0.9.0: a multi-signed BatchSigner has no SigningPubKey of its own.
+    assert!(signer.signing_pub_key.is_none());
+    batch::add_batch_signers(&mut tx, vec![signer]).unwrap();
+    tx
+}
+
+/// A `Batch` that another account approves through its signer list, one
+/// for each key type the server takes for the members: secp256k1, Ed25519,
+/// ML-DSA-44 with its whole key and by its `F1` reference under the develop
+/// numbers; secp256k1, Ed25519, ML-DSA-44, UOV by reference and Falcon-512
+/// (with the `falcon` feature) under AlphaNet's. The SDK's multi-signed
+/// `BatchSigner` has no `SigningPubKey` (0.9.0), so each is applied, with
+/// `fixCleanup3_5_0` enabled or not. The form an SDK before 0.9 wrote, the
+/// same `BatchSigner` with `SigningPubKey: ""` beside its `Signers`, is
+/// refused with `temBAD_SIGNATURE` where `fixCleanup3_5_0` is enabled
+/// (`preflightCheckSigningKeys`, `Transactor.cpp:127-140` at `ab285170bf`,
+/// called for each `BatchSigner` by `Batch.cpp:573-575`), and then the same
+/// batch as the SDK writes it is applied; where the amendment is not
+/// enabled the old form is applied. Skipped without `BatchV1_1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_with_a_multisigned_batch_signer_is_applied() {
+    let Some(mut env) = Env::new("batch_multisigned").await else {
+        return;
+    };
+    if !env.enabled("BatchV1_1").await {
+        eprintln!("batch_multisigned: skipped (BatchV1_1 is not enabled)");
+        env.finish().await;
+        return;
+    }
+    let fix = env.enabled("fixCleanup3_5_0").await;
+    let outer = keys(0x80, KeyType::Secp256k1);
+    env.fund(
+        &outer.classic_address(),
+        "the Batch's outer account (secp256k1)",
+    )
+    .await;
+    let pair = |a: u8, b: u8, kind: KeyType| -> Members {
+        [a, b]
+            .into_iter()
+            .map(|byte| (boxed(keys(byte, kind)), keys(byte, kind).classic_address()))
+            .collect()
+    };
+    // (what, the two members: key that signs, its account)
+    let mut kinds: Vec<(String, Members)> = vec![
+        ("secp256k1".into(), pair(0x81, 0x82, KeyType::Secp256k1)),
+        ("Ed25519".into(), pair(0x83, 0x84, KeyType::Ed25519)),
+        (
+            "ML-DSA-44, the whole key".into(),
+            pair(0x85, 0x86, KeyType::Dilithium),
+        ),
+    ];
+    let (by_reference, name) = if env.alphanet() {
+        (KeyType::Uov, "UOV, by its F1 reference")
+    } else {
+        (KeyType::Dilithium, "ML-DSA-44, by its F1 reference")
+    };
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut referenced = Vec::new();
+    for byte in [0x87u8, 0x88] {
+        let member = keys(byte, by_reference);
+        env.fund(
+            &member.classic_address(),
+            &format!("a member signing {name}"),
+        )
+        .await;
+        publish(&env, &member, "publish").await;
+        held.push(member.verifying_key().to_vec());
+        let address = member.classic_address();
+        referenced.push((boxed(AccountReference::new(member).unwrap()), address));
+    }
+    kinds.push((name.into(), referenced));
+    #[cfg(feature = "falcon")]
+    {
+        if env.alphanet() {
+            kinds.push(("Falcon-512".into(), pair(0x89, 0x8A, KeyType::Falcon)));
+        }
+    }
+    let lookup = PqKeys::new(held.clone());
+
+    let mut approvers = Vec::new();
+    let mut done = Vec::new();
+    for (i, (what, members)) in kinds.iter().enumerate() {
+        let approver = keys(0x90 + u8::try_from(i).unwrap(), KeyType::Secp256k1);
+        let address = approver.classic_address();
+        env.fund(
+            &address,
+            &format!("the account approving through its signer list ({what} members)"),
+        )
+        .await;
+        let list = SignerListSet::new(address.as_str(), 2)
+            .with_signer_entries(
+                members
+                    .iter()
+                    .map(|(_, a)| SignerEntry::new(a.as_str(), 1))
+                    .collect::<Vec<_>>(),
+            )
+            .to_json()
+            .unwrap();
+        env.note(
+            "signer-list",
+            &format!("SignerListSet: two {what} members, quorum 2"),
+            "our SDK sign_and_submit (secp256k1)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        env.sign_and_submit(&list, &approver).await.unwrap();
+
+        let tx = multisigned_batch(&env, &outer, &address, members, 2_000_000).await;
+        let signed = env.defs.scope(|| sign_transaction(&tx, &outer)).unwrap();
+        assert!(signed["BatchSigners"][0]["BatchSigner"]
+            .get("SigningPubKey")
+            .is_none());
+        assert_eq!(
+            env.defs
+                .scope(|| verify_transaction_with_keys(&signed, &lookup))
+                .unwrap(),
+            SignatureCheck::Valid
+        );
+        env.note(
+            what,
+            &format!(
+                "Batch (all or nothing): the outer account and the approving account pay each \
+                 other; the approver's BatchSigner is multi-signed by two {what} members, with no \
+                 SigningPubKey of its own"
+            ),
+            "our SDK batch::sign_batch_for per member, multisigned_batch_signer, \
+             add_batch_signers; the outer account sign_transaction (secp256k1)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"), "{what}");
+        done.push(json!({"members": what, "fee": signed["Fee"],
+            "nested_signers": members.len(), "ledger": result.ledger_index,
+            "batch_signer_has_signing_pub_key": false}));
+        approvers.push(address);
+    }
+    env.check(
+        "Batch with a multi-signed BatchSigner, per key type",
+        json!(done),
+    );
+
+    // The form an SDK before 0.9 wrote, built by hand from the SDK's own
+    // BatchSigner: an empty SigningPubKey beside the Signers.
+    let (what, members) = &kinds[0];
+    let new_form = multisigned_batch(&env, &outer, &approvers[0], members, 3_000_000).await;
+    let mut old_form = new_form.clone();
+    old_form["BatchSigners"][0]["BatchSigner"]["SigningPubKey"] = json!("");
+    // The SDK's offline check applies no amendment rules: it takes both.
+    assert!(env
+        .defs
+        .scope(|| batch::verify_batch_signers(&old_form))
+        .unwrap());
+    let old_signed = env
+        .defs
+        .scope(|| sign_transaction(&old_form, &outer))
+        .unwrap();
+    let intent = format!(
+        "the same kind of Batch in the form an SDK before 0.9 wrote: the multi-signed \
+         BatchSigner ({what} members) carries SigningPubKey \"\" beside its Signers"
+    );
+    let signed_by = "our SDK (the members' and the outer account's signatures); the empty \
+                     SigningPubKey put into the BatchSigner by hand";
+    let outcome = if fix {
+        env.note(
+            "old-form",
+            &intent,
+            signed_by,
+            "temBAD_SIGNATURE",
+            NOT_IN_LEDGER,
+        );
+        let answer = env.submit_raw(&env.blob(&old_signed)).await;
+        assert_eq!(answer["engine_result"], "temBAD_SIGNATURE", "{answer}");
+        // The same batch (the same inner transactions and signatures) as the
+        // SDK writes it.
+        let signed = env
+            .defs
+            .scope(|| sign_transaction(&new_form, &outer))
+            .unwrap();
+        env.note(
+            "new-form",
+            "the same Batch as the SDK writes it: the BatchSigner without SigningPubKey",
+            "our SDK batch::sign_batch_for per member, multisigned_batch_signer, \
+             add_batch_signers; the outer account sign_transaction (secp256k1)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        json!({"fixCleanup3_5_0": true, "old_form": answer["engine_result"].clone(),
+            "new_form": "tesSUCCESS", "new_form_ledger": result.ledger_index})
+    } else {
+        env.note("old-form", &intent, signed_by, "tesSUCCESS", "tesSUCCESS");
+        let result = env.submit_and_wait(&env.blob(&old_signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        json!({"fixCleanup3_5_0": false, "old_form": "tesSUCCESS",
+            "old_form_ledger": result.ledger_index})
+    };
+    env.check("the old BatchSigner form (empty SigningPubKey)", outcome);
+    env.finish().await;
+}
+
 /// Validator manifests on the ledger (`OnChainManifests`): `autofill` makes a
 /// typed `SetManifest` the canonical envelope (`SetManifest::envelope`),
 /// which `submit_and_wait` applies without a `LastLedgerSequence`; `submit
@@ -1550,8 +1855,11 @@ async fn witness_separation_omits_signatures_and_the_sdk_reads_it() {
 /// A sponsor that signs through its signer list (the `Sponsor` amendment):
 /// two members, one an ML-DSA-44 key, sign with `sign_for_sponsor`,
 /// `add_sponsor_signers` combines them, the sender signs, and the server
-/// applies it with the sponsor paying the fee. Skipped where `Sponsor` is
-/// not enabled (the referee configurations do not enable it).
+/// applies it with the sponsor paying the fee. Then another with an empty
+/// `SigningPubKey` put beside the `Signers` of its `SponsorSignature`:
+/// refused with `temBAD_SIGNATURE` where `fixCleanup3_5_0` is enabled,
+/// applied where it is not. Skipped where `Sponsor` is not enabled (the
+/// referee configurations do not enable it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multisigned_sponsor_signature_is_applied() {
     let Some(mut env) = Env::new("sponsor").await else {
@@ -1627,6 +1935,66 @@ async fn a_multisigned_sponsor_signature_is_applied() {
     env.check(
         "sponsor",
         json!({"rules": format!("{rules:?}"), "fee": env.base_fee * 3}),
+    );
+
+    // The form an SDK writing an empty SigningPubKey beside the Signers of a
+    // multi-signed object (as before 0.9 for a BatchSigner) would give a
+    // SponsorSignature: refused with temBAD_SIGNATURE where fixCleanup3_5_0
+    // is enabled (preflight1Sponsor calls preflightCheckSigningKeys,
+    // Transactor.cpp:270-276 at ab285170bf), applied where it is not.
+    let fix = env.enabled("fixCleanup3_5_0").await;
+    let mut old = AccountSet::new(sender.classic_address()).to_json().unwrap();
+    old["Sponsor"] = json!(sponsor_account.classic_address());
+    old["SponsorFlags"] = json!(1);
+    env.autofill(&mut old).await.unwrap();
+    old["Fee"] = json!((env.base_fee * 3).to_string());
+    old["SigningPubKey"] = json!(hex::encode_upper(sender.public_key()));
+    let signatures = [&member_a, &member_b]
+        .into_iter()
+        .map(|member| {
+            env.defs
+                .scope(|| sponsor::sign_for_sponsor(&old, &member.classic_address(), member, rules))
+                .unwrap()
+        })
+        .collect();
+    sponsor::add_sponsor_signers(&mut old, signatures).unwrap();
+    assert!(old["SponsorSignature"].get("SigningPubKey").is_none());
+    old["SponsorSignature"]["SigningPubKey"] = json!("");
+    assert!(env
+        .defs
+        .scope(|| sponsor::verify_sponsor_signature(&old, rules))
+        .unwrap());
+    let signed = env.defs.scope(|| sign_transaction(&old, &sender)).unwrap();
+    let intent = "AccountSet whose fee the sponsor pays, its multi-signed SponsorSignature \
+                  (secp256k1 + ML-DSA-44) carrying SigningPubKey \"\" beside its Signers";
+    let signed_by = "our SDK sponsor::sign_for_sponsor per member, add_sponsor_signers, then \
+                     sign_transaction (Ed25519); the empty SigningPubKey put in by hand";
+    let old_form = if fix {
+        env.note(
+            "sponsor-old-form",
+            intent,
+            signed_by,
+            "temBAD_SIGNATURE",
+            NOT_IN_LEDGER,
+        );
+        let answer = env.submit_raw(&env.blob(&signed)).await;
+        assert_eq!(answer["engine_result"], "temBAD_SIGNATURE", "{answer}");
+        answer["engine_result"].clone()
+    } else {
+        env.note(
+            "sponsor-old-form",
+            intent,
+            signed_by,
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        json!("tesSUCCESS")
+    };
+    env.check(
+        "sponsor: the old form (empty SigningPubKey)",
+        json!({"fixCleanup3_5_0": fix, "old_form": old_form}),
     );
     env.finish().await;
 }

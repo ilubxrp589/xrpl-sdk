@@ -126,27 +126,32 @@ Point `XRPL_PQ_XRPLD` at the admin RPC port of a **standalone** `xrpld`
 and stopped after it: the tests fund accounts from the standalone genesis
 account and close ledgers themselves (`ledger_accept`). The server's
 `server_definitions` decide what runs: under the develop numbers
-(`xrplf/quantum` @`683bd971f0`) the ML-DSA-44 checks, under AlphaNet's
-(`xrplf/alphanet-uov-falcon` @`8b755aec22`) the UOV, Falcon-512 and ML-DSA-44
-checks; a check that needs an amendment the server has not enabled says so
-and passes. The tests take turns (one ledger, one genesis account).
+(`xrplf/quantum` @`683bd971f0`, or @`ab285170bf` with rippled 3.5.0 merged
+in) the ML-DSA-44 checks, under AlphaNet's (`xrplf/alphanet-uov-falcon`
+@`8b755aec22`) the UOV, Falcon-512 and ML-DSA-44 checks; a check that needs
+an amendment the server has not enabled says so and passes, and where an
+outcome depends on `fixCleanup3_5_0` the test reads whether it is enabled
+and expects that outcome. The tests take turns (one ledger, one genesis
+account).
 
 | Test | What it proves |
 |---|---|
-| `codec_definitions_are_the_servers_and_check_their_hash` | `codec_definitions` / `from_server_definitions` read the server's numbers, refuse a cut answer, and agree with the bundled profile on every post-quantum item and `PqResult` |
+| `codec_definitions_are_the_servers_and_check_their_hash` | `codec_definitions` / `from_server_definitions` read the server's numbers, refuse a cut answer, and agree with the bundled profile on every post-quantum item and `PqResult`; under the develop numbers the bundled definitions (3.5.0's and the post-quantum items) agree with the server's on every item both have |
 | `autofill_prices_a_pq_key_set_and_submit_and_wait_applies_it` | `autofill`'s `PQKeySet` fee is the profile's (one drop less is `telINSUF_FEE_P`), both proofs apply through `submit_and_wait`, the fee charged is exactly autofill's, and the answer reads back as the typed model |
 | `ledger_entry_finds_a_published_key_by_every_form` | every `ledger_entry` form the server takes finds the entry (and the forms it does not take are refused), typed as `PQPublicKey` |
 | `submit_and_wait_applies_each_algorithm` | `sign_and_submit` with each algorithm the server has, by key and by reference |
 | `multisigning_takes_every_key_type` | `autofill_for_multisigning`, `sign_for_multisigning` with every key type, `collect_signers_with_keys`, through `submit_and_wait` and `submit_multisigned` |
 | `manifests_go_on_the_ledger_and_read_back` | `autofill` of a typed `SetManifest` gives `SetManifest::envelope`, `submit_and_wait` applies it, `submit {manifest}` builds the same bytes, `manifest_entry` by every form, typed `Manifest` entries, the profile's `tefPAST_MANIFEST_SEQ`, and a fee off by one refused at ingress |
 | `witness_separation_omits_signatures_and_the_sdk_reads_it` | under `WitnessSeparation`: `verified_ledger`, `verify_ledger_response` of an API version 1 binary answer, and `signatures_omitted` |
-| `a_multisigned_sponsor_signature_is_applied` | `sign_for_sponsor` and `add_sponsor_signers` (needs the `Sponsor` amendment) |
+| `a_batch_with_a_multisigned_batch_signer_is_applied` | a `Batch` whose other account approves through its signer list (`sign_batch_for`, `multisigned_batch_signer`, `add_batch_signers`), one per key type the server takes for the members (by key and by reference); the `BatchSigner` has no `SigningPubKey`. The old form (`SigningPubKey: ""` beside the `Signers`) is `temBAD_SIGNATURE` under `fixCleanup3_5_0` and applied without it (needs `BatchV1_1`) |
+| `a_multisigned_sponsor_signature_is_applied` | `sign_for_sponsor` and `add_sponsor_signers`; the old form of the `SponsorSignature` as for a `BatchSigner` (needs the `Sponsor` amendment) |
 
 `XRPL_PQ_RECORD=<file>` appends every submission (its intent, the expected
 and the actual outcome, read back with `tx`) and every `ledger_entry` answer
 to a JSON record, which the post-quantum lab's transaction log reads.
 `docs/post-quantum/sdk-quality-2026-12-09.md` has the runs and their
-results.
+results, and `docs/post-quantum/sdk-090-merge-2026-12-09.md` the runs with
+`fixCleanup3_5_0` after the 0.9.0 merge.
 
 ## Fuzzing
 
