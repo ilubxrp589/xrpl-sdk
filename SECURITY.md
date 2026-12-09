@@ -36,7 +36,11 @@ This section states what the code does; each claim is covered by tests.
   crypto code logs anything; clients log the server's host, never a URL
   (URLs can hold API keys), and transport errors leave the URL out.
 - secp256k1 signs only a 32-byte hash and verifies only 33-byte compressed
-  keys and low-S signatures; Ed25519 verification is strict.
+  keys and low-S signatures; Ed25519 verification is strict. Signing and
+  verifying both refuse a weak Ed25519 key (a point of small order, or a
+  `y` that is not reduced: anyone can sign for one), as `rippled` 3.5.0
+  does once `fixCleanup3_5_0` is enabled; signing has refused it since
+  0.9.1.
 - Rust may leave copies of moved bytes that are not wiped, and in
   WebAssembly the page's JavaScript can read all of memory: treat the
   process as able to see its keys.
