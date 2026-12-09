@@ -24,7 +24,7 @@ assert_eq!(again.as_bytes(), seed.as_bytes());
 # Ok::<(), xrpl_core::CoreError>(())
 ```
 
-New seeds come from the operating system's random source (`OsRng`;
+New seeds come from the operating system's random source (`SysRng`;
 WebCrypto in the browser), never from a user-space generator, so a process
 that forks cannot hand its children its own next seed.
 
