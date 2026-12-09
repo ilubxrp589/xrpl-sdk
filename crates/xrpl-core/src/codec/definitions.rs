@@ -144,11 +144,13 @@ pub(crate) const UINT64_BASE_TEN: &[&str] = &[
 /// `xrpld` built from that commit. Nothing else of that branch was added.
 /// None of them takes a number 3.5.0 uses (3.5.0's new items stop below
 /// them: `ProposalID` Hash256 42, Blobs 47-50, `ProposedTransaction`
-/// STObject 39), and `xrplf/quantum` at `ab285170bf`, which merged the
-/// 3.5.0 release, answers the same number for every item here (its
-/// `server_definitions`, 2026-12-09). The additions change no existing
-/// code, field or bytes: a network without the new transactions never sends
-/// them. These are [`Definitions::develop`].
+/// STObject 39). `xrplf/quantum` at `ab285170bf`, which merged the 3.5.0
+/// release, gives the same number and flags for each of the 714 items its
+/// `server_definitions` shares with these, and has none these lack
+/// (2026-12-09); it lacks only the 33 items of the XChain bridge, which
+/// XRPLF's develop removed and the 3.5.0 release still has. The additions
+/// change no existing code, field or bytes: a network without the new
+/// transactions never sends them. These are [`Definitions::develop`].
 ///
 /// ```
 /// use xrpl_core::codec::definitions::DEFINITIONS_JSON;

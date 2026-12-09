@@ -259,6 +259,17 @@ may break the API, and says so under "Changed (breaking)").
   invalid key length before).
 
 ### Fixed
+- **0.9.0 merged into the post-quantum branch (2026-12-09).** Everything in
+  [v0.9.0] below now holds with the `pq` and `falcon` features too; above
+  all, a multi-signed `BatchSigner` carries no `SigningPubKey`, where this
+  branch wrote `""`, which `xrpld` refuses with `temBAD_SIGNATURE` once
+  `fixCleanup3_5_0` is enabled. Proven against `xrplf/quantum` @`ab285170bf`
+  with the amendment on: a `Batch` with a multi-signed `BatchSigner` of
+  each key type (secp256k1, Ed25519, ML-DSA-44 by key and by `F1`
+  reference; UOV and Falcon-512 on AlphaNet's code) applied, the old form
+  refused, and the same for a multi-signed `SponsorSignature`. The develop
+  definitions are 3.5.0's with the post-quantum items added. See
+  `docs/post-quantum/sdk-090-merge-2026-12-09.md`.
 - `ledger::verify_ledger_response` reads API version 1's binary `ledger`
   answer (the metadata in `meta`, as hex), and says, when a transaction has
   no binary metadata, that the ledger was not asked for with `binary`. It
