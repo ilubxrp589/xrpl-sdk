@@ -8,7 +8,8 @@ may break the API, and says so under "Changed (breaking)").
 ## [Unreleased]
 
 Nothing changes in what the crates do or what their docs show: the doc
-examples and the docs now also build with the smaller feature sets.
+examples and the docs now also build with the smaller feature sets, and CI
+checks that they do.
 
 ### Fixed
 - **Every doc example compiles with every feature set.** Fourteen examples
@@ -41,6 +42,17 @@ examples and the docs now also build with the smaller feature sets.
   with all features on (CI's Docs job, also built as docs.rs builds it), and
   that build has every item a smaller one has. The docs on docs.rs are
   unchanged.
+
+### Docs and project
+- **CI tests and documents every feature set**, so neither of the above can
+  come back. **Feature tests** runs the client's and the SDK's unit,
+  integration and doc tests with no transport, `http` only and `ws` only (the
+  feature sets the Features job already lints). **Docs (feature sets)**
+  builds core's docs without `std`, and the client's and the SDK's with
+  those three feature sets, with `-D warnings`. Both run beside the other
+  jobs.
+- CONTRIBUTING.md says how a doc example names the feature it needs (a
+  hidden `#[cfg(feature = …)]` line), and how to run the two checks locally.
 
 ## [v0.9.1] (2026-12-09)
 
