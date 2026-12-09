@@ -227,6 +227,7 @@ pub fn compressed_public_key(public_key: &[u8]) -> Result<Vec<u8>, CoreError> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[cfg(feature = "std")]
     #[test]
     fn a_high_s_signature_becomes_the_low_s_one() {
         use k256::elliptic_curve::ops::Neg;
@@ -286,6 +287,7 @@ mod tests {
         assert!(!invalid);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn secp256k1_derive_sign_verify_roundtrip() {
         // Generate a random secp256k1 seed and verify full round-trip

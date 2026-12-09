@@ -308,6 +308,7 @@ mod tests {
         assert!(!invalid);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn ed25519_derive_sign_verify_roundtrip() {
         // Generate a random Ed25519 seed and verify full round-trip

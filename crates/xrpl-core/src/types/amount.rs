@@ -569,6 +569,7 @@ impl<'de> Deserialize<'de> for Amount {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "std")]
     #[test]
     fn amounts_round_trip_rippled_json() {
         // The three shapes rippled's JSON uses (STAmount::getJson).
@@ -625,6 +626,7 @@ mod tests {
         assert_eq!(large.to_decimal(), "1000000");
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn amount_xrp_serde() {
         let amt = Amount::Xrp(1_000_000);
@@ -634,6 +636,7 @@ mod tests {
         assert_eq!(back, Amount::Xrp(1_000_000));
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn amount_iou_serde() {
         let amt = Amount::Iou {

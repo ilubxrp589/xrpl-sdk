@@ -3,6 +3,8 @@
 //! xrpl.js tests against): 34 transactions and 261 ledger entries, each a JSON
 //! object with the bytes it must encode to. Both directions must hold: the JSON
 //! encodes to exactly those bytes, and the bytes decode to exactly that JSON.
+// The codec and the ledger module need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::Value;

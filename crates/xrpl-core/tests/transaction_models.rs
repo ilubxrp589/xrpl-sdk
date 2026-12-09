@@ -3,6 +3,8 @@
 //! 51 transaction types). Each must parse strictly into its own type (no
 //! field dropped), serialize back to exactly the same JSON, encode to the
 //! same bytes, and hash to the ID the ledger gave it.
+// The codec, the hashes and the transaction models need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::Value;

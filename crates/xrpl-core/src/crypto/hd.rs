@@ -266,6 +266,8 @@ pub(crate) fn derive_extended(
 mod tests {
     use super::*;
     use crate::crypto::mnemonic::{tests::trezor_vectors, Mnemonic};
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
 
     /// The chain code and private key of an `xprv…` string.
     fn parse_xprv(xprv: &str) -> ([u8; 32], [u8; 32]) {

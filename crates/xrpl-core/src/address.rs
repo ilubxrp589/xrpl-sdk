@@ -820,6 +820,7 @@ mod tests {
         assert!(decode_account_id(addr).is_err());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn seed_secp256k1_roundtrip() {
         // Generate random 16 bytes and round-trip through encode/decode
@@ -837,6 +838,7 @@ mod tests {
         assert_eq!(re_encoded, encoded);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn seed_ed25519_roundtrip() {
         // Generate random 16 bytes and round-trip through encode/decode
@@ -853,6 +855,7 @@ mod tests {
         assert_eq!(re_encoded, encoded);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn seed_detect_key_type() {
         use rand::RngCore;
@@ -888,6 +891,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_huge_string_is_refused_before_decoding() {
         let huge = "p".repeat(200_000);

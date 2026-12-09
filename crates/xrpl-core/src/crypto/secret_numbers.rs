@@ -139,6 +139,8 @@ fn digit_char(d: u32) -> u8 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
 
     // The xrpl.js vector; `rippled`'s `wallet_propose` with this seed gives
     // the public keys the wallet tests check.

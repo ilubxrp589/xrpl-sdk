@@ -41,10 +41,11 @@ Node.js), the docs as docs.rs builds them, `cargo package`, a SemVer check
 against the latest release, a security audit of the dependencies and a short
 fuzzing run of every target. It also tests and documents the client and the
 SDK with each smaller feature set (no transport, `http` only, `ws` only), and
-documents core without `std`:
+tests and documents core without `std`:
 
 ```bash
 cargo test -p halcyon-xrpl-sdk --no-default-features --features ws
+cargo test -p halcyon-xrpl-core --no-default-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p halcyon-xrpl-core --no-default-features
 ```
 
@@ -59,6 +60,13 @@ compiles to nothing without the feature and is tested as before with it:
 - `# #[cfg(not(feature = "http"))] fn main() {}` and
   `# #[cfg(feature = "http")]` above its `fn main`, when the example has its
   own `main`.
+
+In core, a test that needs `std` (`Seed::generate`, the codec, JSON, the
+typed transactions) has `#[cfg(feature = "std")]` above its `#[test]` (an
+integration test file, `#![cfg(feature = "std")]` at the top), and a doc
+example that does is wrapped in `# #[cfg(feature = "std")] {` … `# }`, as
+above. A test that only needs `to_string` imports `alloc::string::ToString`
+under `#[cfg(not(feature = "std"))]` instead.
 
 Add a line to [CHANGELOG.md](CHANGELOG.md) under **Unreleased**: what changed
 for someone using the SDK, in plain words. A breaking change says so and
