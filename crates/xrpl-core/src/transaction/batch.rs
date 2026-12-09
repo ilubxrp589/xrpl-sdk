@@ -8,7 +8,12 @@
 //!
 //! 1. Each inner transaction is marked with `tfInnerBatchTxn`, has a `Fee` of
 //!    `"0"`, an empty `SigningPubKey`, no signature, and either a `Sequence`
-//!    or a `TicketSequence` ([`inner_transaction`] does the marking).
+//!    or a `TicketSequence` ([`inner_transaction`] does the marking). On a
+//!    network whose ID is above 1024 it also carries that `NetworkID`, as
+//!    the outer `Batch` does, and on one of 1024 or less neither carries one:
+//!    `rippled` checks each inner transaction as a transaction of its own and
+//!    refuses the batch otherwise (`temINVALID_INNER_BATCH`). `autofill` in
+//!    `xrpl-client` sets it on both.
 //! 2. The outer `Batch` carries them in `RawTransactions` (2 to 8) and pays
 //!    for all of them ([`batch_fee`]).
 //! 3. Every account other than the outer one that has an inner transaction
@@ -102,7 +107,9 @@ pub const MAX_NESTED_SIGNERS: usize = 32;
 /// `SigningPubKey` to `""`, and drop any signature. Its `Sequence` (or
 /// `TicketSequence`, with `Sequence` 0) must be set by the caller: the outer
 /// `Batch` uses its account's next sequence, so an inner transaction from the
-/// same account uses the one after.
+/// same account uses the one after. So must its `NetworkID` on a network
+/// whose ID is above 1024 (the [module documentation](self), step 1); the
+/// one `tx` has is kept.
 ///
 /// ```
 /// use serde_json::json;
@@ -342,7 +349,7 @@ pub fn batch_signing_data(batch: &Value) -> Result<Vec<u8>, CoreError> {
 ///
 /// The errors of [`batch_signing_data`], and the key's own
 /// ([`CoreError::SigningKeyFailed`] for a public key the XRP Ledger does not
-/// take).
+/// take, or a weak Ed25519 key).
 pub fn sign_batch<K: SigningKey + ?Sized>(
     batch: &Value,
     key: &K,
