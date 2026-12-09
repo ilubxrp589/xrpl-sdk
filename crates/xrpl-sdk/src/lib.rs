@@ -36,6 +36,8 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(not(feature = "http"))] fn main() {}
+//! # #[cfg(feature = "http")]
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let wallet = generate_faucet_wallet(FaucetNetwork::Testnet).await?;
@@ -180,6 +182,7 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(feature = "http")]
 //! # async fn run(client: &XrplHttpClient, alice: &Wallet, bob: &Wallet) -> Result<(), Box<dyn std::error::Error>> {
 //! // Alice pays Bob 5 XRP and Bob pays Alice 2 XRP, all or nothing.
 //! let pay_bob: Tx = models::Payment::new(alice.classic_address(), bob.classic_address(), Amount::Xrp(5_000_000)).into();
@@ -218,6 +221,7 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(feature = "http")]
 //! # async fn run(client: &XrplHttpClient, alice: &Wallet, carol: &Wallet, broker_id: Hash256) -> Result<(), Box<dyn std::error::Error>> {
 //! // Carol borrows 10 XRP from the broker Alice owns.
 //! let mut tx = models::LoanSet::new(carol.classic_address(), broker_id, "10000000").to_json()?;
@@ -269,6 +273,7 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(feature = "http")]
 //! # async fn run() -> Result<(), ClientError> {
 //! let client = XrplHttpClient::new("https://xrplcluster.com")?;
 //!
@@ -307,6 +312,7 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(feature = "http")]
 //! # async fn run() -> Result<(), ClientError> {
 //! let client = XrplHttpClient::new("https://xrplcluster.com")?;
 //! let outcome = client
@@ -326,6 +332,7 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(feature = "ws")]
 //! # async fn run() -> Result<(), ClientError> {
 //! let ws = XrplWsClient::connect("wss://xrplcluster.com").await?;
 //! let mut ledgers = ws.subscribe_ledger().await?;
@@ -363,6 +370,8 @@
 //! ```no_run
 //! use xrpl_sdk::*;
 //!
+//! # #[cfg(not(feature = "http"))] fn main() {}
+//! # #[cfg(feature = "http")]
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let client = BlockingClient::new("https://xrplcluster.com")?;
 //!     let info = client.account_info("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", LedgerIndex::Validated)?;
@@ -556,6 +565,15 @@
 #![warn(missing_docs)]
 // docs.rs labels each feature- or platform-gated item with what it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Without `http` or `ws` the crate docs still name what they leave out
+// (`XrplHttpClient`, `XrplWsClient`, `BlockingClient`,
+// `generate_faucet_wallet`): those links have nothing to point to and show as
+// plain names. Every one is checked with both features on (CI's Docs job,
+// built as docs.rs builds it), which has every item a smaller feature set has.
+#![cfg_attr(
+    not(all(feature = "http", feature = "ws")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 /// Wallets: keys and address, signing, multi-signing, batches, loan co-signing and channel claims.
 pub mod wallet;
@@ -647,6 +665,7 @@ pub async fn generate_faucet_wallet(network: FaucetNetwork) -> Result<Wallet, Cl
 /// ```no_run
 /// use xrpl_sdk::*;
 ///
+/// # #[cfg(feature = "http")]
 /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// let wallet = generate_faucet_wallet(FaucetNetwork::Testnet).await?;
 /// let client = XrplHttpClient::new(FaucetNetwork::Testnet.rpc_url())?;
