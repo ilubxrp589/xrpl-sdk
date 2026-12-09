@@ -56,6 +56,27 @@ checks that they do.
   with all features on (CI's Docs job, also built as docs.rs builds it), and
   that build has every item a smaller one has. The docs on docs.rs are
   unchanged.
+- **`halcyon-xrpl-core`'s tests build and pass without `std`.**
+  `cargo test -p halcyon-xrpl-core --no-default-features` did not compile
+  (47 errors in the unit tests alone, more in the integration tests), and
+  15 doc examples failed: tests and examples that use what only a `std`
+  build has (`Seed::generate`, `rand`, the codec, signing a JSON
+  transaction, the typed transactions and ledger entries, `std::time`), and
+  tests that call `to_string` without the import a `no_std` build needs.
+  Each test that needs `std` now has `#[cfg(feature = "std")]` (the five
+  integration test files that need it, `#![cfg(feature = "std")]`), each
+  such doc example is wrapped in a hidden `# #[cfg(feature = "std")] {` …
+  `# }`, and the tests that need only `to_string` import `ToString` from
+  `alloc`. Without `std`, 68 unit tests, the 2 key-backup tests and 145 doc
+  examples now run and pass, among them the known-answer tests for keys,
+  addresses and signatures (`rippled`'s `wallet_propose` keys and
+  addresses for 23 seeds, xrpl.js's ripple-keypairs fixtures, the BIP-39
+  and BIP-32 reference vectors). With `std` (the default) every test runs
+  as before: 222 unit, 22 integration and 683 doc tests. Only test code
+  and hidden doc lines change, so nothing changes for anyone using the SDK,
+  and the docs read the same. CI's **Feature tests** job now runs core's
+  tests without `std` too, and CONTRIBUTING.md says how to mark a test or
+  example that needs `std`.
 
 ### Docs and project
 - **CI tests and documents every feature set**, so neither of the above can

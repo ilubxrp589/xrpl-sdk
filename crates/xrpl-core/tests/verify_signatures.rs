@@ -5,6 +5,8 @@
 //! `rippled`'s transactions with the same key to the same signature, byte
 //! for byte.
 
+// Signing a JSON transaction needs the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::Value;

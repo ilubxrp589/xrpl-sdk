@@ -4,6 +4,7 @@
 //! writes (`#[serde(transparent)]`), and keeping every bit, named or not.
 //!
 //! ```
+//! # #[cfg(feature = "std")] {
 //! use xrpl_core::flags::Flags;
 //! use xrpl_core::transaction::models::PaymentFlags;
 //!
@@ -11,12 +12,14 @@
 //! assert!(flags.contains(PaymentFlags::PARTIAL_PAYMENT));
 //! assert_eq!(flags.bits(), 0x0003_0000);
 //! assert_eq!(format!("{flags:?}"), "PaymentFlags(NO_RIPPLE_DIRECT | PARTIAL_PAYMENT)");
+//! # }
 //! ```
 
 /// What every flags type offers. Implemented by the flags types this crate
 /// generates (`PaymentFlags`, `AccountRootFlags`, …).
 ///
 /// ```
+/// # #[cfg(feature = "std")] {
 /// use xrpl_core::flags::Flags;
 /// use xrpl_core::transaction::models::PaymentFlags;
 ///
@@ -29,6 +32,7 @@
 /// assert!(flags.contains(PaymentFlags::PARTIAL_PAYMENT));
 /// assert!(PaymentFlags::ALL.contains(PaymentFlags::PARTIAL_PAYMENT));
 /// assert_eq!(describe(flags), "0x01020000 (1 unknown)");
+/// # }
 /// ```
 pub trait Flags: Copy + Default + Eq + core::fmt::Debug + Into<u32> {
     /// Every flag this version names.
@@ -37,35 +41,41 @@ pub trait Flags: Copy + Default + Eq + core::fmt::Debug + Into<u32> {
     /// The flags of `bits`, every bit kept (named or not).
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::flags::Flags;
     /// use xrpl_core::transaction::models::PaymentFlags;
     ///
     /// // A Payment's `Flags` as rippled writes it.
     /// let flags = PaymentFlags::from_bits(131072);
     /// assert_eq!(flags, PaymentFlags::PARTIAL_PAYMENT);
+    /// # }
     /// ```
     fn from_bits(bits: u32) -> Self;
 
     /// The flags as the `u32` `rippled` writes.
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::flags::Flags;
     /// use xrpl_core::transaction::models::PaymentFlags;
     ///
     /// let flags = PaymentFlags::PARTIAL_PAYMENT | PaymentFlags::LIMIT_QUALITY;
     /// assert_eq!(flags.bits(), 0x0006_0000);
+    /// # }
     /// ```
     fn bits(self) -> u32;
 
     /// Whether every flag of `other` is set.
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::flags::Flags;
     /// use xrpl_core::transaction::models::PaymentFlags;
     ///
     /// let flags = PaymentFlags::PARTIAL_PAYMENT | PaymentFlags::NO_RIPPLE_DIRECT;
     /// assert!(flags.contains(PaymentFlags::PARTIAL_PAYMENT));
     /// assert!(!flags.contains(PaymentFlags::PARTIAL_PAYMENT | PaymentFlags::LIMIT_QUALITY));
+    /// # }
     /// ```
     fn contains(self, other: Self) -> bool {
         self.bits() & other.bits() == other.bits()
@@ -74,11 +84,13 @@ pub trait Flags: Copy + Default + Eq + core::fmt::Debug + Into<u32> {
     /// Whether no flag is set.
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::flags::Flags;
     /// use xrpl_core::transaction::models::PaymentFlags;
     ///
     /// assert!(PaymentFlags::default().is_empty());
     /// assert!(!PaymentFlags::PARTIAL_PAYMENT.is_empty());
+    /// # }
     /// ```
     fn is_empty(self) -> bool {
         self.bits() == 0
@@ -88,12 +100,14 @@ pub trait Flags: Copy + Default + Eq + core::fmt::Debug + Into<u32> {
     /// a newer `rippled`, or one set by mistake).
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::flags::Flags;
     /// use xrpl_core::transaction::models::PaymentFlags;
     ///
     /// assert_eq!(PaymentFlags::PARTIAL_PAYMENT.unknown_bits(), 0);
     /// // Bit 24 is no Payment flag.
     /// assert_eq!(PaymentFlags::from_bits(0x0102_0000).unknown_bits(), 0x0100_0000);
+    /// # }
     /// ```
     fn unknown_bits(self) -> u32 {
         self.bits() & !Self::ALL.bits()

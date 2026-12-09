@@ -273,6 +273,8 @@ impl<'de> Deserialize<'de> for Asset {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
 
     const ISSUER: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
     const MPT: &str = "000004C463C52827307480341125DA0577DEFC38405B0E3E";
