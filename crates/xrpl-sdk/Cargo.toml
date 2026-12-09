@@ -23,7 +23,7 @@ hex = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [features]
 default = ["http", "ws"]
@@ -136,3 +136,9 @@ required-features = ["http"]
 [[test]]
 name = "live_testnet"
 required-features = ["http"]
+
+# The client and SDK helpers against a standalone xrpld of XRPLF's
+# post-quantum branches, when XRPL_PQ_XRPLD names one (skipped otherwise).
+[[test]]
+name = "pq_xrpld"
+required-features = ["http", "pq"]

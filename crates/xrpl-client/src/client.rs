@@ -426,6 +426,96 @@ fn capped_fee(fee: u64, max: u64) -> Result<u64, ClientError> {
     Ok(fee)
 }
 
+/// The part of [`Client::autofill`] for a `SetManifest`, whose envelope has
+/// one canonical form (`SetManifest::preflight`, `SetManifest.cpp:191-238`
+/// at XRPLF's `xrplf/quantum` `683bd971f0`): the canonical `Fee` at the
+/// voted base fee (`fee`'s `base_fee`, never the open-ledger fee:
+/// `canonicalSetManifestFee`, `SetManifest.cpp:159-189`), the master
+/// account's `Sequence` in the open ledger (0 when it has none; always 0 on
+/// AlphaNet, `SetManifest.cpp:64-81` at `8b755aec22`), `NetworkID` above
+/// 1024, empty `SigningPubKey` and `TxnSignature`, and no
+/// `LastLedgerSequence`, which would make it another transaction.
+async fn fill_set_manifest<C: Client + ?Sized>(
+    client: &C,
+    tx: &mut Value,
+    account: &str,
+    profile: Option<xrpl_core::codec::definitions::Profile>,
+    definitions: &xrpl_core::codec::Definitions,
+) -> Result<(), ClientError> {
+    use xrpl_core::codec::definitions::Profile;
+    let missing = |tx: &Value, field: &str| tx.get(field).is_none_or(Value::is_null);
+    let manifest = tx
+        .get("Manifest")
+        .ok_or_else(|| ClientError::InvalidRequest("a SetManifest carries its Manifest".into()))?;
+    let manifest_len = definitions.encode(manifest)?.len();
+    let (need_fee, need_seq, need_network) = (
+        missing(tx, "Fee"),
+        missing(tx, "Sequence"),
+        missing(tx, "NetworkID"),
+    );
+    let fee_fut = async {
+        if need_fee {
+            client.fee().await.map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let seq_fut = async {
+        if !need_seq || profile == Some(Profile::AlphaNet) {
+            return Ok(0);
+        }
+        match client.account_info(account, LedgerIndex::Current).await {
+            Ok(info) => Ok(info.account_data.sequence),
+            Err(ClientError::RpcError { code, .. }) if code == "actNotFound" => Ok(0),
+            Err(e) => Err(e),
+        }
+    };
+    let network_fut = async {
+        if need_network {
+            client.server_info().await.map(|r| r.info.network_id)
+        } else {
+            Ok(None)
+        }
+    };
+    let (fee, sequence, network_id) =
+        futures::future::try_join3(fee_fut, seq_fut, network_fut).await?;
+    let fee = match fee {
+        Some(fee) => {
+            let base = parse_drops("base_fee", &fee.drops.base_fee)?;
+            let drops = xrpl_core::manifest::set_manifest_fee_drops(base, manifest_len)
+                .ok_or_else(|| {
+                    ClientError::UnexpectedResponse(format!(
+                        "no canonical SetManifest fee for a {manifest_len}-byte manifest at a \
+                         base fee of {base} drops"
+                    ))
+                })?;
+            Some(capped_fee(drops, client.max_fee_drops())?)
+        }
+        None => None,
+    };
+    let need_signing_key = missing(tx, "SigningPubKey");
+    let need_signature = missing(tx, "TxnSignature");
+    let obj = tx.as_object_mut().ok_or_else(|| {
+        ClientError::InvalidRequest("the transaction is not a JSON object".into())
+    })?;
+    if need_seq {
+        obj.insert("Sequence".into(), json!(sequence));
+    }
+    if let Some(id) = network_id.filter(|id| *id > 1024) {
+        obj.insert("NetworkID".into(), json!(id));
+    }
+    if let Some(fee) = fee {
+        obj.insert("Fee".into(), json!(fee.to_string()));
+    }
+    if need_signing_key {
+        obj.insert("SigningPubKey".into(), json!(""));
+    }
+    if need_signature {
+        obj.insert("TxnSignature".into(), json!(""));
+    }
+    Ok(())
+}
+
 /// `Send` on native targets, nothing on `wasm32` (re-exported from
 /// `halcyon-xrpl-core`, where signing keys use it too).
 pub use xrpl_core::{MaybeSend, MaybeSync};
@@ -1649,6 +1739,17 @@ pub trait Client: Transport {
     /// `autofill_batch`). For a multi-signed transaction use
     /// [`Client::autofill_for_multisigning`], whose fee counts the signers.
     ///
+    /// A key-publishing `PQKeySet` (or `PublicKeySet`) is priced by the
+    /// rule of the definitions active at the call
+    /// (`xrpl_core::codec::Definitions::scope`): base fee × the key form's
+    /// bytes / 10 more under the develop numbers, one drop per byte more on
+    /// AlphaNet, each scaled by the load. A `SetManifest`, which carries no
+    /// signature and has one canonical form, gets that form: the canonical
+    /// `Fee` at the voted base fee (`fee`'s `base_fee`, base × (100 + 10 ×
+    /// the manifest's bytes), not scaled by load), the master account's
+    /// `Sequence` (0 if it has no account, and always 0 on AlphaNet), empty
+    /// `SigningPubKey` and `TxnSignature`, and **no** `LastLedgerSequence`.
+    ///
     /// ```
     /// # async fn run() -> Result<(), xrpl_client::ClientError> {
     /// # use serde_json::{json, Value};
@@ -1746,7 +1847,8 @@ pub trait Client: Transport {
         signers: u32,
     ) -> impl Future<Output = Result<(), ClientError>> + MaybeSend {
         // The definitions active at the call decide the publication fee.
-        let profile = xrpl_core::codec::definitions::Profile::active();
+        let definitions = xrpl_core::codec::Definitions::active();
+        let profile = definitions.profile();
         async move {
             let account = tx
                 .get("Account")
@@ -1755,6 +1857,14 @@ pub trait Client: Transport {
                     ClientError::InvalidRequest("the transaction has no Account".into())
                 })?
                 .to_string();
+            if tx.get("TransactionType").and_then(Value::as_str) == Some("SetManifest") {
+                if signers > 0 {
+                    return Err(ClientError::InvalidRequest(
+                        "a SetManifest carries no signature, so no signers".into(),
+                    ));
+                }
+                return fill_set_manifest(self, tx, &account, profile, &definitions).await;
+            }
             let missing = |tx: &Value, field: &str| tx.get(field).is_none_or(Value::is_null);
             let uses_ticket = !missing(tx, "TicketSequence");
             let need_seq = missing(tx, "Sequence");
@@ -1975,7 +2085,12 @@ pub trait Client: Transport {
     /// - [`ClientError::OutcomeUnknown`]: it may have been sent but the
     ///   outcome could not be learned; look it up by `hash` before replacing.
     ///
-    /// The blob must carry a `LastLedgerSequence` (autofill sets one). The
+    /// The blob must carry a `LastLedgerSequence` (autofill sets one), except
+    /// a `SetManifest` (the `OnChainManifests` amendment), whose canonical
+    /// envelope has none: it is waited on for [`LAST_LEDGER_OFFSET`]
+    /// validated ledgers, and if no ledger holds it by then the outcome is
+    /// [`ClientError::OutcomeUnknown`], never `TransactionExpired`, since
+    /// anyone may still relay the same envelope. The
     /// transaction is looked up by its ID computed here, never by the
     /// server's word; a preliminary result is never taken as final; and a
     /// transaction the server dropped (`telINSUF_FEE_P`,
@@ -2018,18 +2133,26 @@ pub trait Client: Transport {
             let hash = definitions
                 .scope(|| xrpl_core::hashes::hash_signed_tx(&tx))?
                 .to_string();
-            let last_ledger_sequence = tx
+            let last_ledger = tx
                 .get("LastLedgerSequence")
                 .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| {
-                    ClientError::Core(xrpl_core::CoreError::ValidationError(
-                        "submit_and_wait needs a LastLedgerSequence, or it could wait forever"
-                            .into(),
-                    ))
-                })?;
+                .and_then(|n| u32::try_from(n).ok());
+            // A SetManifest has one canonical form, without a LastLedgerSequence.
+            let unsigned_manifest =
+                tx.get("TransactionType").and_then(Value::as_str) == Some("SetManifest");
+            if last_ledger.is_none() && !unsigned_manifest {
+                return Err(ClientError::Core(xrpl_core::CoreError::ValidationError(
+                    "submit_and_wait needs a LastLedgerSequence, or it could wait forever".into(),
+                )));
+            }
             // Ledgers before this one were validated before the blob was sent.
             let first_ledger = self.validated_ledger_index().await?;
+            // Without a last ledger, wait LAST_LEDGER_OFFSET ledgers; a canonical
+            // SetManifest never expires, so not finding it then proves nothing.
+            let (last_ledger_sequence, can_expire) = match last_ledger {
+                Some(n) => (n, true),
+                None => (first_ledger.saturating_add(LAST_LEDGER_OFFSET), false),
+            };
             let unknown = |reason: String| ClientError::OutcomeUnknown {
                 hash: hash.clone(),
                 last_ledger_sequence,
@@ -2092,8 +2215,14 @@ pub trait Client: Transport {
                             let _ = self.request(&SubmitRequest::new(tx_blob)).await;
                         }
                     }
-                    Ok(Poll::Expired) => {
+                    Ok(Poll::Expired) if can_expire => {
                         return Err(ClientError::TransactionExpired(last_ledger_sequence))
+                    }
+                    Ok(Poll::Expired) => {
+                        return Err(unknown(format!(
+                            "the SetManifest is in no ledger up to {last_ledger_sequence}; it \
+                             carries no LastLedgerSequence, so it may still be applied later"
+                        )))
                     }
                     Ok(Poll::Unprovable) => {
                         return Err(unknown(format!(
@@ -3423,6 +3552,127 @@ mod tests {
         let mut t = publish.clone();
         mock("10").autofill(&mut t).await.unwrap();
         assert_eq!(t["Fee"], "10");
+    }
+
+    /// A `SetManifest` is filled in to its one canonical form: the fee at
+    /// `base_fee` (not the open-ledger fee), the master account's sequence
+    /// (0 when it has no account; always 0 on AlphaNet, without asking), no
+    /// `LastLedgerSequence`, empty `SigningPubKey` and `TxnSignature`: exactly
+    /// `SetManifest::envelope`.
+    #[tokio::test]
+    async fn autofill_fills_a_set_manifest_in_its_one_canonical_form() {
+        use xrpl_core::codec::Definitions;
+        use xrpl_core::crypto::{KeyType, Keypair, Seed};
+        use xrpl_core::transaction::models::{SetManifest, SignedManifest, TxModel};
+        let master = Keypair::from_seed(&Seed::from_bytes([1; 16], KeyType::Ed25519)).unwrap();
+        let signing = Keypair::from_seed(&Seed::from_bytes([2; 16], KeyType::Secp256k1)).unwrap();
+        let bytes = xrpl_core::manifest::sign_manifest(&master, &signing, 1, None).unwrap();
+        let model = SetManifest::new(
+            master.classic_address(),
+            SignedManifest::from_bytes(&bytes).unwrap(),
+        );
+        let fee = json!({"drops": {"base_fee": "10", "median_fee": "5000", "minimum_fee": "10",
+            "open_ledger_fee": "12"}});
+        let info = |seq: u32| {
+            json!({"account_data": {"Account": master.classic_address(), "Balance": "100000000",
+                "Flags": 0, "OwnerCount": 0, "Sequence": seq}})
+        };
+        let mock = Mock::default()
+            .reply("fee", fee.clone())
+            .reply("account_info", info(7))
+            .reply("server_info", json!({"info": {"network_id": 1}}));
+        let mut tx = model.to_json().unwrap();
+        mock.autofill(&mut tx).await.unwrap();
+        let canonical = SetManifest::envelope(&bytes, 7, 1, 10).unwrap();
+        assert_eq!(tx, canonical.to_json().unwrap());
+        assert_eq!(tx["Fee"], (10 * (100 + 10 * bytes.len())).to_string());
+        assert!(tx.get("LastLedgerSequence").is_none());
+        assert_eq!(
+            (tx["SigningPubKey"].clone(), tx["TxnSignature"].clone()),
+            (json!(""), json!(""))
+        );
+        // The master key's account does not exist yet: Sequence 0.
+        let mock = Mock::default()
+            .reply("fee", fee.clone())
+            .reply(
+                "account_info",
+                json!({"status": "error", "error": "actNotFound",
+                "error_message": "Account not found."}),
+            )
+            .reply("server_info", json!({"info": {"network_id": 1}}));
+        let mut tx = model.to_json().unwrap();
+        mock.autofill(&mut tx).await.unwrap();
+        assert_eq!(tx["Sequence"], 0);
+        // AlphaNet: Sequence 0 without asking, and its NetworkID.
+        let mock = Mock::default()
+            .reply("fee", fee.clone())
+            .reply("server_info", json!({"info": {"network_id": 24100}}));
+        let mut tx = model.to_json().unwrap();
+        let (m, t) = (&mock, &mut tx);
+        Definitions::alphanet()
+            .scope(move || m.autofill(t))
+            .await
+            .unwrap();
+        assert_eq!(tx["Sequence"], 0);
+        assert_eq!(tx["NetworkID"], 24100);
+        assert_eq!(count(&mock, "account_info"), 0);
+        // A SetManifest has no signers.
+        let mut tx = model.to_json().unwrap();
+        assert!(Mock::default()
+            .autofill_for_multisigning(&mut tx, 1)
+            .await
+            .is_err());
+        // The canonical fee is refused above the cap, as any fee.
+        let mut tx = model.to_json().unwrap();
+        let small = Mock::default()
+            .reply(
+                "fee",
+                json!({"drops": {"base_fee": "1000000", "median_fee": "5000",
+                "minimum_fee": "10", "open_ledger_fee": "12"}}),
+            )
+            .reply("account_info", info(7))
+            .reply("server_info", json!({"info": {"network_id": 1}}));
+        assert!(matches!(
+            small.autofill(&mut tx).await,
+            Err(ClientError::FeeTooHigh { .. })
+        ));
+    }
+
+    /// A `SetManifest` has no `LastLedgerSequence`: `submit_and_wait` waits
+    /// `LAST_LEDGER_OFFSET` ledgers and then says the outcome is unknown,
+    /// never that it expired.
+    #[tokio::test(start_paused = true)]
+    async fn submit_and_wait_takes_a_set_manifest_without_a_last_ledger() {
+        use xrpl_core::crypto::{KeyType, Keypair, Seed};
+        use xrpl_core::transaction::models::{SetManifest, TxModel};
+        let master = Keypair::from_seed(&Seed::from_bytes([1; 16], KeyType::Ed25519)).unwrap();
+        let signing = Keypair::from_seed(&Seed::from_bytes([2; 16], KeyType::Secp256k1)).unwrap();
+        let bytes = xrpl_core::manifest::sign_manifest(&master, &signing, 1, None).unwrap();
+        let envelope = SetManifest::envelope(&bytes, 7, 1, 10)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let blob = hex::encode_upper(xrpl_core::codec::encode_transaction_json(&envelope).unwrap());
+        // Validated: Ok.
+        let mock = validated(Mock::default(), &[90, 91])
+            .reply("submit", submitted("tesSUCCESS"))
+            .reply("tx", found(true, "tesSUCCESS"));
+        assert!(mock.submit_and_wait(&blob).await.is_ok());
+        let lookup = &mock.calls().into_iter().find(|(m, _)| m == "tx").unwrap().1;
+        assert_eq!(lookup["max_ledger"], 90 + LAST_LEDGER_OFFSET);
+        // In no ledger up to the horizon: unknown, not expired.
+        let mock = validated(Mock::default(), &[90, 90 + LAST_LEDGER_OFFSET])
+            .reply("submit", submitted("tesSUCCESS"))
+            .reply("tx", not_found(true));
+        match mock.submit_and_wait(&blob).await {
+            Err(ClientError::OutcomeUnknown { reason, .. }) => {
+                assert!(reason.contains("no LastLedgerSequence"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Any other transaction still needs one.
+        let (blob, _) = signed_payment(None);
+        assert!(Mock::default().submit_and_wait(&blob).await.is_err());
     }
 
     /// The post-quantum calls of xrplf/quantum: ledger_entry with

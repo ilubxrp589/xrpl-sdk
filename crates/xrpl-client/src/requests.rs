@@ -1521,7 +1521,14 @@ pub struct PqPublicKeyRequest {
 }
 impl PqPublicKeyRequest {
     /// The request for the entry of the key whose key id is `key_id` (for an
-    /// ML-DSA-44 key, its account ID; `xrpl_core::crypto::pq_key::key_id`).
+    /// ML-DSA-44 key, its account ID; `xrpl_core::crypto::pq_key::key_id`),
+    /// in the form the active definitions' server takes: the entry's ID
+    /// under the develop numbers, the key id's 40 hex digits on AlphaNet and
+    /// `xrplf/uov` (under `published_key` there). The other forms each
+    /// server takes: [`for_entry_id`](Self::for_entry_id),
+    /// [`for_address`](Self::for_address),
+    /// [`for_reference`](Self::for_reference), and `ledger_entry` by
+    /// `index` (any server).
     #[must_use]
     pub fn for_key_id(key_id: &[u8; 20]) -> Self {
         use xrpl_core::codec::definitions::Profile;
@@ -1538,6 +1545,88 @@ impl PqPublicKeyRequest {
                 pq_public_key: xrpl_core::hashes::keylet::pq_public_key(key_id).to_string(),
                 ..Default::default()
             },
+        }
+    }
+
+    /// The request by the entry's ID (64 hex digits; `keylet::pq_public_key`
+    /// of the key id), as `pq_public_key`: the only form `xrplf/quantum`
+    /// takes (`LedgerEntry.cpp:631-637` at `683bd971f0`). AlphaNet's code
+    /// answers it with `malformedRequest`.
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::PqPublicKeyRequest;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let id = keylet::pq_public_key(&[0xAB; 20]);
+    /// let req = PqPublicKeyRequest::for_entry_id(&id.to_string());
+    /// assert_eq!(serde_json::to_value(&req)?["pq_public_key"], id.to_string());
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn for_entry_id(entry_id: &str) -> Self {
+        Self {
+            pq_public_key: entry_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The request by the address of the key id (`r…`, the account a
+    /// reference to the key names), which AlphaNet's and `xrplf/uov`'s code
+    /// take (`parsePQPublicKey`, `LedgerEntry.cpp:357-378` at `8b755aec22`;
+    /// `parsePublishedKey` at `666fc1d9d2`, under `published_key`, which the
+    /// active definitions choose here).
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::PqPublicKeyRequest;
+    /// use xrpl_core::codec::Definitions;
+    ///
+    /// let address = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    /// let req = Definitions::alphanet().scope(|| PqPublicKeyRequest::for_address(address));
+    /// assert_eq!(serde_json::to_value(&req)?["pq_public_key"], address);
+    /// let req = Definitions::uov_develop().scope(|| PqPublicKeyRequest::for_address(address));
+    /// assert_eq!(serde_json::to_value(&req)?["published_key"], address);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn for_address(address: &str) -> Self {
+        Self::by_key(address.to_string())
+    }
+
+    /// The request by the 21-byte account reference `F1` ‖ key id (42 hex
+    /// digits), which AlphaNet's and `xrplf/uov`'s code take (as
+    /// [`for_address`](Self::for_address)).
+    ///
+    /// ```
+    /// use xrpl_client::requests::PqPublicKeyRequest;
+    /// use xrpl_core::codec::Definitions;
+    ///
+    /// let mut reference = vec![0xF1];
+    /// reference.extend([0xAB; 20]);
+    /// let req = Definitions::alphanet().scope(|| PqPublicKeyRequest::for_reference(&reference));
+    /// assert_eq!(serde_json::to_value(&req)?["pq_public_key"], format!("F1{}", "AB".repeat(20)));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn for_reference(reference: &[u8]) -> Self {
+        Self::by_key(hex::encode_upper(reference))
+    }
+
+    /// A key-naming form, under the parameter the active profile's server
+    /// reads: `published_key` on `xrplf/uov`, else `pq_public_key`.
+    fn by_key(text: String) -> Self {
+        use xrpl_core::codec::definitions::Profile;
+        if Profile::active() == Some(Profile::UovDevelop) {
+            Self {
+                published_key: Some(text),
+                ..Default::default()
+            }
+        } else {
+            Self {
+                pq_public_key: text,
+                ..Default::default()
+            }
         }
     }
 
@@ -1612,6 +1701,52 @@ impl ManifestEntryRequest {
     pub fn with_binary(mut self, value: impl Into<bool>) -> Self {
         self.binary = Some(value.into());
         self
+    }
+}
+impl ManifestEntryRequest {
+    /// The request by the entry's ID (64 hex digits,
+    /// `xrpl_core::hashes::keylet::manifest` of the key), which every
+    /// branch takes as `manifest_entry`'s string form (`parseManifest` →
+    /// `parseObjectID`, `LedgerEntry.cpp:591-596` at `683bd971f0`).
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::ManifestEntryRequest;
+    /// use xrpl_core::hashes::keylet;
+    ///
+    /// let id = keylet::manifest(&[0x02; 33]).to_string();
+    /// let req = ManifestEntryRequest::for_entry_id(&id);
+    /// assert_eq!(serde_json::to_value(&req)?["manifest_entry"], id);
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn for_entry_id(entry_id: &str) -> Self {
+        Self {
+            manifest_entry: Value::String(entry_id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The request by a key as a base58 node public key (`n…`, or the
+    /// longer token of a post-quantum key), which `xrpld` reads first
+    /// (`parseBase58<PublicKey>(TokenType::NodePublic, …)`,
+    /// `LedgerEntry.cpp:609-616` at `683bd971f0`).
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_client::requests::ManifestEntryRequest;
+    ///
+    /// let token = "n9KAa2zVWjPHgfzsE3iZ8HAbzJtPrnoh4H2M2HgE7dfqtvyEb1KJ";
+    /// let req = ManifestEntryRequest::for_node_public_key(token);
+    /// assert_eq!(serde_json::to_value(&req)?["manifest_entry"], json!({"public_key": token}));
+    /// # Ok::<(), serde_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn for_node_public_key(token: &str) -> Self {
+        Self {
+            manifest_entry: serde_json::json!({ "public_key": token }),
+            ..Default::default()
+        }
     }
 }
 request!(ManifestEntryRequest => "ledger_entry", LedgerEntryResult);

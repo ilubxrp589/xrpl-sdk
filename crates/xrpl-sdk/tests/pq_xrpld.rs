@@ -1,0 +1,1632 @@
+//! The client and SDK helpers end to end against a real `xrpld` of XRPLF's
+//! post-quantum branches: a standalone server, started for the run and
+//! stopped after it, on 127.0.0.1.
+//!
+//! Set `XRPL_PQ_XRPLD` to its admin RPC URL (`http://127.0.0.1:<port>`); without
+//! it every test here passes at once, saying it was skipped. The server's own
+//! `server_definitions` decide what runs: under the develop numbers
+//! (`xrplf/quantum` @`683bd971f0`) the ML-DSA-44 checks; under AlphaNet's
+//! (`xrplf/alphanet-uov-falcon` @`8b755aec22`) the UOV, Falcon-512 (with the
+//! `falcon` feature) and ML-DSA-44 checks. A check that needs an amendment the
+//! server has not enabled (`WitnessSeparation`, `OnChainManifests`,
+//! `Sponsor`) says so and is skipped.
+//!
+//! The tests share one ledger and its genesis account, so they run one at a
+//! time (a lock), and a background task closes a ledger every 700 ms
+//! (`ledger_accept`), as consensus would. Every transaction submitted goes
+//! through a transport that keeps the server's answer; with
+//! `XRPL_PQ_RECORD=<file>` each submission, its intent, the expected and the
+//! actual outcome, and every `ledger_entry` answer read are appended to that
+//! JSON file (the post-quantum lab's transaction log reads it).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use serde_json::{json, Map, Value};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use xrpl_sdk::models::{
+    AccountSet, Payment, SetManifest, SignedManifest, SignerEntry, SignerListSet, Tx, TxModel,
+};
+use xrpl_sdk::requests::{
+    LedgerEntryRequest, ManifestEntryRequest, PqPublicKeyRequest, Request, SubmitRequest,
+};
+use xrpl_sdk::wallet::{collect_signers, collect_signers_with_keys};
+use xrpl_sdk::xrpl_core::address::{encode_key_token, KeyToken};
+use xrpl_sdk::xrpl_core::codec::definitions::{PqResult, Profile};
+use xrpl_sdk::xrpl_core::crypto::pq_key::{self, AccountReference, PqKeys};
+use xrpl_sdk::xrpl_core::crypto::{
+    sign_for_multisigning, sign_transaction, verify_transaction, verify_transaction_with_keys,
+    Keypair, Seed, SignatureCheck, SigningKey,
+};
+use xrpl_sdk::xrpl_core::hashes::{keylet, transaction_id};
+use xrpl_sdk::xrpl_core::ledger::{
+    signatures_omitted, verify_ledger_response, witness_separated_blob,
+};
+use xrpl_sdk::xrpl_core::manifest;
+use xrpl_sdk::xrpl_core::transaction::{pq_key_set, sponsor};
+use xrpl_sdk::{
+    Amount, Client, ClientError, Definitions, KeyType, LedgerIndex, LedgerObject, Transport,
+    TransportFuture, TxResult, Wallet, XrplHttpClient,
+};
+
+/// The standalone genesis account's seed (a public test vector).
+const GENESIS_SEED: &str = "snoPBrXtMeMyMHUVTgbuqAfg1SUTb";
+/// A funded account's XRP, in drops: enough for a UOV manifest's fee
+/// (9,348,400 drops) and every reserve.
+const FUNDING: u64 = 1_000_000_000;
+const NOT_IN_LEDGER: &str = "not in a validated ledger";
+
+/// The tests take turns: one ledger, one genesis account.
+fn turn() -> &'static tokio::sync::Mutex<()> {
+    static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TURN.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// What the next submission is for, written into the record.
+#[derive(Debug, Clone)]
+struct Note {
+    step: String,
+    intent: String,
+    signed_by: String,
+    expected_prelim: String,
+    expected_final: String,
+}
+
+/// One `submit` / `submit_multisigned` request and the server's answer.
+#[derive(Debug, Clone)]
+struct Submission {
+    note: Option<Note>,
+    method: String,
+    params: Value,
+    answer: Result<Value, String>,
+    unix_time: u64,
+}
+
+/// The server, through a transport that keeps every submission.
+#[derive(Clone)]
+struct Node {
+    http: XrplHttpClient,
+    log: Arc<Mutex<Vec<Submission>>>,
+    next: Arc<Mutex<Option<Note>>>,
+}
+
+impl Transport for Node {
+    fn send_raw<'a>(&'a self, method: &'a str, params: Value) -> TransportFuture<'a> {
+        Box::pin(async move {
+            let answer = self.http.send_raw(method, params.clone()).await;
+            if method == "submit" || method == "submit_multisigned" {
+                let note = self.next.lock().unwrap().take();
+                // An RPC error (`invalidTransaction`, …) is kept as xrpld sent it.
+                let kept = match &answer {
+                    Ok(answer) => Ok(answer.clone()),
+                    Err(ClientError::RpcError { response, .. }) => Ok((**response).clone()),
+                    Err(e) => Err(e.to_string()),
+                };
+                self.log.lock().unwrap().push(Submission {
+                    note,
+                    method: method.into(),
+                    params,
+                    answer: kept,
+                    unix_time: now(),
+                });
+            }
+            answer
+        })
+    }
+
+    /// A UOV manifest's canonical fee is 9.3 XRP; a standalone ledger's XRP
+    /// is the test's own.
+    fn max_fee_drops(&self) -> u64 {
+        100_000_000
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// One test's server, numbering and record.
+struct Env {
+    test: &'static str,
+    url: String,
+    node: Node,
+    defs: Definitions,
+    profile: Profile,
+    base_fee: u64,
+    network_id: u32,
+    build_version: String,
+    amendments_on: Vec<String>,
+    genesis: Wallet,
+    first_ledger: u32,
+    entries: Vec<Value>,
+    checks: Vec<Value>,
+    pump: tokio::task::JoinHandle<()>,
+    finished: bool,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Env {
+    /// The server `XRPL_PQ_XRPLD` names, or `None` (the test is skipped).
+    async fn new(test: &'static str) -> Option<Env> {
+        let Ok(url) = std::env::var("XRPL_PQ_XRPLD") else {
+            eprintln!("{test}: skipped (set XRPL_PQ_XRPLD to a standalone xrpld's admin URL)");
+            return None;
+        };
+        let turn = turn().lock().await;
+        let node = Node {
+            http: XrplHttpClient::new(&url).unwrap(),
+            log: Arc::default(),
+            next: Arc::default(),
+        };
+        // The server's own numbers: the client helper under test.
+        let defs = node.codec_definitions().await.unwrap();
+        let profile = defs.profile().expect("a server of a post-quantum branch");
+        let fee = node.fee().await.unwrap();
+        let base_fee = fee.drops.base_fee.parse().unwrap();
+        let info = node.server_info().await.unwrap().info;
+        let network_id = info.network_id.unwrap_or(0);
+        let build_version = info.build_version.clone().unwrap_or_default();
+        // The amendments the ledger has, by name (`feature`).
+        let features = node.raw_request("feature", json!({})).await.unwrap();
+        let features = features.get("features").unwrap_or(&features);
+        let mut amendments_on: Vec<String> = features
+            .as_object()
+            .into_iter()
+            .flat_map(Map::values)
+            .filter(|f| f["enabled"] == true)
+            .filter_map(|f| f["name"].as_str().map(str::to_string))
+            .collect();
+        amendments_on.sort();
+        let first_ledger = node.validated_ledger_index().await.unwrap();
+        let pump_client = XrplHttpClient::new(&url).unwrap();
+        let pump = tokio::spawn(async move {
+            loop {
+                let _ = pump_client.raw_request("ledger_accept", json!({})).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        });
+        eprintln!("{test}: {profile:?} numbering, network {network_id}, base fee {base_fee}");
+        Some(Env {
+            test,
+            url,
+            node,
+            defs,
+            profile,
+            base_fee,
+            network_id,
+            build_version,
+            amendments_on,
+            genesis: Wallet::from_seed(GENESIS_SEED).unwrap(),
+            first_ledger,
+            entries: Vec::new(),
+            checks: Vec::new(),
+            pump,
+            finished: false,
+            _turn: turn,
+        })
+    }
+
+    fn alphanet(&self) -> bool {
+        self.profile == Profile::AlphaNet
+    }
+
+    /// Whether the server's ledger has `name` enabled (`feature`).
+    async fn enabled(&self, name: &str) -> bool {
+        match self
+            .node
+            .raw_request("feature", json!({ "feature": name }))
+            .await
+        {
+            Ok(answer) => answer
+                .as_object()
+                .into_iter()
+                .flat_map(Map::values)
+                .any(|f| f["enabled"] == true),
+            Err(_) => false,
+        }
+    }
+
+    /// The next submission's note.
+    fn note(&self, step: &str, intent: &str, signed_by: &str, prelim: &str, final_result: &str) {
+        *self.node.next.lock().unwrap() = Some(Note {
+            step: step.into(),
+            intent: intent.into(),
+            signed_by: signed_by.into(),
+            expected_prelim: prelim.into(),
+            expected_final: final_result.into(),
+        });
+    }
+
+    fn check(&mut self, what: &str, result: Value) {
+        self.checks.push(json!({"check": what, "result": result}));
+    }
+
+    async fn autofill(&self, tx: &mut Value) -> Result<(), ClientError> {
+        let c = &self.node;
+        self.defs.scope(move || c.autofill(tx)).await
+    }
+
+    async fn autofill_multisigned(&self, tx: &mut Value, signers: u32) -> Result<(), ClientError> {
+        let c = &self.node;
+        self.defs
+            .scope(move || c.autofill_for_multisigning(tx, signers))
+            .await
+    }
+
+    async fn submit_and_wait(&self, blob: &str) -> Result<TxResult, ClientError> {
+        let c = &self.node;
+        self.defs.scope(move || c.submit_and_wait(blob)).await
+    }
+
+    /// `sign_and_submit` with the server's numbers: `tx` is a typed model
+    /// (checked with `validate` first) or JSON.
+    async fn sign_and_submit<T: xrpl_sdk::ToTxJson, K: xrpl_sdk::AsyncSigningKey + ?Sized>(
+        &self,
+        tx: &T,
+        key: &K,
+    ) -> Result<TxResult, ClientError> {
+        let c = &self.node;
+        self.defs
+            .scope(move || xrpl_sdk::sign_and_submit(c, tx, key))
+            .await
+    }
+
+    /// A signed transaction's blob, with the server's numbers.
+    fn blob(&self, tx: &Value) -> String {
+        hex::encode_upper(
+            self.defs
+                .scope(|| xrpl_sdk::encode_transaction_json(tx))
+                .unwrap(),
+        )
+    }
+
+    /// `submit` of `blob`, whatever the answer (not sorted into errors).
+    async fn submit_raw(&self, blob: &str) -> Value {
+        match self.node.request(&SubmitRequest::new(blob)).await {
+            Ok(r) => json!({"engine_result": r.engine_result,
+                "engine_result_message": r.engine_result_message}),
+            Err(ClientError::RpcError { response, .. }) => *response,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Fund `address` from the genesis account.
+    async fn fund(&self, address: &str, role: &str) {
+        let pay = Payment::new(
+            self.genesis.classic_address(),
+            address,
+            Amount::Xrp(FUNDING),
+        );
+        self.note(
+            "fund",
+            &format!("genesis funds {role} ({address})"),
+            "our SDK sign_and_submit, the standalone genesis account (secp256k1)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        self.sign_and_submit(&pay, &self.genesis).await.unwrap();
+    }
+
+    async fn balance(&self, address: &str) -> u64 {
+        let info = self
+            .node
+            .account_info(address, LedgerIndex::Validated)
+            .await
+            .unwrap();
+        match info.account_data.balance {
+            Amount::Xrp(drops) => drops,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// The last blob submitted (by any path), decoded with the server's numbers.
+    fn last_submitted(&self) -> Value {
+        let log = self.node.log.lock().unwrap();
+        let s = log.last().expect("a submission");
+        let blob = s.params["tx_blob"]
+            .as_str()
+            .or_else(|| s.answer.as_ref().ok().and_then(|a| a["tx_blob"].as_str()))
+            .expect("a blob");
+        self.defs.decode(&hex::decode(blob).unwrap()).unwrap()
+    }
+
+    /// Wait until `hash` is in a validated ledger.
+    async fn wait_validated(&self, hash: &str) -> TxResult {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(r) = self.node.tx(hash).await {
+                if r.validated == Some(true) {
+                    return r;
+                }
+            }
+        }
+        panic!("{hash} was not validated");
+    }
+
+    /// A ledger entry, by `request`: the server's answer is recorded as it
+    /// came, then read as the typed `LedgerEntryResult` the client returns.
+    async fn read_entry<R: Request<Response = xrpl_sdk::LedgerEntryResult>>(
+        &mut self,
+        form: &str,
+        request: &R,
+    ) -> Result<xrpl_sdk::LedgerEntryResult, ClientError> {
+        let params = serde_json::to_value(request).unwrap();
+        let raw = self.node.raw_request(R::METHOD, params.clone()).await;
+        let kept = match &raw {
+            Ok(answer) => answer.clone(),
+            Err(ClientError::RpcError { code, message, .. }) => {
+                json!({"error": code, "error_message": message})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        };
+        self.entries
+            .push(json!({"test": self.test, "form": form, "request": params,
+            "answer": kept}));
+        raw.map(|answer| serde_json::from_value(answer).unwrap_or_else(|e| panic!("{form}: {e}")))
+    }
+
+    /// Read every submission's outcome and append the record.
+    async fn finish(mut self) {
+        let last = self.node.validated_ledger_index().await.unwrap();
+        let rows = self.rows(last).await;
+        self.write(rows);
+        self.finished = true;
+    }
+
+    /// The record of submission `n`, as far as the submission itself says
+    /// (no outcome yet).
+    fn row_of(&self, n: usize, s: &Submission) -> Value {
+        let answer = s.answer.clone().unwrap_or_else(|e| json!({ "error": e }));
+        let (submitted_as, tool) = match s.method.as_str() {
+            "submit_multisigned" => ("submit_multisigned", "our SDK"),
+            _ if s.params.get("manifest").is_some() => (
+                "submit {manifest}",
+                "none on the envelope (xrpld builds SetManifest)",
+            ),
+            _ => ("submit (tx_blob)", "our SDK"),
+        };
+        let blob = s.params["tx_blob"]
+            .as_str()
+            .or_else(|| answer["tx_blob"].as_str())
+            .unwrap_or_default()
+            .to_uppercase();
+        let (hash, tx_type) = match hex::decode(&blob) {
+            Ok(bytes) if !bytes.is_empty() => (
+                transaction_id(&bytes).to_string(),
+                self.defs
+                    .decode(&bytes)
+                    .map(|t| t["TransactionType"].clone())
+                    .unwrap_or(Value::Null),
+            ),
+            _ => (String::new(), Value::Null),
+        };
+        let text = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|n| answer[*n].as_str().filter(|t| !t.is_empty()))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut row = json!({
+            "id": format!("{}-{}", self.test, n + 1), "test": self.test,
+            "submitted_as": submitted_as, "signing_tool": tool, "hash": hash, "blob": blob,
+            "tx_type": tx_type, "prelim": text(&["engine_result", "error"]),
+            "prelim_detail": text(&["engine_result_message", "error_exception", "error_message"]),
+            "unix_time": s.unix_time, "final": "", "validated": Value::Null,
+        });
+        match &s.note {
+            Some(note) => {
+                row["step"] = json!(note.step);
+                row["intent"] = json!(note.intent);
+                row["signed_by"] = json!(note.signed_by);
+                row["expected_prelim"] = json!(note.expected_prelim);
+                row["expected_final"] = json!(note.expected_final);
+            }
+            None => {
+                row["step"] = json!("resend");
+                row["intent"] = json!("submit_and_wait sent the same blob again");
+            }
+        }
+        row
+    }
+
+    /// Every submission's record, with its outcome read back with `tx`.
+    async fn rows(&self, last: u32) -> Vec<Value> {
+        let log = self.node.log.lock().unwrap().clone();
+        let mut rows = Vec::new();
+        let mut seen = std::collections::BTreeMap::new();
+        for (n, s) in log.iter().enumerate() {
+            let mut row = self.row_of(n, s);
+            let hash = row["hash"].as_str().unwrap_or_default().to_string();
+            let earlier = seen.get(&hash).cloned();
+            if let Some(earlier) = &earlier {
+                // The ID's outcome is the earlier row's; this one is only its answer.
+                row["note"] = json!(format!(
+                    "byte-identical to {earlier}: the same transaction ID, whose outcome is that \
+                     row's; this submission's answer is its own"
+                ));
+                row["final"] = json!("");
+                row["validated"] = Value::Null;
+                row["match"] = json!(false);
+                rows.push(row);
+                continue;
+            }
+            if !hash.is_empty() {
+                seen.insert(
+                    hash.clone(),
+                    row["id"].as_str().unwrap_or_default().to_string(),
+                );
+            }
+            let found = if hash.is_empty() {
+                Err("no blob: nothing to look up".to_string())
+            } else {
+                self.node
+                    .raw_request(
+                        "tx",
+                        json!({"transaction": hash, "min_ledger": self.first_ledger,
+                            "max_ledger": last}),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match found {
+                Ok(t) if t["validated"] == true => {
+                    row["final"] = t["meta"]["TransactionResult"].clone();
+                    row["validated"] = json!(true);
+                    row["ledger_index"] = t["ledger_index"].clone();
+                    row["close_time_iso"] = t["close_time_iso"].clone();
+                    row["meta"] = t["meta"].clone();
+                }
+                // xrpld still knows a refused transaction from its cache, in no
+                // ledger: `validated: false` and no ledger index.
+                Ok(t) => {
+                    row["final"] = json!(NOT_IN_LEDGER);
+                    row["validated"] = json!(false);
+                    row["tx_status"] = json!(format!(
+                        "xrpld's `tx` knows it from its cache only: validated {}, ledger_index {}",
+                        t["validated"], t["ledger_index"]
+                    ));
+                }
+                Err(e) => {
+                    row["final"] = json!(NOT_IN_LEDGER);
+                    row["validated"] = json!(false);
+                    row["tx_status"] = json!(e);
+                }
+            }
+            let expected_prelim = row["expected_prelim"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let expected_final = row["expected_final"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            row["match"] = json!(
+                s.note.is_some()
+                    && (expected_prelim == "*" || row["prelim"] == expected_prelim.as_str())
+                    && row["final"] == expected_final.as_str()
+            );
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn write(&self, rows: Vec<Value>) {
+        let Ok(path) = std::env::var("XRPL_PQ_RECORD") else {
+            return;
+        };
+        let mut record: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| {
+                json!({"label": std::env::var("XRPL_PQ_LABEL").unwrap_or_default(),
+                    "server": self.url, "build_version": self.build_version,
+                    "amendments_on": self.amendments_on,
+                    "numbering": format!("{:?}", self.profile), "network_id": self.network_id,
+                    "base_fee": self.base_fee, "started_unix_time": now(),
+                    "transactions": [], "ledger_entries": [], "checks": [], "tests": {}})
+            });
+        record["transactions"].as_array_mut().unwrap().extend(rows);
+        record["ledger_entries"]
+            .as_array_mut()
+            .unwrap()
+            .extend(self.entries.iter().cloned());
+        record["checks"]
+            .as_array_mut()
+            .unwrap()
+            .extend(self.checks.iter().map(|c| {
+                let mut c = c.clone();
+                c["test"] = json!(self.test);
+                c
+            }));
+        record["tests"][self.test] = json!({"finished": !std::thread::panicking()});
+        std::fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.pump.abort();
+        if !self.finished {
+            // A test that stopped early still records what it sent; the
+            // outcomes are not read back (`final` stays empty).
+            let log = self.node.log.lock().unwrap().clone();
+            let rows = log
+                .iter()
+                .enumerate()
+                .map(|(n, s)| {
+                    let mut row = self.row_of(n, s);
+                    row["note"] = json!("the test stopped before the outcome was read back");
+                    row
+                })
+                .collect();
+            self.write(rows);
+        }
+    }
+}
+
+/// The ID of the transaction a `submit` answer names: API version 2 writes
+/// `hash` beside `tx_json`, version 1 inside it.
+fn submitted_hash(answer: &xrpl_sdk::SubmitResult) -> String {
+    answer
+        .hash
+        .clone()
+        .or_else(|| {
+            answer
+                .tx_json
+                .as_ref()
+                .and_then(|t| t["hash"].as_str().map(str::to_string))
+        })
+        .expect("the answer names the transaction")
+}
+
+/// A signing key of any kind, for a list of signers.
+fn boxed(key: impl SigningKey + 'static) -> Box<dyn SigningKey> {
+    Box::new(key)
+}
+
+fn keys(byte: u8, key_type: KeyType) -> Keypair {
+    Keypair::from_seed(&Seed::from_bytes([byte; 16], key_type)).unwrap()
+}
+
+/// The key type a profile publishes in `PQPublicKey` entries.
+fn published_type(profile: Profile) -> KeyType {
+    match profile {
+        Profile::Quantum => KeyType::Dilithium,
+        _ => KeyType::Uov,
+    }
+}
+
+/// Publish `keys`' public key with proof (a), the key signing by the
+/// reference to itself (`AccountReference`), through `sign_and_submit`.
+async fn publish(env: &Env, keys: &Keypair, step: &str) -> TxResult {
+    // The typed model: sign_and_submit checks it (`validate`) under the
+    // server's numbers before autofill prices it.
+    let tx = xrpl_sdk::models::PQKeySet::publish_key(keys.classic_address(), keys.verifying_key())
+        .unwrap();
+    let reference = AccountReference::new(keys.clone()).unwrap();
+    env.note(
+        step,
+        "PQKeySet proof (a): the account publishes its own key, signing by the F1 reference to it",
+        "our SDK sign_and_submit with AccountReference (autofill prices it)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&tx, &reference).await.unwrap()
+}
+
+/// `codec_definitions` and `Definitions::from_server_definitions` read the
+/// server's numbers, checked against the hash it carries, and they agree
+/// with the bundled numbering of the server's profile on every
+/// post-quantum item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_definitions_are_the_servers_and_check_their_hash() {
+    let Some(mut env) = Env::new("codec_definitions").await else {
+        return;
+    };
+    let answer = env
+        .node
+        .raw_request("server_definitions", json!({}))
+        .await
+        .unwrap();
+    let read = Definitions::from_server_definitions(&answer).unwrap();
+    assert_eq!(read.hash(), env.defs.hash());
+    assert!(env.defs.hash().is_some());
+    // A cut answer does not hash to its hash.
+    let mut cut = answer.clone();
+    cut["TRANSACTION_TYPES"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Payment");
+    assert!(Definitions::from_server_definitions(&cut).is_err());
+
+    let bundled = env.profile.definitions();
+    let names = env.profile.key_publishing();
+    for tx in [names.transaction, "SetManifest"] {
+        assert_eq!(
+            env.defs.transaction_type_code(tx).unwrap(),
+            bundled.transaction_type_code(tx).unwrap(),
+            "{tx}"
+        );
+    }
+    for entry in [names.entry, "Manifest"] {
+        assert_eq!(
+            env.defs.ledger_entry_type_code(entry).unwrap(),
+            bundled.ledger_entry_type_code(entry).unwrap(),
+            "{entry}"
+        );
+    }
+    let mut fields = Vec::new();
+    for name in [
+        names.key_field,
+        names.key_id_field,
+        names.signature_field,
+        names.entry_type_field,
+        names.entry_data_field,
+        "ManifestID",
+        "Manifest",
+    ] {
+        let (server, ours) = (env.defs.field(name).unwrap(), bundled.field(name).unwrap());
+        assert_eq!(
+            (
+                server.type_code,
+                server.field_code,
+                server.is_signing,
+                server.is_vl_encoded
+            ),
+            (
+                ours.type_code,
+                ours.field_code,
+                ours.is_signing,
+                ours.is_vl_encoded
+            ),
+            "{name}"
+        );
+        fields.push(json!([
+            name,
+            server.type_code,
+            server.field_code,
+            server.is_signing
+        ]));
+    }
+    let mut results = Vec::new();
+    for result in PqResult::ALL {
+        let Some(name) = result.name(env.profile) else {
+            assert!(env
+                .defs
+                .transaction_result_code("terINSUF_RESERVE")
+                .is_err());
+            continue;
+        };
+        assert_eq!(
+            env.defs.transaction_result_code(name).ok(),
+            result.code(env.profile),
+            "{name}"
+        );
+        results.push(json!([name, result.code(env.profile)]));
+    }
+    let profile = format!("{:?}", env.profile);
+    env.check(
+        "codec_definitions",
+        json!({"hash": env.defs.hash(), "profile": profile, "fields": fields, "results": results,
+            "transaction": [names.transaction, env.defs.transaction_type_code(names.transaction).unwrap()],
+            "set_manifest": env.defs.transaction_type_code("SetManifest").unwrap()}),
+    );
+    env.finish().await;
+}
+
+/// `autofill` prices a key-publishing `PQKeySet` by the server's profile
+/// (base + ⌊base × 1314 / 10⌋ for an ML-DSA-44 key form under the develop
+/// numbers, base + 46,593 for a UOV key form on AlphaNet), one drop less is
+/// refused, and `submit_and_wait` applies both proofs, charging exactly the
+/// fee. The typed model is what is built, and what the server's answer
+/// parses back into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autofill_prices_a_pq_key_set_and_submit_and_wait_applies_it() {
+    let Some(mut env) = Env::new("pq_key_set").await else {
+        return;
+    };
+    let kind = published_type(env.profile);
+    let owner = keys(0x11, kind);
+    env.fund(
+        &owner.classic_address(),
+        "the account publishing its own key",
+    )
+    .await;
+    let model = env
+        .defs
+        .scope(|| {
+            xrpl_sdk::models::PQKeySet::publish_key(owner.classic_address(), owner.verifying_key())
+        })
+        .unwrap();
+    env.defs.scope(|| model.validate()).unwrap();
+    let mut tx = model.to_json().unwrap();
+    env.autofill(&mut tx).await.unwrap();
+    let form_len = if env.alphanet() { 46_593 } else { 1314 };
+    let extra = env.profile.publication_fee_drops(env.base_fee, form_len);
+    let fee = env.base_fee + extra;
+    assert_eq!(tx["Fee"], fee.to_string(), "autofill's fee");
+    assert_eq!(
+        env.defs
+            .scope(|| model.publication_fee_drops(env.base_fee))
+            .unwrap(),
+        extra
+    );
+    env.check(
+        "autofill PQKeySet fee",
+        json!({"fee": fee, "base": env.base_fee, "extra": extra}),
+    );
+
+    let mut under = tx.clone();
+    under["Fee"] = json!((fee - 1).to_string());
+    let signed = env
+        .defs
+        .scope(|| pq_key_set::sign_with_published_key(&under, &owner))
+        .unwrap();
+    env.note(
+        "fee-1",
+        "PQKeySet proof (a) at autofill's fee less one drop",
+        "our SDK pq_key_set::sign_with_published_key",
+        "telINSUF_FEE_P",
+        NOT_IN_LEDGER,
+    );
+    let answer = env.submit_raw(&env.blob(&signed)).await;
+    assert_eq!(answer["engine_result"], "telINSUF_FEE_P", "{answer}");
+
+    let signed = env
+        .defs
+        .scope(|| pq_key_set::sign_with_published_key(&tx, &owner))
+        .unwrap();
+    env.defs
+        .scope(|| pq_key_set::check_pq_key_set(&signed))
+        .unwrap();
+    let before = env.balance(&owner.classic_address()).await;
+    env.note(
+        "proof-a",
+        "PQKeySet proof (a) at autofill's fee: the key signs by the F1 reference to itself",
+        "our SDK pq_key_set::sign_with_published_key, submitted by submit_and_wait",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    let after = env.balance(&owner.classic_address()).await;
+    assert_eq!(before - after, fee, "charged exactly autofill's fee");
+    let typed = Tx::from_value(strip_api_fields(result.tx_json.clone().unwrap())).unwrap();
+    assert!(matches!(typed, Tx::PQKeySet(_)), "{typed:?}");
+
+    // Proof (b): a secp256k1 account publishes another key with PQKeySignature.
+    let sender = keys(0x12, KeyType::Secp256k1);
+    let other = keys(0x13, kind);
+    env.fund(&sender.classic_address(), "a secp256k1 account (proof (b))")
+        .await;
+    let mut tx = env
+        .defs
+        .scope(|| {
+            xrpl_sdk::models::PQKeySet::publish_key(sender.classic_address(), other.verifying_key())
+        })
+        .unwrap()
+        .to_json()
+        .unwrap();
+    env.autofill(&mut tx).await.unwrap();
+    assert_eq!(tx["Fee"], fee.to_string());
+    tx["SigningPubKey"] = json!(hex::encode_upper(sender.public_key()));
+    let proven = env
+        .defs
+        .scope(|| pq_key_set::add_pq_key_signature(&tx, &other))
+        .unwrap();
+    let signed = env
+        .defs
+        .scope(|| sign_transaction(&proven, &sender))
+        .unwrap();
+    assert!(env.defs.scope(|| verify_transaction(&signed)).unwrap());
+    env.note(
+        "proof-b",
+        "PQKeySet proof (b): a secp256k1 account publishes a post-quantum key with PQKeySignature",
+        "our SDK pq_key_set::add_pq_key_signature, then sign_transaction (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    env.finish().await;
+}
+
+/// Drop the fields `xrpld` adds to a transaction's JSON in an answer.
+fn strip_api_fields(mut tx: Value) -> Value {
+    if let Some(obj) = tx.as_object_mut() {
+        for k in [
+            "ctid",
+            "inLedger",
+            "ledger_index",
+            "meta",
+            "validated",
+            "date",
+            "close_time_iso",
+            "ledger_hash",
+        ] {
+            obj.remove(k);
+        }
+    }
+    tx
+}
+
+/// `ledger_entry` finds a published key by every form the server takes, and
+/// refuses the forms it does not (the forms differ by branch:
+/// `LedgerEntry.cpp:631-637` at `683bd971f0` takes the entry's ID only;
+/// `:357-378` at `8b755aec22` the key id, its address or its `F1`
+/// reference, not the ID). Every answer is the typed `PQPublicKey`, whose
+/// key the signature checks take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_entry_finds_a_published_key_by_every_form() {
+    let Some(mut env) = Env::new("ledger_entry_pq_public_key").await else {
+        return;
+    };
+    let owner = keys(0x21, published_type(env.profile));
+    env.fund(
+        &owner.classic_address(),
+        "the account whose key is looked up",
+    )
+    .await;
+    publish(&env, &owner, "publish").await;
+    let key_id = pq_key::key_id(owner.verifying_key()).unwrap();
+    let id = env.defs.scope(|| keylet::pq_public_key(&key_id));
+    let address = xrpl_sdk::xrpl_core::address::encode_account_id(&key_id);
+    let reference = pq_key::account_reference(&key_id);
+
+    // The client's own helper, in the profile's form.
+    let (c, k) = (&env.node, &key_id);
+    let entry = env
+        .defs
+        .scope(move || c.pq_public_key(k, LedgerIndex::Validated))
+        .await
+        .unwrap()
+        .expect("the published key's entry");
+    assert_eq!(
+        entry.verifying_key_for(&key_id).as_deref(),
+        Some(owner.verifying_key())
+    );
+
+    let alphanet = env.alphanet();
+    let forms: Vec<(&str, PqPublicKeyRequest, bool)> = env.defs.scope(|| {
+        vec![
+            (
+                "pq_public_key: for_key_id (the profile's form)",
+                PqPublicKeyRequest::for_key_id(&key_id),
+                true,
+            ),
+            (
+                "pq_public_key: the entry ID",
+                PqPublicKeyRequest::for_entry_id(&id.to_string()),
+                !alphanet,
+            ),
+            (
+                "pq_public_key: the key id's address",
+                PqPublicKeyRequest::for_address(&address),
+                alphanet,
+            ),
+            (
+                "pq_public_key: the F1 reference",
+                PqPublicKeyRequest::for_reference(&reference),
+                alphanet,
+            ),
+        ]
+    });
+    let mut seen = Vec::new();
+    for (form, request, accepted) in forms {
+        let answer = env
+            .read_entry(form, &request.with_ledger_index(LedgerIndex::Validated))
+            .await;
+        match (answer, accepted) {
+            (Ok(found), true) => {
+                assert_eq!(found.index, id.to_string(), "{form}");
+                let typed = match found.node {
+                    Some(LedgerObject::PQPublicKey(typed)) => typed,
+                    other => panic!("{form}: not a typed PQPublicKey: {other:?}"),
+                };
+                assert_eq!(typed.key_id().unwrap(), key_id, "{form}");
+                assert_eq!(typed.owner.to_address(), owner.classic_address());
+                assert_eq!(
+                    typed
+                        .to_entry()
+                        .unwrap()
+                        .verifying_key_for(&key_id)
+                        .as_deref(),
+                    Some(owner.verifying_key())
+                );
+                seen.push(json!([form, "found"]));
+            }
+            (Err(ClientError::RpcError { code, .. }), false) => {
+                seen.push(json!([form, code]));
+            }
+            (other, accepted) => panic!("{form}: accepted {accepted}, got {other:?}"),
+        }
+    }
+    // ledger_entry by index: every server.
+    let found = env
+        .read_entry(
+            "index: the entry ID",
+            &LedgerEntryRequest::new(id.to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(found.node, Some(LedgerObject::PQPublicKey(_))));
+    seen.push(json!(["index", "found"]));
+    env.check("ledger_entry forms (PQPublicKey)", json!(seen));
+    env.finish().await;
+}
+
+/// `submit_and_wait` (through `sign_and_submit`) applies a payment signed
+/// by each post-quantum algorithm the server has: ML-DSA-44 with its whole
+/// key and by reference (develop numbers), UOV by reference, Falcon-512
+/// (with the `falcon` feature) and ML-DSA-44 with its whole key (AlphaNet).
+/// Each blob it sent verifies with the SDK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_and_wait_applies_each_algorithm() {
+    let Some(mut env) = Env::new("submit_and_wait").await else {
+        return;
+    };
+    let destination = keys(0x31, KeyType::Ed25519);
+    env.fund(&destination.classic_address(), "the payments' destination")
+        .await;
+    let mut done = Vec::new();
+    let mut signers: Vec<(String, Box<dyn SigningKey>, String)> = Vec::new();
+
+    let ml_dsa = keys(0x32, KeyType::Dilithium);
+    signers.push((
+        "ML-DSA-44, the whole key".into(),
+        boxed(ml_dsa.clone()),
+        ml_dsa.classic_address(),
+    ));
+    if env.alphanet() {
+        let uov = keys(0x33, KeyType::Uov);
+        env.fund(&uov.classic_address(), "a UOV account").await;
+        publish(&env, &uov, "publish-uov").await;
+        signers.push((
+            "UOV, by its F1 reference".into(),
+            boxed(uov.clone()),
+            uov.classic_address(),
+        ));
+        #[cfg(feature = "falcon")]
+        {
+            let falcon = keys(0x34, KeyType::Falcon);
+            signers.push((
+                "Falcon-512".into(),
+                boxed(falcon.clone()),
+                falcon.classic_address(),
+            ));
+        }
+    } else {
+        let by_reference = keys(0x35, KeyType::Dilithium);
+        env.fund(
+            &by_reference.classic_address(),
+            "an ML-DSA-44 account signing by reference",
+        )
+        .await;
+        publish(&env, &by_reference, "publish-ml-dsa").await;
+        let address = by_reference.classic_address();
+        signers.push((
+            "ML-DSA-44, by its F1 reference".into(),
+            boxed(AccountReference::new(by_reference).unwrap()),
+            address,
+        ));
+    }
+    let mut held = vec![ml_dsa.verifying_key().to_vec()];
+    for (what, key, address) in &signers {
+        if !what.contains("F1") {
+            env.fund(address, &format!("the {what} account")).await;
+        }
+        held.push(key.verifying_key().to_vec());
+        let pay = Payment::new(
+            address.as_str(),
+            destination.classic_address(),
+            Amount::Xrp(1_000_000),
+        )
+        .to_json()
+        .unwrap();
+        env.note(
+            what,
+            &format!("Payment of 1 XRP signed with {what}"),
+            "our SDK sign_and_submit (autofill, sign, submit_and_wait)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = env.sign_and_submit(&pay, &**key).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"), "{what}");
+        let sent = env.last_submitted();
+        let check = env
+            .defs
+            .scope(|| verify_transaction_with_keys(&sent, &PqKeys::new(held.clone())))
+            .unwrap();
+        assert_eq!(check, SignatureCheck::Valid, "{what}");
+        done.push(json!([
+            what,
+            result.ledger_index,
+            sent["SigningPubKey"].as_str().map(|k| k.len() / 2)
+        ]));
+    }
+    env.check("submit_and_wait per algorithm", json!(done));
+    env.finish().await;
+}
+
+/// The multi-signing helpers with every key type the server takes:
+/// `autofill_for_multisigning` prices the signers, each signs with
+/// `Wallet::sign_for_multisigning` (or `sign_for_multisigning` with an
+/// `AccountReference`), `collect_signers` refuses the signers by reference
+/// it cannot check and `collect_signers_with_keys` checks them, and the
+/// result is applied, through `submit_and_wait` and through
+/// `submit_multisigned`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multisigning_takes_every_key_type() {
+    let Some(mut env) = Env::new("multisign").await else {
+        return;
+    };
+    let account = keys(0x41, KeyType::Secp256k1);
+    env.fund(
+        &account.classic_address(),
+        "the multi-signed account (secp256k1)",
+    )
+    .await;
+    let destination = keys(0x42, KeyType::Ed25519);
+    env.fund(&destination.classic_address(), "the payments' destination")
+        .await;
+    // The signers: (what, key that signs, its account).
+    let mut members: Vec<(String, Box<dyn SigningKey>, String)> = vec![
+        (
+            "secp256k1".into(),
+            boxed(keys(0x43, KeyType::Secp256k1)),
+            keys(0x43, KeyType::Secp256k1).classic_address(),
+        ),
+        (
+            "Ed25519".into(),
+            boxed(keys(0x44, KeyType::Ed25519)),
+            keys(0x44, KeyType::Ed25519).classic_address(),
+        ),
+        (
+            "ML-DSA-44".into(),
+            boxed(keys(0x45, KeyType::Dilithium)),
+            keys(0x45, KeyType::Dilithium).classic_address(),
+        ),
+    ];
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    if env.alphanet() {
+        let uov = keys(0x46, KeyType::Uov);
+        env.fund(&uov.classic_address(), "the UOV signer's account")
+            .await;
+        publish(&env, &uov, "publish-uov").await;
+        held.push(uov.verifying_key().to_vec());
+        members.push(("UOV (F1)".into(), boxed(uov.clone()), uov.classic_address()));
+        #[cfg(feature = "falcon")]
+        {
+            let falcon = keys(0x47, KeyType::Falcon);
+            members.push((
+                "Falcon-512".into(),
+                boxed(falcon.clone()),
+                falcon.classic_address(),
+            ));
+        }
+    } else {
+        let ml_dsa = keys(0x48, KeyType::Dilithium);
+        env.fund(
+            &ml_dsa.classic_address(),
+            "the ML-DSA-44 signer by reference's account",
+        )
+        .await;
+        publish(&env, &ml_dsa, "publish-ml-dsa").await;
+        held.push(ml_dsa.verifying_key().to_vec());
+        let address = ml_dsa.classic_address();
+        members.push((
+            "ML-DSA-44 (F1)".into(),
+            boxed(AccountReference::new(ml_dsa).unwrap()),
+            address,
+        ));
+    }
+    let n = u32::try_from(members.len()).unwrap();
+    let entries: Vec<SignerEntry> = members
+        .iter()
+        .map(|(_, _, a)| SignerEntry::new(a.as_str(), 1))
+        .collect();
+    let list = SignerListSet::new(account.classic_address(), n)
+        .with_signer_entries(entries)
+        .to_json()
+        .unwrap();
+    env.note(
+        "signer-list",
+        &format!(
+            "SignerListSet: {} signers, quorum {n}",
+            members
+                .iter()
+                .map(|m| m.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&list, &account).await.unwrap();
+
+    for (round, via) in ["submit_and_wait", "submit_multisigned"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut tx = Payment::new(
+            account.classic_address(),
+            destination.classic_address(),
+            Amount::Xrp(1_000_000 + u64::try_from(round).unwrap()),
+        )
+        .to_json()
+        .unwrap();
+        env.autofill_multisigned(&mut tx, n).await.unwrap();
+        assert_eq!(tx["Fee"], (env.base_fee * (1 + u64::from(n))).to_string());
+        let signatures: Vec<_> = members
+            .iter()
+            .map(|(_, key, address)| {
+                env.defs
+                    .scope(|| sign_for_multisigning(&tx, address, &**key))
+                    .unwrap()
+            })
+            .collect();
+        // A signer by reference: its key is not in the transaction.
+        let refused = env
+            .defs
+            .scope(|| collect_signers(&mut tx.clone(), signatures.clone()));
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("collect_signers_with_keys"));
+        env.defs
+            .scope(|| collect_signers_with_keys(&mut tx, signatures, &PqKeys::new(held.clone())))
+            .unwrap();
+        let what = members
+            .iter()
+            .map(|m| m.0.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        env.note(
+            via,
+            &format!("multi-signed Payment ({what}), through {via}"),
+            "our SDK sign_for_multisigning per signer, collect_signers_with_keys",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = if via == "submit_and_wait" {
+            env.submit_and_wait(&env.blob(&tx)).await.unwrap()
+        } else {
+            let answer = env.node.submit_multisigned(&tx).await.unwrap();
+            env.wait_validated(&submitted_hash(&answer)).await
+        };
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"), "{via}");
+        let sent = env.last_submitted();
+        assert_eq!(
+            env.defs
+                .scope(|| verify_transaction_with_keys(&sent, &PqKeys::new(held.clone())))
+                .unwrap(),
+            SignatureCheck::Valid
+        );
+        env.check(
+            "multisign",
+            json!({"via": via, "signers": what, "fee": tx["Fee"], "ledger": result.ledger_index}),
+        );
+    }
+    env.finish().await;
+}
+
+/// Validator manifests on the ledger (`OnChainManifests`): `autofill` makes a
+/// typed `SetManifest` the canonical envelope (`SetManifest::envelope`),
+/// which `submit_and_wait` applies without a `LastLedgerSequence`; `submit
+/// {"manifest"}` has the server build the same envelope, byte for byte;
+/// `manifest_entry` finds both copies by every form the server takes, and
+/// each reads as the typed `Manifest` entry, whose manifest verifies. An
+/// older manifest is refused with the profile's `tefPAST_MANIFEST_SEQ`, a
+/// fee off by one at ingress (`invalidTransaction`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifests_go_on_the_ledger_and_read_back() {
+    let Some(mut env) = Env::new("manifests").await else {
+        return;
+    };
+    if !env.enabled("OnChainManifests").await {
+        eprintln!("manifests: skipped (OnChainManifests is not enabled)");
+        env.finish().await;
+        return;
+    }
+    let kind = published_type(env.profile);
+    let master = keys(0x51, kind);
+    let signing1 = keys(0x52, kind);
+    let signing2 = keys(0x53, kind);
+    let m1 = manifest::sign_manifest(&master, &signing1, 1, None).unwrap();
+    let m2 = manifest::sign_manifest(&master, &signing2, 2, None).unwrap();
+    let account = env
+        .defs
+        .scope(|| manifest::set_manifest_account(&m1))
+        .unwrap();
+    env.fund(&account.to_address(), "the manifest master key's account")
+        .await;
+
+    // 1. A typed SetManifest, filled in by autofill: the canonical envelope.
+    let mut tx = SetManifest::new(
+        account.to_address(),
+        SignedManifest::from_bytes(&m1).unwrap(),
+    )
+    .to_json()
+    .unwrap();
+    env.autofill(&mut tx).await.unwrap();
+    let sequence = if env.alphanet() {
+        0
+    } else {
+        env.node
+            .account_info(&account.to_address(), LedgerIndex::Current)
+            .await
+            .unwrap()
+            .account_data
+            .sequence
+    };
+    let canonical = SetManifest::envelope(&m1, sequence, env.network_id, env.base_fee).unwrap();
+    assert_eq!(tx, canonical.to_json().unwrap());
+    env.defs.scope(|| canonical.validate()).unwrap();
+
+    // Another fee is refused at ingress, before any ledger sees it
+    // (`checkManifestIngressFee`, `OnChainManifests.cpp:129-179` at
+    // `683bd971f0`, `:48-95` at `8b755aec22`); `telMANIFEST_FEE_MISMATCH` is preclaim's answer to an
+    // envelope that passed ingress on a server with other fee settings.
+    let mut under = tx.clone();
+    let fee: u64 = tx["Fee"].as_str().unwrap().parse().unwrap();
+    under["Fee"] = json!((fee - 1).to_string());
+    env.note(
+        "fee-1",
+        "a SetManifest envelope one drop under the canonical fee",
+        "none (SetManifest::envelope, then the fee changed)",
+        "invalidTransaction",
+        NOT_IN_LEDGER,
+    );
+    let answer = env.submit_raw(&env.blob(&under)).await;
+    assert_eq!(answer["error"], "invalidTransaction", "{answer}");
+    let reason = answer["error_exception"].as_str().unwrap_or_default();
+    assert!(reason.contains("canonical SetManifest fee"), "{answer}");
+
+    env.note(
+        "autofill",
+        "SetManifest built by our SDK (typed model + autofill) for manifest 1, through submit_and_wait",
+        "none: no key signs the envelope; the manifest by our SDK sign_manifest",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&tx)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    let typed = Tx::from_value(strip_api_fields(result.tx_json.clone().unwrap())).unwrap();
+    assert!(matches!(typed, Tx::SetManifest(_)), "{typed:?}");
+
+    // 2. submit {"manifest"}: the server's envelope is ours, byte for byte.
+    let sequence = if env.alphanet() {
+        0
+    } else {
+        env.node
+            .account_info(&account.to_address(), LedgerIndex::Current)
+            .await
+            .unwrap()
+            .account_data
+            .sequence
+    };
+    let ours = SetManifest::envelope(&m2, sequence, env.network_id, env.base_fee).unwrap();
+    let ours_blob = env.blob(&ours.to_json().unwrap());
+    env.note(
+        "submit-manifest",
+        "submit {manifest} of manifest 2 (a new signing key); xrpld's envelope compared with SetManifest::envelope",
+        "none: xrpld builds the envelope; the manifest by our SDK sign_manifest",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let answer = env.node.submit_manifest(&m2).await.unwrap();
+    assert_eq!(
+        answer.tx_blob.as_deref(),
+        Some(ours_blob.as_str()),
+        "the same envelope"
+    );
+    env.wait_validated(&submitted_hash(&answer)).await;
+
+    // 3. Another manifest with sequence 1 (another signing key, so another
+    // envelope): not newer than the ledger's.
+    let older = manifest::sign_manifest(&master, &keys(0x54, kind), 1, None).unwrap();
+    let past = PqResult::PastManifestSequence.name(env.profile).unwrap();
+    env.note(
+        "past",
+        "submit {manifest} of a manifest with sequence 1 (another signing key), after manifest 2",
+        "none: xrpld builds the envelope; the manifest by our SDK sign_manifest",
+        past,
+        NOT_IN_LEDGER,
+    );
+    match env.node.submit_manifest(&older).await {
+        Err(ClientError::TransactionFailed { engine_result, .. }) => {
+            assert_eq!(engine_result, past)
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 4. Both copies of manifest 2, by every form.
+    let master_name = manifest::manifest_key_name(&manifest_key(&master));
+    let signing_name = manifest::manifest_key_name(&manifest_key(&signing2));
+    let master_id = env.defs.scope(|| keylet::manifest(&master_name));
+    let signing_id = env.defs.scope(|| keylet::manifest(&signing_name));
+    let mut forms: Vec<(String, ManifestEntryRequest, Option<String>)> = vec![
+        (
+            "public_key: the master key's name, hex".into(),
+            ManifestEntryRequest::for_public_key(&master_name),
+            Some(master_id.to_string()),
+        ),
+        (
+            "public_key: the signing key's name, hex".into(),
+            ManifestEntryRequest::for_public_key(&signing_name),
+            Some(signing_id.to_string()),
+        ),
+        (
+            "the master copy's entry ID".into(),
+            ManifestEntryRequest::for_entry_id(&master_id.to_string()),
+            Some(master_id.to_string()),
+        ),
+        (
+            "the signing copy's entry ID".into(),
+            ManifestEntryRequest::for_entry_id(&signing_id.to_string()),
+            Some(signing_id.to_string()),
+        ),
+    ];
+    if kind == KeyType::Dilithium {
+        let token = encode_key_token(KeyToken::NodePublic, master.public_key()).unwrap();
+        forms.push((
+            "public_key: the master key's base58 node token".into(),
+            ManifestEntryRequest::for_node_public_key(&token),
+            Some(master_id.to_string()),
+        ));
+    } else {
+        // A UOV key's entries are at its F2 reference, not at its key form.
+        forms.push((
+            "public_key: the master key form (not its name)".into(),
+            ManifestEntryRequest::for_public_key(master.verifying_key()),
+            None,
+        ));
+    }
+    let mut seen = Vec::new();
+    for (form, request, want) in forms {
+        let answer = env
+            .read_entry(&form, &request.with_ledger_index(LedgerIndex::Validated))
+            .await;
+        match (answer, want) {
+            (Ok(found), Some(want)) => {
+                assert_eq!(found.index, want, "{form}");
+                let entry = match found.node {
+                    Some(LedgerObject::Manifest(entry)) => entry,
+                    other => panic!("{form}: not a typed Manifest: {other:?}"),
+                };
+                assert_eq!(entry.manifest_bytes().unwrap(), m2, "{form}");
+                assert!(manifest::verify_manifest(&entry.manifest_bytes().unwrap()).unwrap());
+                let other = if want == master_id.to_string() {
+                    signing_id
+                } else {
+                    master_id
+                };
+                assert_eq!(entry.manifest_id, Some(other), "{form}: the other copy");
+                assert_eq!(entry.account, account);
+                seen.push(json!([form, "found"]));
+            }
+            (Err(ClientError::RpcError { code, .. }), None) => seen.push(json!([form, code])),
+            (other, want) => panic!("{form}: wanted {want:?}, got {other:?}"),
+        }
+    }
+    let found = env
+        .read_entry(
+            "index: the master copy's entry ID",
+            &LedgerEntryRequest::new(master_id.to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(found.node, Some(LedgerObject::Manifest(_))));
+    seen.push(json!(["index", "found"]));
+    // The client's helper, by the master key's name.
+    let entry = env
+        .node
+        .manifest_entry(&master_name, LedgerIndex::Validated)
+        .await
+        .unwrap();
+    assert!(matches!(entry.node, Some(LedgerObject::Manifest(_))));
+    env.check("manifest_entry forms", json!(seen));
+    env.finish().await;
+}
+
+/// The key a manifest holds for `keys`: its public key, or a UOV key's key
+/// form.
+fn manifest_key(keys: &Keypair) -> Vec<u8> {
+    if keys.key_type() == KeyType::Uov {
+        keys.verifying_key().to_vec()
+    } else {
+        keys.public_key().to_vec()
+    }
+}
+
+/// Under `WitnessSeparation` a closed ledger stores each transaction without
+/// its signatures: `verified_ledger` still proves it (API version 2), so
+/// does `verify_ledger_response` on version 1's binary answer (`meta`, not
+/// `meta_blob`), and version 1's JSON marks it `signatures_omitted`, which
+/// `ledger::signatures_omitted` and `verify_transaction` read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn witness_separation_omits_signatures_and_the_sdk_reads_it() {
+    let Some(mut env) = Env::new("witness_separation").await else {
+        return;
+    };
+    if !env.enabled("WitnessSeparation").await {
+        eprintln!("witness_separation: skipped (WitnessSeparation is not enabled)");
+        env.finish().await;
+        return;
+    }
+    let sender = keys(0x61, KeyType::Dilithium);
+    env.fund(&sender.classic_address(), "an ML-DSA-44 account")
+        .await;
+    let pay = Payment::new(
+        sender.classic_address(),
+        env.genesis.classic_address(),
+        Amount::Xrp(1_000_000),
+    )
+    .to_json()
+    .unwrap();
+    env.note(
+        "payment",
+        "ML-DSA-44 Payment, read back from a WitnessSeparation ledger",
+        "our SDK sign_and_submit",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.sign_and_submit(&pay, &sender).await.unwrap();
+    let hash = result.hash.clone().unwrap();
+    let full = hex::decode(
+        env.node.log.lock().unwrap().last().unwrap().params["tx_blob"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    // Wait for the next ledger to close, whose parent has the amendment too.
+    let ledger = result.ledger_index.unwrap();
+
+    let verified = env
+        .node
+        .verified_ledger(LedgerIndex::Index(ledger))
+        .await
+        .unwrap();
+    let stored = verified
+        .transactions
+        .iter()
+        .find(|t| t.id.to_string() == hash)
+        .unwrap();
+    assert!(stored.signatures_omitted);
+    assert_eq!(stored.tx_blob, witness_separated_blob(&full).unwrap());
+
+    let v1 = env
+        .node
+        .raw_request(
+            "ledger",
+            json!({"ledger_index": ledger, "transactions": true, "expand": true, "binary": true,
+                "api_version": 1}),
+        )
+        .await
+        .unwrap();
+    let first = &v1["ledger"]["transactions"][0];
+    assert!(
+        first.get("meta_blob").is_none() && first["meta"].is_string(),
+        "{first}"
+    );
+    let verified_v1 = verify_ledger_response(&v1).unwrap();
+    assert_eq!(verified_v1.hash, verified.hash);
+    assert_eq!(verified_v1.transactions, verified.transactions);
+
+    let json_v1 = env
+        .node
+        .raw_request(
+            "ledger",
+            json!({"ledger_index": ledger, "transactions": true, "expand": true, "api_version": 1}),
+        )
+        .await
+        .unwrap();
+    let tx = json_v1["ledger"]["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["hash"] == hash.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(tx["signatures_omitted"], true, "{tx}");
+    assert!(signatures_omitted(&tx));
+    let refused = env
+        .defs
+        .scope(|| verify_transaction(&tx))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("omitted"), "{refused}");
+    env.check(
+        "witness separation",
+        json!({"ledger": ledger, "hash": hash, "stored_bytes": stored.tx_blob.len(),
+            "full_bytes": full.len(), "v1_binary_verified": true, "v1_json_marked": true}),
+    );
+    env.finish().await;
+}
+
+/// A sponsor that signs through its signer list (the `Sponsor` amendment):
+/// two members, one an ML-DSA-44 key, sign with `sign_for_sponsor`,
+/// `add_sponsor_signers` combines them, the sender signs, and the server
+/// applies it with the sponsor paying the fee. Skipped where `Sponsor` is
+/// not enabled (the referee configurations do not enable it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multisigned_sponsor_signature_is_applied() {
+    let Some(mut env) = Env::new("sponsor").await else {
+        return;
+    };
+    if !env.enabled("Sponsor").await {
+        eprintln!("sponsor: skipped (Sponsor is not enabled)");
+        env.finish().await;
+        return;
+    }
+    let rules = env.node.counterparty_signing_rules().await.unwrap();
+    let sponsor_account = keys(0x71, KeyType::Secp256k1);
+    let sender = keys(0x72, KeyType::Ed25519);
+    let member_a = keys(0x73, KeyType::Secp256k1);
+    let member_b = keys(0x74, KeyType::Dilithium);
+    for (k, role) in [
+        (&sponsor_account, "the sponsor"),
+        (&sender, "the sponsored sender"),
+    ] {
+        env.fund(&k.classic_address(), role).await;
+    }
+    let list = SignerListSet::new(sponsor_account.classic_address(), 2)
+        .with_signer_entries(vec![
+            SignerEntry::new(member_a.classic_address(), 1),
+            SignerEntry::new(member_b.classic_address(), 1),
+        ])
+        .to_json()
+        .unwrap();
+    env.note(
+        "signer-list",
+        "SignerListSet for the sponsor: a secp256k1 and an ML-DSA-44 member, quorum 2",
+        "our SDK sign_and_submit",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&list, &sponsor_account).await.unwrap();
+
+    let mut tx = AccountSet::new(sender.classic_address()).to_json().unwrap();
+    tx["Sponsor"] = json!(sponsor_account.classic_address());
+    tx["SponsorFlags"] = json!(1); // spfSponsorFee
+    env.autofill(&mut tx).await.unwrap();
+    // Each multi-signer of the SponsorSignature adds a base fee.
+    tx["Fee"] = json!((env.base_fee * 3).to_string());
+    tx["SigningPubKey"] = json!(hex::encode_upper(sender.public_key()));
+    let signatures = vec![
+        env.defs
+            .scope(|| sponsor::sign_for_sponsor(&tx, &member_a.classic_address(), &member_a, rules))
+            .unwrap(),
+        env.defs
+            .scope(|| sponsor::sign_for_sponsor(&tx, &member_b.classic_address(), &member_b, rules))
+            .unwrap(),
+    ];
+    sponsor::add_sponsor_signers(&mut tx, signatures).unwrap();
+    assert!(env
+        .defs
+        .scope(|| sponsor::verify_sponsor_signature(&tx, rules))
+        .unwrap());
+    let signed = env.defs.scope(|| sign_transaction(&tx, &sender)).unwrap();
+    let before = env.balance(&sponsor_account.classic_address()).await;
+    env.note(
+        "sponsored",
+        "AccountSet whose fee the sponsor pays, its SponsorSignature multi-signed (secp256k1 + ML-DSA-44)",
+        "our SDK sponsor::sign_for_sponsor per member, add_sponsor_signers, then sign_transaction (Ed25519)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    assert_eq!(
+        before - env.balance(&sponsor_account.classic_address()).await,
+        env.base_fee * 3
+    );
+    env.check(
+        "sponsor",
+        json!({"rules": format!("{rules:?}"), "fee": env.base_fee * 3}),
+    );
+    env.finish().await;
+}

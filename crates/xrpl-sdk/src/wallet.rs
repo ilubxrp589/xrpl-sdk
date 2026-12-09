@@ -590,6 +590,78 @@ impl Wallet {
         xrpl_core::transaction::loan::sign_for_counterparty(tx, &self.address, self, rules)
     }
 
+    /// Co-sign a transaction as its sponsor (the account in its `Sponsor`
+    /// field), with this wallet's key: the transaction with its
+    /// `SponsorSignature` set. See
+    /// [`transaction::sponsor`](xrpl_core::transaction::sponsor) for the
+    /// bytes and the rules; the sender signs the result as usual.
+    ///
+    /// ```
+    /// use xrpl_sdk::loan::SigningRules;
+    /// use xrpl_sdk::xrpl_core::transaction::sponsor;
+    /// use xrpl_sdk::Wallet;
+    ///
+    /// let sender = Wallet::from_seed("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?;
+    /// let sponsor_wallet = Wallet::from_seed("sp5fghtJtpUorTwvof1NpDXAzNwf5")?;
+    /// let tx = serde_json::json!({"TransactionType": "AccountSet", "Account": sender.classic_address(),
+    ///     "Sponsor": sponsor_wallet.classic_address(), "Fee": "10", "Sequence": 3,
+    ///     "SigningPubKey": sender.public_key_hex()});
+    /// let cosigned = sponsor_wallet.sign_as_sponsor(&tx, SigningRules::Current)?;
+    /// assert!(sponsor::verify_sponsor_signature(&cosigned, SigningRules::Current)?);
+    /// # Ok::<(), xrpl_sdk::CoreError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of
+    /// [`sign_as_sponsor`](xrpl_core::transaction::sponsor::sign_as_sponsor):
+    /// [`CoreError::ValidationError`] for a transaction that names no
+    /// `Sponsor`, lacks its `SigningPubKey`, `Fee` or `Sequence`, or already
+    /// has a multi-signed `SponsorSignature`; a codec error for one that does
+    /// not encode.
+    pub fn sign_as_sponsor(
+        &self,
+        tx: &serde_json::Value,
+        rules: xrpl_core::transaction::loan::SigningRules,
+    ) -> Result<serde_json::Value, CoreError> {
+        xrpl_core::transaction::sponsor::sign_as_sponsor(tx, self, rules)
+    }
+
+    /// Sign a transaction for a sponsor that signs through its signer list,
+    /// as this wallet, a member of that list: one of the `Signers` of the
+    /// `SponsorSignature` (it covers this wallet's own account ID). Combine
+    /// enough of them to meet the list's quorum with
+    /// [`sponsor::add_sponsor_signers`](xrpl_core::transaction::sponsor::add_sponsor_signers).
+    ///
+    /// ```
+    /// use xrpl_sdk::loan::SigningRules;
+    /// use xrpl_sdk::xrpl_core::transaction::sponsor;
+    /// use xrpl_sdk::Wallet;
+    ///
+    /// // The sponsor (rU6K7…) signs through its signer list; Carol is on it.
+    /// let carol = Wallet::from_seed("sp5fghtJtpUorTwvof1NpDXAzNwf5")?;
+    /// let mut tx = serde_json::json!({"TransactionType": "AccountSet", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    ///     "Sponsor": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "Fee": "20", "Sequence": 3,
+    ///     "SigningPubKey": "ED5F5AC8B98974A3CA843326D9B88CEBD0560177B973EE0B149F782CFAA06DC66A"});
+    /// let signature = carol.sign_for_sponsor(&tx, SigningRules::Current)?;
+    /// sponsor::add_sponsor_signers(&mut tx, vec![signature])?;
+    /// assert!(sponsor::verify_sponsor_signature(&tx, SigningRules::Current)?);
+    /// # Ok::<(), xrpl_sdk::CoreError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Wallet::sign_as_sponsor`], except that a single-signed
+    /// `SponsorSignature` already there is left for `add_sponsor_signers` to
+    /// refuse.
+    pub fn sign_for_sponsor(
+        &self,
+        tx: &serde_json::Value,
+        rules: xrpl_core::transaction::loan::SigningRules,
+    ) -> Result<xrpl_core::transaction::models::Signer, CoreError> {
+        xrpl_core::transaction::sponsor::sign_for_sponsor(tx, &self.address, self, rules)
+    }
+
     /// Sign a payment channel claim for `amount_drops` (the channel's total
     /// paid out, not an increment) with this wallet's key.
     ///
@@ -883,6 +955,84 @@ pub fn collect_signers(
     tx: &mut serde_json::Value,
     signers: Vec<xrpl_core::transaction::models::Signer>,
 ) -> Result<(), CoreError> {
+    collect(tx, signers, &|public_key: &[u8]| {
+        #[cfg(feature = "pq")]
+        if xrpl_core::crypto::pq_key::account_reference_key_id(public_key).is_some() {
+            return Err(CoreError::ValidationError(
+                "a signer signs by account reference (an ML-DSA-44 or UOV key published in the \
+                 ledger), whose key is not here: use collect_signers_with_keys"
+                    .into(),
+            ));
+        }
+        Ok(public_key.to_vec())
+    })
+}
+
+/// [`collect_signers`] for signers that may sign by **account reference**
+/// (the `pq` feature): a UOV wallet always does, and an ML-DSA-44 key
+/// wrapped in `crypto::pq_key::AccountReference`. Such a signer's
+/// `SigningPubKey` is `F1` ‖ key id, which names a key published in the
+/// ledger; `keys` finds it (a `PqKeys` of keys you hold, or a lookup that
+/// asks a server: `Client::pq_public_key`), and each signature is checked
+/// with it, after the key is checked to be the one the reference names
+/// (`STTx.cpp:476-490` at `683bd971f0`). Every other signer is checked as
+/// [`collect_signers`] checks it.
+///
+/// ```
+/// use xrpl_sdk::wallet::{collect_signers, collect_signers_with_keys};
+/// use xrpl_sdk::xrpl_core::crypto::pq_key::PqKeys;
+/// use xrpl_sdk::{KeyType, Wallet};
+///
+/// // A UOV signer (by reference) and an Ed25519 signer on rHb9CJAW…'s signer list.
+/// let uov = Wallet::from_seed_with_type("sp5fghtJtpUorTwvof1NpDXAzNwf5", KeyType::Uov)?;
+/// let ed = Wallet::from_seed("sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r")?;
+/// let mut tx = serde_json::json!({"TransactionType": "Payment", "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+///     "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "Amount": "1000000", "Fee": "36", "Sequence": 1});
+/// let signers = vec![uov.sign_for_multisigning(&tx)?, ed.sign_for_multisigning(&tx)?];
+/// // The UOV key is not in the transaction: collect_signers cannot check it.
+/// assert!(collect_signers(&mut tx.clone(), signers.clone()).is_err());
+/// let keys = PqKeys::new([uov.keypair().verifying_key().to_vec()]);
+/// collect_signers_with_keys(&mut tx, signers, &keys)?;
+/// assert_eq!(tx["Signers"].as_array().map(Vec::len), Some(2));
+/// # Ok::<(), xrpl_sdk::CoreError>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`collect_signers`], and [`CoreError::ValidationError`] for a signer
+/// by reference whose key `keys` does not hold, or holds with another type
+/// or another key id.
+#[cfg(feature = "pq")]
+pub fn collect_signers_with_keys(
+    tx: &mut serde_json::Value,
+    signers: Vec<xrpl_core::transaction::models::Signer>,
+    keys: &impl xrpl_core::crypto::pq_key::PqKeyLookup,
+) -> Result<(), CoreError> {
+    collect(tx, signers, &|public_key: &[u8]| {
+        let Some(key_id) = xrpl_core::crypto::pq_key::account_reference_key_id(public_key) else {
+            return Ok(public_key.to_vec());
+        };
+        keys.pq_public_key(&key_id)
+            .and_then(|entry| entry.verifying_key_for(&key_id))
+            .ok_or_else(|| {
+                CoreError::ValidationError(format!(
+                    "no key for the account reference F1{}",
+                    hex::encode_upper(key_id)
+                ))
+            })
+    })
+}
+
+/// The key that checks a signer's signature, from its `SigningPubKey`.
+type VerifyingKeyOf<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, CoreError> + 'a;
+
+/// The work of [`collect_signers`]: `verifying_key` gives the key that
+/// checks a signer's signature, from its `SigningPubKey`.
+fn collect(
+    tx: &mut serde_json::Value,
+    signers: Vec<xrpl_core::transaction::models::Signer>,
+    verifying_key: &VerifyingKeyOf<'_>,
+) -> Result<(), CoreError> {
     let invalid = |m: String| CoreError::ValidationError(m);
     if signers.is_empty() || signers.len() > MAX_MULTISIGNERS {
         return Err(invalid(format!(
@@ -908,7 +1058,7 @@ pub fn collect_signers(
             let signature = hex::decode(&signer.txn_signature)
                 .map_err(|e| CoreError::InvalidHex(e.to_string()))?;
             let data = xrpl_core::codec::encode_for_multisigning(&unsigned, account)?;
-            if !verify_signing_data(&public_key, &data, &signature)? {
+            if !verify_signing_data(&verifying_key(&public_key)?, &data, &signature)? {
                 return Err(invalid(format!(
                     "{account}'s signature is not for this transaction"
                 )));
