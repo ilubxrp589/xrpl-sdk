@@ -7,6 +7,17 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
+## [v0.9.1] (2026-12-09)
+
+Two fixes for 0.9.0, and `serde_json` 1.0.157 in the lockfiles. On a
+network whose ID is above 1024 (a sidechain, a private network), a `Batch`
+that `autofill` filled was refused, `temINVALID_INNER_BATCH`, because its
+inner transactions lacked the `NetworkID`: they now get it. And every signing
+function now refuses a weak Ed25519 key, as `rippled` 3.5.0 does once
+`fixCleanup3_5_0` is enabled. Nothing changes on mainnet, Testnet or
+Devnet. Code that builds against 0.9.0 builds against 0.9.1 (checked with
+cargo-semver-checks). Update with `cargo update`.
+
 ### Fixed
 - **`autofill` gives a `Batch`'s inner transactions the `NetworkID`** on a
   network whose ID is above 1024, as it gives the outer one, and none on a
@@ -52,6 +63,12 @@ may break the API, and says so under "Changed (breaking)").
   update it there too: `cargo update -p serde_json`. SECURITY.md has the
   details. `cargo install halcyon-xrpl-cli --locked` builds with the fixed
   versions.
+
+### Changed
+- **Each crate requires 0.9.1 of the others** (it was 0.9.0), so a 0.9.1
+  crate is never paired with a 0.9.0 one: the `Batch` fix is in
+  `halcyon-xrpl-client`, the weak-key refusal in `halcyon-xrpl-core`, and
+  the SDK and the CLI get both.
 
 ## [v0.9.0] (2026-12-05)
 
@@ -1271,7 +1288,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...HEAD
+[v0.9.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3
 [v0.8.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.1...v0.8.2
