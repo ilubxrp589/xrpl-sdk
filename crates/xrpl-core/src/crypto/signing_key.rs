@@ -230,9 +230,21 @@ impl SigningKey for Keypair {
 
 /// The key's public key, if it is one the XRP Ledger takes: 33 bytes,
 /// starting `0xED` (Ed25519) or `0x02` / `0x03` (secp256k1, compressed).
+///
+/// A weak Ed25519 key ([`is_weak_public_key`](super::ed25519::is_weak_public_key):
+/// a point of small order, or a `y` that is not reduced) is refused: anyone
+/// can make a signature that verifies against it without a secret key, and
+/// `rippled` 3.5.0 refuses a transaction signed or multi-signed with one once
+/// `fixCleanup3_5_0` is enabled (`temBAD_SIGNATURE`,
+/// `preflightCheckSigningKeys`, `Transactor.cpp:148-152` and `:167-171`). A
+/// key derived from a seed or a secret key is never weak, so only a
+/// [`SigningKey`] of one's own can report one.
 #[cfg(feature = "std")]
 pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> {
     match public_key {
+        [0xED, ..] if public_key.len() == 33 && super::ed25519::is_weak_public_key(public_key) => {
+            Err(CoreError::SigningKeyFailed(WEAK_ED25519_KEY.into()))
+        }
         [0xED | 0x02 | 0x03, ..] if public_key.len() == 33 => Ok(public_key),
         _ => Err(CoreError::SigningKeyFailed(
             "its public key is not 33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 \
@@ -241,6 +253,13 @@ pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> 
         )),
     }
 }
+
+/// Why [`checked_public_key`] refuses a weak Ed25519 key.
+#[cfg(feature = "std")]
+const WEAK_ED25519_KEY: &str = "its public key is a weak Ed25519 key (a point of small order, \
+                                or a y that is not reduced): anyone can make a signature that \
+                                verifies against it, and rippled 3.5.0 refuses it once \
+                                fixCleanup3_5_0 is enabled";
 
 /// A key's signature over `data`, made ready to use: a secp256k1 signature
 /// in the low-S form `rippled` requires (some KMS return a high S). With
@@ -394,5 +413,124 @@ mod tests {
             ));
         }
         assert!(checked_public_key(&[0x02; 33]).is_ok());
+    }
+
+    /// A key that reports a weak Ed25519 public key: the identity point, for
+    /// which R = B (the base point) and S = 1 is a signature of every
+    /// message, since S·B − h·A = B whatever h is.
+    struct Weak([u8; 33]);
+
+    /// The base point's encoding and S = 1: a signature of any message
+    /// under the identity key.
+    fn forged() -> Vec<u8> {
+        let mut signature =
+            hex::decode("5866666666666666666666666666666666666666666666666666666666666666")
+                .unwrap();
+        signature.push(1);
+        signature.resize(64, 0);
+        signature
+    }
+
+    impl SigningKey for Weak {
+        fn public_key(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn sign_signing_data(&self, _: &[u8]) -> Result<Vec<u8>, CoreError> {
+            Ok(forged())
+        }
+    }
+
+    /// rippled 3.5.0 refuses a weak Ed25519 key under fixCleanup3_5_0, and the
+    /// signature above verifies for it without any secret: every signing path
+    /// refuses such a key, single, multi, batch (by its master key, as an
+    /// account, for a multi-signed account), counterparty (single and multi)
+    /// and channel claim, synchronous and asynchronous; verifying refuses it
+    /// too (0.9.0).
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn a_weak_ed25519_key_is_refused_everywhere() {
+        use crate::crypto::{
+            sign_for_multisigning, sign_for_multisigning_async, sign_payment_channel_claim,
+            sign_payment_channel_claim_async, sign_transaction_async,
+        };
+        use crate::transaction::{batch, loan};
+        let mut identity = [0u8; 33];
+        identity[0] = 0xED;
+        identity[1] = 1;
+        // y = p + 1: the identity again, its y not reduced.
+        let mut unreduced = [0xFFu8; 33];
+        unreduced[0] = 0xED;
+        unreduced[1] = 0xEE;
+        unreduced[32] = 0x7F;
+        fn weak_refused<T: core::fmt::Debug>(r: Result<T, CoreError>) {
+            match r {
+                Err(CoreError::SigningKeyFailed(e)) => {
+                    assert!(e.to_string().contains("weak Ed25519"), "{e}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        for key in [identity, unreduced] {
+            assert!(crate::crypto::ed25519::is_weak_public_key(&key));
+            let weak = Weak(key);
+            let account = crate::address::encode_account_id(
+                &crate::crypto::signing::public_key_to_account_id(&key),
+            );
+            let other = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+            let pay = serde_json::json!({"TransactionType": "Payment", "Account": account,
+                "Destination": other, "Amount": "1000000", "Fee": "12", "Sequence": 1});
+            weak_refused(sign_transaction(&pay, &weak));
+            weak_refused(block_on(sign_transaction_async(&pay, &weak)));
+            let multi = serde_json::json!({"TransactionType": "Payment", "Account": other,
+                "Destination": account, "Amount": "1000000", "Fee": "24", "Sequence": 1,
+                "SigningPubKey": ""});
+            weak_refused(sign_for_multisigning(&multi, &account, &weak));
+            weak_refused(block_on(sign_for_multisigning_async(
+                &multi, &account, &weak,
+            )));
+            let inner = |from: &str, to: &str| {
+                serde_json::json!({"RawTransaction": batch::inner_transaction(&serde_json::json!({
+                    "TransactionType": "Payment", "Account": from, "Destination": to,
+                    "Amount": "1", "Sequence": 3})).unwrap()})
+            };
+            let tx = serde_json::json!({"TransactionType": "Batch", "Account": other,
+                "Sequence": 2, "Flags": 0x0001_0000, "Fee": "40",
+                "RawTransactions": [inner(other, &account), inner(&account, other)]});
+            weak_refused(batch::sign_batch(&tx, &weak));
+            weak_refused(block_on(batch::sign_batch_async(&tx, &weak)));
+            weak_refused(batch::sign_batch_as(&tx, &account, &weak));
+            weak_refused(block_on(batch::sign_batch_as_async(&tx, &account, &weak)));
+            weak_refused(batch::sign_batch_for(&tx, other, &account, &weak));
+            weak_refused(block_on(batch::sign_batch_for_async(
+                &tx, other, &account, &weak,
+            )));
+            let rules = loan::SigningRules::Current;
+            let loan_tx = serde_json::json!({"TransactionType": "LoanSet", "Account": other,
+                "LoanBrokerID": "92230C14371FE613C3080DE0C78FDC76EF39078722D592DBFF89E6B59115F3B6",
+                "PrincipalRequested": "1000000", "Sequence": 7, "Fee": "20",
+                "SigningPubKey": hex::encode_upper([0x02; 33])});
+            weak_refused(loan::sign_as_counterparty(&loan_tx, &weak, rules));
+            weak_refused(block_on(loan::sign_as_counterparty_async(
+                &loan_tx, &weak, rules,
+            )));
+            weak_refused(loan::sign_for_counterparty(
+                &loan_tx, &account, &weak, rules,
+            ));
+            weak_refused(block_on(loan::sign_for_counterparty_async(
+                &loan_tx, &account, &weak, rules,
+            )));
+            let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+            weak_refused(sign_payment_channel_claim(channel, 7, &weak));
+            weak_refused(block_on(sign_payment_channel_claim_async(
+                channel, 7, &weak,
+            )));
+            // Verifying refuses it too, and the forged signature would verify
+            // for the identity key without the weak-key rule: S·B = B.
+            let mut signed = pay.clone();
+            signed["SigningPubKey"] = serde_json::json!(hex::encode_upper(key));
+            signed["TxnSignature"] = serde_json::json!(hex::encode_upper(forged()));
+            assert!(!verify_transaction(&signed).unwrap());
+        }
     }
 }
