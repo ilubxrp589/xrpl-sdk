@@ -1103,6 +1103,55 @@ mod tests {
         }
     }
 
+    /// Every UInt64 that rippled 3.5.0 flags `kSmdBaseTen` (sfields.macro:157-165) is read and written in
+    /// base 10, and every other UInt64 in hex. ConfidentialOutstandingAmount (nth 32) was missing until
+    /// 0.9.2, so "100" was read as 0x100 = 256.
+    #[test]
+    fn uint64_base_ten_fields_match_rippled_3_5_0() {
+        let base_ten = [
+            "MaximumAmount",
+            "OutstandingAmount",
+            "MPTAmount",
+            "LockedAmount",
+            "ConfidentialOutstandingAmount",
+        ];
+        let defs: Value =
+            serde_json::from_str(crate::codec::definitions::DEFINITIONS_JSON).unwrap();
+        let uint64: Vec<&str> = defs["FIELDS"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f[1]["type"] == "UInt64")
+            .map(|f| f[0].as_str().unwrap())
+            .collect();
+        for field in &uint64 {
+            let (json, _) =
+                crate::codec::decode::tests_decode_uint64(&[0, 0, 0, 0, 0, 0, 1, 0], field);
+            let want = if base_ten.contains(field) {
+                "256"
+            } else {
+                "0000000000000100"
+            };
+            assert_eq!(json, json!(want), "{field}");
+            assert_eq!(
+                hex::encode_upper(encode_uint64(&json, field).unwrap()),
+                "0000000000000100",
+                "{field}"
+            );
+        }
+        for field in base_ten {
+            assert!(
+                uint64.contains(&field),
+                "{field} is a UInt64 in the definitions"
+            );
+            assert_eq!(
+                hex::encode_upper(encode_uint64(&json!("100"), field).unwrap()),
+                "0000000000000064",
+                "{field}"
+            );
+        }
+    }
+
     /// Mainnet pseudo-transactions round-trip byte for byte. A UNLModify's Account is never set: an empty
     /// VL (`81 00`), "" in JSON (#107068416). An EnableAmendment's is set to the zero account: a 20-byte VL
     /// (`81 14` and twenty zeros), rrrrrrrrrrrrrrrrrrrrrhoLvTp (#106911489).
