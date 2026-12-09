@@ -23,7 +23,7 @@ use super::wordlists::BIP39_ENGLISH;
 use crate::CoreError;
 use core::fmt;
 use core::str::FromStr;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};

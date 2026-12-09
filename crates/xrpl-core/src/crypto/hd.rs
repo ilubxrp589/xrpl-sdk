@@ -14,7 +14,7 @@ use crate::address::KeyType;
 use crate::CoreError;
 use core::fmt;
 use core::str::FromStr;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::elliptic_curve::PrimeField;
 use k256::{FieldBytes, Scalar, SecretKey};
