@@ -7,9 +7,29 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
-Nothing changes in what the crates do or what their docs show: the doc
-examples and the docs now also build with the smaller feature sets, and CI
-checks that they do.
+## [v0.9.2] (2026-12-09)
+
+One fix, for confidential MPTs; everything else in this release changes
+nothing for anyone using the SDK. The codec now reads and writes
+`ConfidentialOutstandingAmount` in base 10, as `rippled` 3.5.0 does: 0.9.1
+encoded a JSON `"100"` there as 256 (hex 0x100), and decoded the field to a
+hex string where `rippled`'s JSON has a decimal one. Only the
+`MPTokenIssuance` ledger entry carries the field (no transaction does), and
+only under the ConfidentialTransfer amendment, which is not enabled on
+mainnet, so this matters only to code that encodes or decodes such an entry
+in binary (`ledger_entry` or `ledger_data` with `binary: true`, say);
+signing never meets the field.
+
+The rest is inside the crates: `halcyon-xrpl-core` hashes with `sha2` 0.11,
+`hmac` 0.13 and `ripemd` 0.2 and takes new seeds' random bytes through
+`rand` 0.10, with every hash, key and address byte for byte the same and
+every seed still from the operating system's random source; its tests now
+build and pass without `std`; every doc example and the docs build with
+every feature set, and CI checks each one; and the lockfile takes `zeroize`
+1.9.2 and `clap` 4.6.10. One thing gets simpler: a `wasm32` build no longer
+needs `--cfg getrandom_backend="wasm_js"` for the SDK. Code that builds
+against 0.9.1 builds against 0.9.2 (checked with cargo-semver-checks), and
+every feature keeps its name. Update with `cargo update`.
 
 ### Changed
 - **`halcyon-xrpl-core` hashes with `sha2` 0.11, `hmac` 0.13 and `ripemd`
@@ -50,6 +70,15 @@ checks that they do.
   feature the old optional dependency made, stays (and `wasm` still turns
   it on), but enables nothing. The lockfiles take `rand` 0.10.5, the
   current release.
+- **Each crate requires 0.9.2 of the others** (it was 0.9.1), so a 0.9.2
+  crate never pairs with a 0.9.1 one: the base-10 fix and the new hashing
+  and random-number crates are in `halcyon-xrpl-core`, and the client, the
+  SDK and the CLI get them.
+- **The lockfile takes `zeroize` 1.9.2 and `clap` 4.6.10** (from 1.9.1 and
+  4.6.7), patch releases: `zeroize` 1.9.2 wipes slices faster, and `clap`
+  (which only `hxrpl` uses) parses arguments with less overhead.
+  `cargo install halcyon-xrpl-cli --locked` builds with them; a project that
+  depends on the SDK resolves both itself.
 
 ### Fixed
 - **`ConfidentialOutstandingAmount` is read and written in base 10, as
@@ -1410,7 +1439,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.2...HEAD
+[v0.9.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...v0.9.2
 [v0.9.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3
