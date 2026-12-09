@@ -3,6 +3,8 @@
 //! transaction from being written or read with another network's numbers.
 //! None of this needs the `pq` feature.
 
+// The codec, the hashes and the transaction models need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::{json, Value};

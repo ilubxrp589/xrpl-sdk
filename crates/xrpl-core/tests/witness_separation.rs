@@ -25,6 +25,8 @@
 //! - The old leaf rule (each leaf keyed by its blob's own hash) fails on every
 //!   one of these ledgers.
 
+// The codec, the hashes and the ledger module need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::Value;

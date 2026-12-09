@@ -23,6 +23,8 @@
 //! These definitions are not behind the `pq` feature: the codec reads and
 //! writes the bytes whether or not the crate signs with ML-DSA-44 keys.
 
+// The codec needs the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::json;

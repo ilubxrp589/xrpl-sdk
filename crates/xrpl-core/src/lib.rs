@@ -190,13 +190,6 @@
 #![cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 // docs.rs labels each feature- or platform-gated item with what it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// Without `std` the codec, hashes, transaction models and most utilities are
-// left out, but the docs that describe them (these crate docs and the
-// `transaction`, `types` and `utils` module docs) still name them: those
-// links have nothing to point to and show as plain names. Every one is
-// checked in the `std` build (CI's Docs job, built as docs.rs builds it),
-// which has every item a `no_std` build has, so nothing is left unchecked.
-#![cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(not(feature = "std"))]
 #[macro_use]

@@ -114,6 +114,12 @@ impl TryRng for GivenRnd {
 
 impl TryCryptoRng for GivenRnd {}
 
+/// A SHA-3 digest. `sha3` 0.10 is on `digest` 0.10 and `sha2` 0.11 on 0.11,
+/// so each hashes through its own `Digest` trait.
+fn sha3_digest<D: sha3::Digest>(message: &[u8]) -> Vec<u8> {
+    D::digest(message).to_vec()
+}
+
 /// HashML-DSA's pre-hash (FIPS 204 Algorithm 4): the DER of the hash's OID
 /// and the digest of `message`. SHAKE128 gives 256 bits, SHAKE256 512.
 fn pre_hash(alg: &str, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -126,10 +132,10 @@ fn pre_hash(alg: &str, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
         "SHA2-512" => (0x03, sha2::Sha512::digest(message).to_vec()),
         "SHA2-512/224" => (0x05, sha2::Sha512_224::digest(message).to_vec()),
         "SHA2-512/256" => (0x06, sha2::Sha512_256::digest(message).to_vec()),
-        "SHA3-224" => (0x07, sha3::Sha3_224::digest(message).to_vec()),
-        "SHA3-256" => (0x08, sha3::Sha3_256::digest(message).to_vec()),
-        "SHA3-384" => (0x09, sha3::Sha3_384::digest(message).to_vec()),
-        "SHA3-512" => (0x0A, sha3::Sha3_512::digest(message).to_vec()),
+        "SHA3-224" => (0x07, sha3_digest::<sha3::Sha3_224>(message)),
+        "SHA3-256" => (0x08, sha3_digest::<sha3::Sha3_256>(message)),
+        "SHA3-384" => (0x09, sha3_digest::<sha3::Sha3_384>(message)),
+        "SHA3-512" => (0x0A, sha3_digest::<sha3::Sha3_512>(message)),
         "SHAKE-128" => {
             let mut h = sha3::Shake128::default();
             Update::update(&mut h, message);

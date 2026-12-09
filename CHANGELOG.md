@@ -302,9 +302,15 @@ may break the API, and says so under "Changed (breaking)").
   0.13, `ripemd` 0.2 and `rand` 0.10 (`halcyon-xrpl-uov` hashes with the
   workspace's `sha2` too, and so do `halcyon-xrpl-falcon`'s tests), core's
   tests without `std`, and the doc examples and docs for every feature set
-  (see [v0.9.2] below). Two ML-DSA-44 tests draw their random bytes
-  through `rand` 0.10's `Rng` (it was `RngCore`), the one change the merge
-  needed.
+  (see [v0.9.2] below). What the merge needed besides: two ML-DSA-44 tests
+  draw their random bytes through `rand` 0.10's `Rng` (it was `RngCore`);
+  the NIST HashML-DSA test hashes SHA-3 through `sha3`'s own `Digest` (`sha3`
+  0.10 is on `digest` 0.10, `sha2` 0.11 on 0.11); the `no_std` allowance for
+  broken doc links, which this branch and 0.9.2 each added, is there once;
+  and four of this branch's test files (`numbering_profiles`,
+  `post_quantum_models`, `quantum_definitions`, `witness_separation`) say
+  they need `std`, as 0.9.2 marked main's, so core's tests build and pass
+  without `std` here too.
 - **0.9.1 merged into the post-quantum branch (2026-12-09).** 0.9.1 released
   for 0.9.x the two fixes below that this branch made first (its code here
   is this branch's, which covers the post-quantum keys too), and moved

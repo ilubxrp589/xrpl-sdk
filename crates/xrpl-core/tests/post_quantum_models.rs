@@ -3,6 +3,8 @@
 //! `Manifest`), their checks under each numbering, the result codes by
 //! meaning, and the helpers that came with them: multi-signed sponsor
 //! signatures and API version 1 ledger answers.
+// The codec, the typed models and the manifests need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::{json, Value};
