@@ -574,15 +574,17 @@ mod tests {
 
     /// rippled 3.5.0 refuses a weak Ed25519 key under fixCleanup3_5_0, and the
     /// signature above verifies for it without any secret: every signing path
-    /// refuses such a key, single, multi, batch, sponsor, counterparty,
-    /// channel claim and manifest, synchronous or not; verifying refuses it
+    /// refuses such a key, single, multi, batch (by its master key, as an
+    /// account, for a multi-signed account), sponsor, counterparty (single
+    /// and multi), channel claim and manifest, synchronous and asynchronous;
+    /// verifying refuses it
     /// too (0.9.0).
     #[test]
     #[allow(clippy::indexing_slicing)]
     fn a_weak_ed25519_key_is_refused_everywhere() {
         use crate::crypto::{
             sign_for_multisigning, sign_for_multisigning_async, sign_payment_channel_claim,
-            sign_transaction_async,
+            sign_payment_channel_claim_async, sign_transaction_async,
         };
         use crate::transaction::{batch, loan, sponsor};
         let mut identity = [0u8; 33];
@@ -628,7 +630,13 @@ mod tests {
                 "Sequence": 2, "Flags": 0x0001_0000, "Fee": "40",
                 "RawTransactions": [inner(other, &account), inner(&account, other)]});
             weak_refused(batch::sign_batch(&tx, &weak));
+            weak_refused(block_on(batch::sign_batch_async(&tx, &weak)));
+            weak_refused(batch::sign_batch_as(&tx, &account, &weak));
+            weak_refused(block_on(batch::sign_batch_as_async(&tx, &account, &weak)));
             weak_refused(batch::sign_batch_for(&tx, other, &account, &weak));
+            weak_refused(block_on(batch::sign_batch_for_async(
+                &tx, other, &account, &weak,
+            )));
             let sponsored = serde_json::json!({"TransactionType": "AccountSet", "Account": other,
                 "Sponsor": account, "Fee": "20", "Sequence": 1,
                 "SigningPubKey": hex::encode_upper([0x02; 33])});
@@ -639,11 +647,20 @@ mod tests {
                 "PrincipalRequested": "1000000", "Sequence": 7, "Fee": "20",
                 "SigningPubKey": hex::encode_upper([0x02; 33])});
             weak_refused(loan::sign_as_counterparty(&loan_tx, &weak, rules));
-            weak_refused(sign_payment_channel_claim(
-                "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3",
-                7,
-                &weak,
+            weak_refused(block_on(loan::sign_as_counterparty_async(
+                &loan_tx, &weak, rules,
+            )));
+            weak_refused(loan::sign_for_counterparty(
+                &loan_tx, &account, &weak, rules,
             ));
+            weak_refused(block_on(loan::sign_for_counterparty_async(
+                &loan_tx, &account, &weak, rules,
+            )));
+            let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+            weak_refused(sign_payment_channel_claim(channel, 7, &weak));
+            weak_refused(block_on(sign_payment_channel_claim_async(
+                channel, 7, &weak,
+            )));
             weak_refused(crate::manifest::revoke_master_key(&weak));
             // Verifying refuses it too, and the forged signature would verify
             // for the identity key without the weak-key rule: S·B = B.

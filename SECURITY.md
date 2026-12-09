@@ -36,7 +36,11 @@ This section states what the code does; each claim is covered by tests.
   crypto code logs anything; clients log the server's host, never a URL
   (URLs can hold API keys), and transport errors leave the URL out.
 - secp256k1 signs only a 32-byte hash and verifies only 33-byte compressed
-  keys and low-S signatures; Ed25519 verification is strict.
+  keys and low-S signatures; Ed25519 verification is strict. Signing and
+  verifying both refuse a weak Ed25519 key (a point of small order, or a
+  `y` that is not reduced: anyone can sign for one), as `rippled` 3.5.0
+  does once `fixCleanup3_5_0` is enabled; signing has refused it since
+  0.9.1.
 - Rust may leave copies of moved bytes that are not wiped, and in
   WebAssembly the page's JavaScript can read all of memory: treat the
   process as able to see its keys.
@@ -79,6 +83,26 @@ This section states what the code does; each claim is covered by tests.
 
 ## Known advisories
 
+- **[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)**
+  (`serde_json`, published 2026-12-06). 0650: parsing a `Value` from
+  untrusted input that uses the `RawValue` token can overflow the stack
+  (denial of service). 0649: deserializing a `RawValue` from a `Map` skips
+  its validation. 0659: a map with `bool` keys can produce an error message
+  that is not UTF-8.
+  - **Not affected by itself:** 0650 and 0649 need `serde_json`'s
+    `raw_value` feature (without it, the `RawValue` token is an ordinary
+    key and `RawValue` does not exist), and nothing in the SDK or its
+    dependencies enables it; the SDK has no map with `bool` keys (0659).
+  - **But:** features are shared across a build. If another crate in an
+    application enables `raw_value`, the `serde_json` the SDK parses server
+    responses with is the vulnerable one, and a malicious server could crash
+    the application (0650). Update it there: `cargo update -p serde_json`
+    (1.0.157 or later).
+  - **Lockfiles on 1.0.157 from 0.9.1** (with `serde` 1.0.230; 1.0.229 is
+    yanked), so `cargo audit` is clean and
+    `cargo install halcyon-xrpl-cli --locked` builds with the fixed version.
 - **[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)**
   (`curve25519-dalek`, published 2026-11-29): its AVX-512 backend can get
   a scalar multiplication with an attacker-chosen point wrong.

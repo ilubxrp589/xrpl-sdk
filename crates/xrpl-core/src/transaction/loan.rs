@@ -390,7 +390,7 @@ pub fn counterparty_multisigning_data(
 /// [`CoreError::ValidationError`] if the `LoanSet` already has a multi-signed
 /// `CounterpartySignature`; and the key's own errors
 /// ([`CoreError::SigningKeyFailed`] for a public key the XRP Ledger does not
-/// take).
+/// take, or a weak Ed25519 key).
 pub fn sign_as_counterparty<K: SigningKey + ?Sized>(
     tx: &Value,
     key: &K,
@@ -516,7 +516,7 @@ fn counterparty_signature(tx: &Value) -> Option<&Map<String, Value>> {
 ///
 /// The errors of [`counterparty_multisigning_data`], and the key's own
 /// ([`CoreError::SigningKeyFailed`] for a public key the XRP Ledger does not
-/// take).
+/// take, or a weak Ed25519 key).
 pub fn sign_for_counterparty<K: SigningKey + ?Sized>(
     tx: &Value,
     signer: &str,

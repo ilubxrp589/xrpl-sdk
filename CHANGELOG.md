@@ -259,6 +259,10 @@ may break the API, and says so under "Changed (breaking)").
   invalid key length before).
 
 ### Fixed
+- **0.9.1 merged into the post-quantum branch (2026-12-09).** 0.9.1 released
+  for 0.9.x the two fixes below that this branch made first (its code here
+  is this branch's, which covers the post-quantum keys too), and moved
+  `serde_json` to 1.0.157 in the lockfiles (see [v0.9.1] below).
 - **0.9.0 merged into the post-quantum branch (2026-12-09).** Everything in
   [v0.9.0] below now holds with the `pq` and `falcon` features too; above
   all, a multi-signed `BatchSigner` carries no `SigningPubKey`, where this
@@ -283,9 +287,10 @@ may break the API, and says so under "Changed (breaking)").
   `autofill` set it on the outer one only, so a batch it filled was refused
   on AlphaNet unless the caller set the inner ones by hand.
   `autofill_batch` does the same from the outer `NetworkID`; an inner
-  transaction's own `NetworkID` is kept. The same gap is in 0.9.0's
-  `autofill`, for any network above 1024. Proven live, network 1025, 1024
-  and 24100: see `docs/post-quantum/sdk-batch-networkid-2026-12-09.md`.
+  transaction's own `NetworkID` is kept. The same gap was in 0.9.0's
+  `autofill`, for any network above 1024; 0.9.1 fixed it there. Proven
+  live, network 1025, 1024 and 24100: see
+  `docs/post-quantum/sdk-batch-networkid-2026-12-09.md`.
 - **Signing refuses a weak Ed25519 key.** Every signing function (single,
   multi, `Batch`, sponsor, counterparty, payment-channel claim, manifest;
   sync and async) refuses a `SigningKey` whose public key is a weak Ed25519
@@ -296,8 +301,8 @@ may break the API, and says so under "Changed (breaking)").
   `fixCleanup3_5_0` is enabled (`temBAD_SIGNATURE`). 0.9.0 refused it when
   verifying, and a key derived from a seed is never weak, but a
   `SigningKey` of one's own that reported one was signed for by the
-  synchronous functions. The same gap is in 0.9.0. Proven live with the
-  amendment on and off, with a multi-signed `LoanSet`
+  synchronous functions. The same gap was in 0.9.0; 0.9.1 fixed it there.
+  Proven live with the amendment on and off, with a multi-signed `LoanSet`
   `CounterpartySignature` in the old form beside it: see the same file.
 - `ledger::verify_ledger_response` reads API version 1's binary `ledger`
   answer (the metadata in `meta`, as hex), and says, when a transaction has
@@ -311,6 +316,69 @@ may break the API, and says so under "Changed (breaking)").
   `set_manifest_account`, `SetManifest::envelope` and its checks give a UOV
   master's account in every build. Without `pq` it returned the key form,
   and the account of that.
+
+## [v0.9.1] (2026-12-09)
+
+Two fixes for 0.9.0, and `serde_json` 1.0.157 in the lockfiles. On a
+network whose ID is above 1024 (a sidechain, a private network), a `Batch`
+that `autofill` filled was refused, `temINVALID_INNER_BATCH`, because its
+inner transactions lacked the `NetworkID`: they now get it. And every signing
+function now refuses a weak Ed25519 key, as `rippled` 3.5.0 does once
+`fixCleanup3_5_0` is enabled. Nothing changes on mainnet, Testnet or
+Devnet. Code that builds against 0.9.0 builds against 0.9.1 (checked with
+cargo-semver-checks). Update with `cargo update`.
+
+### Fixed
+- **`autofill` gives a `Batch`'s inner transactions the `NetworkID`** on a
+  network whose ID is above 1024, as it gives the outer one, and none on a
+  network of 1024 or less (mainnet, Testnet, Devnet). `rippled` preflights
+  each inner transaction as a transaction of its own (`Batch.cpp:427-436` at
+  3.5.0), and its network rule (`preflight0`, `Transactor.cpp:76-98`)
+  refuses a batch whose inner transactions lack the network's ID
+  (`telREQUIRES_NETWORK_ID` inside), carry another network's
+  (`telWRONG_NETWORK`), or carry any on a network of 1024 or less
+  (`telNETWORK_ID_MAKES_TX_NON_CANONICAL`): `temINVALID_INNER_BATCH`.
+  0.9.0's `autofill` set it on the outer transaction only, so on any network
+  above 1024 a batch it filled was refused unless the caller set the inner
+  ones by hand. `autofill_batch` does the same from the outer `NetworkID`;
+  an inner transaction's own `NetworkID` is kept. Nothing changes on a
+  network of 1024 or less. Proven against a standalone `xrpld` (3.5.0's
+  `Batch` and network rules) on 2026-12-09: on network 1025 the batch 0.9.0's
+  `autofill` filled was refused, `temINVALID_INNER_BATCH`, and the same kind
+  of batch filled by this one was applied, both inner payments with it; on
+  network 0 both were applied, with no `NetworkID` anywhere.
+- **Signing refuses a weak Ed25519 key.** Every signing function (single,
+  multi, `Batch`, counterparty, payment-channel claim; sync and async)
+  refuses a `SigningKey` whose public key is a weak Ed25519 key
+  (`ed25519::is_weak_public_key`: a point of small order, or a `y` that is
+  not reduced), with `SigningKeyFailed`. Anyone can make a signature that
+  verifies for such a key (for the identity point, R = the base point and
+  S = 1 verify for every message), and `rippled` 3.5.0 refuses it once
+  `fixCleanup3_5_0` is enabled (`temBAD_SIGNATURE`). 0.9.0 refused it when
+  verifying, and a key derived from a seed is never weak, but a `SigningKey`
+  of one's own (a remote signer, a hardware key) that reported one was
+  signed for by the synchronous functions.
+
+### Security
+- **The lockfiles move `serde_json` to 1.0.157 for three advisories
+  published 2026-12-06,
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html),
+  and `serde` to 1.0.230 (1.0.229 is yanked).** The SDK is not affected
+  by itself: two of them need `serde_json`'s `raw_value` feature, which
+  nothing in the SDK enables, and the third needs a map with `bool` keys,
+  which the SDK does not have. An application where another crate enables
+  `raw_value` parses server responses with the vulnerable code, though, so
+  update it there too: `cargo update -p serde_json`. SECURITY.md has the
+  details. `cargo install halcyon-xrpl-cli --locked` builds with the fixed
+  versions.
+
+### Changed
+- **Each crate requires 0.9.1 of the others** (it was 0.9.0), so a 0.9.1
+  crate is never paired with a 0.9.0 one: the `Batch` fix is in
+  `halcyon-xrpl-client`, the weak-key refusal in `halcyon-xrpl-core`, and
+  the SDK and the CLI get both.
 
 ## [v0.9.0] (2026-12-05)
 
@@ -1530,7 +1598,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...HEAD
+[v0.9.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3
 [v0.8.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.1...v0.8.2

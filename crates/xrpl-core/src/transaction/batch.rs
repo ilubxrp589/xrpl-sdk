@@ -350,7 +350,7 @@ pub fn batch_signing_data(batch: &Value) -> Result<Vec<u8>, CoreError> {
 ///
 /// The errors of [`batch_signing_data`], and the key's own
 /// ([`CoreError::SigningKeyFailed`] for a public key the XRP Ledger does not
-/// take).
+/// take, or a weak Ed25519 key).
 pub fn sign_batch<K: SigningKey + ?Sized>(
     batch: &Value,
     key: &K,
