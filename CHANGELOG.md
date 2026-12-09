@@ -7,6 +7,53 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
+Nothing changes in what the crates do or what their docs show: the doc
+examples and the docs now also build with the smaller feature sets, and CI
+checks that they do.
+
+### Fixed
+- **Every doc example compiles with every feature set.** Fourteen examples
+  use a transport that exists only with a feature (`XrplHttpClient`, the
+  faucet and `BlockingClient` need `http`; `XrplWsClient` needs `ws`)
+  without saying so, so `cargo test` with `--no-default-features`,
+  `--features http` alone or `--features ws` alone failed to compile them
+  (`unresolved import xrpl_client::XrplHttpClient`), although every unit and
+  integration test passed. In `halcyon-xrpl-client`: the crate docs' three
+  (Clio requests, the order book, WebSocket subscriptions),
+  `DEFAULT_MAX_FEE_DROPS`, `Transport::max_fee_drops` and the `Client`
+  trait's (which needs both). In `halcyon-xrpl-sdk`: the crate docs' seven
+  (the quick start, Batch, lending, querying, simulate, streaming, the
+  blocking client) and `sign_and_submit`'s. Each now names its feature on a
+  hidden line (`# #[cfg(feature = "http")]`), so it is compiled and run
+  exactly as before when the feature is on, and compiles to nothing when it
+  is off. With the default features, all 1,094 doc tests pass as before; with
+  each smaller feature set, the client's tests (303, 389 and 343) and the
+  SDK's (57, 58 and 57) now all pass, where 1 to 8 failed in each.
+- **The docs build warning-free with every feature set.**
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p halcyon-xrpl-core --no-default-features`
+  stopped at 43 links that the crate docs and the `transaction`, `types` and
+  `utils` module docs make to what only a `std` build has (`codec`, `hashes`,
+  `LedgerObject`, `transaction::models`, `utils::xrp_to_drops`, …); the
+  client's and the SDK's docs without `http` or `ws` stopped the same way,
+  at 2 to 9 links to the transports left out. A build without those
+  features now allows that one lint (`rustdoc::broken_intra_doc_links`), and
+  the names show as plain text there, as they should: the items do not
+  exist in that build. Nothing goes unchecked: every link is still checked
+  with all features on (CI's Docs job, also built as docs.rs builds it), and
+  that build has every item a smaller one has. The docs on docs.rs are
+  unchanged.
+
+### Docs and project
+- **CI tests and documents every feature set**, so neither of the above can
+  come back. **Feature tests** runs the client's and the SDK's unit,
+  integration and doc tests with no transport, `http` only and `ws` only (the
+  feature sets the Features job already lints). **Docs (feature sets)**
+  builds core's docs without `std`, and the client's and the SDK's with
+  those three feature sets, with `-D warnings`. Both run beside the other
+  jobs.
+- CONTRIBUTING.md says how a doc example names the feature it needs (a
+  hidden `#[cfg(feature = …)]` line), and how to run the two checks locally.
+
 ## [v0.9.1] (2026-12-09)
 
 Two fixes for 0.9.0, and `serde_json` 1.0.157 in the lockfiles. On a

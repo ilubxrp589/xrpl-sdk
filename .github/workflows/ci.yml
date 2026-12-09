@@ -128,6 +128,26 @@ jobs:
             done
           done
 
+  # The same feature sets, tested: unit, integration and doc tests. A doc
+  # example that needs a transport starts with a hidden
+  # `# #[cfg(feature = "http")]` (or "ws"), so it compiles to nothing
+  # without it; one that forgets fails here. The Test job runs the default
+  # features only.
+  feature-tests:
+    name: Feature tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          for crate in halcyon-xrpl-client halcyon-xrpl-sdk; do
+            for features in "" "--features http" "--features ws"; do
+              echo "== $crate --no-default-features $features"
+              cargo test --locked -p $crate --no-default-features $features
+            done
+          done
+
   # The codec's definitions are the recorded rippled answer the transaction
   # models and ledger entry types are generated from (no network).
   definitions:
@@ -168,6 +188,28 @@ jobs:
       - run: cargo +nightly doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
+
+  # The docs of the smaller feature sets build warning-free too, as a project
+  # that turns features off documents its dependencies: core without `std`,
+  # and the client and the SDK with no transport, `http` only and `ws` only.
+  docs-features:
+    name: Docs (feature sets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          echo "== halcyon-xrpl-core --no-default-features"
+          cargo doc --locked --no-deps -p halcyon-xrpl-core --no-default-features
+          for crate in halcyon-xrpl-client halcyon-xrpl-sdk; do
+            for features in "" "--features http" "--features ws"; do
+              echo "== $crate --no-default-features $features"
+              cargo doc --locked --no-deps -p $crate --no-default-features $features
+            done
+          done
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   live-tests:
     name: Live Testnet Tests

@@ -78,6 +78,7 @@ pub(crate) fn with_api_version(mut params: Value) -> Value {
 /// heavily loaded, or the server is lying.
 ///
 /// ```
+/// # #[cfg(feature = "http")] {
 /// use xrpl_client::client::DEFAULT_MAX_FEE_DROPS;
 /// use xrpl_client::{Transport, XrplHttpClient};
 ///
@@ -85,6 +86,7 @@ pub(crate) fn with_api_version(mut params: Value) -> Value {
 /// assert_eq!(client.max_fee_drops(), DEFAULT_MAX_FEE_DROPS);
 /// assert_eq!(DEFAULT_MAX_FEE_DROPS, 2_000_000); // 2 XRP
 /// assert_eq!(client.with_max_fee_drops(10_000).max_fee_drops(), 10_000);
+/// # }
 /// # Ok::<(), xrpl_client::ClientError>(())
 /// ```
 pub const DEFAULT_MAX_FEE_DROPS: u64 = 2_000_000;
@@ -575,12 +577,14 @@ pub trait Transport: MaybeSend + MaybeSync {
     /// another (`with_max_fee_drops`).
     ///
     /// ```
+    /// # #[cfg(feature = "http")] {
     /// use xrpl_client::{Transport, XrplHttpClient};
     ///
     /// let client = XrplHttpClient::builder("https://s.altnet.rippletest.net:51234")
     ///     .max_fee_drops(50_000)
     ///     .build()?;
     /// assert_eq!(client.max_fee_drops(), 50_000);
+    /// # }
     /// # Ok::<(), xrpl_client::ClientError>(())
     /// ```
     fn max_fee_drops(&self) -> u64 {
@@ -627,6 +631,7 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
 /// `wasm32` they wait with JavaScript's `setTimeout`.
 ///
 /// ```no_run
+/// # #[cfg(all(feature = "http", feature = "ws"))] {
 /// use xrpl_client::types::LedgerIndex;
 /// use xrpl_client::{Client, ClientError, XrplHttpClient, XrplWsClient};
 ///
@@ -642,6 +647,7 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
 /// println!("{:?}", drops(&http, "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").await?);
 /// println!("{:?}", drops(&ws, "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").await?);
 /// # Ok(())
+/// # }
 /// # }
 /// ```
 pub trait Client: Transport {
