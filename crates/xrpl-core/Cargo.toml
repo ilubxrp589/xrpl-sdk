@@ -59,9 +59,9 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "z
 shake = { version = "0.1", default-features = false, optional = true }
 # UOV (the `pq` feature): OV-Ip with a compressed public key, the safe-Rust,
 # no_std port of pqov fac2ec1 that xrpld's UOV keys are checked against.
-xrpl-uov = { package = "halcyon-xrpl-uov", path = "../xrpl-uov", version = "0.8.3", optional = true }
+xrpl-uov = { package = "halcyon-xrpl-uov", path = "../xrpl-uov", version = "0.9.1", optional = true }
 # Falcon-512 (the `falcon` feature): the C code xrpld compiles, behind a safe API.
-xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../xrpl-falcon", version = "0.8.3", optional = true }
+xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../xrpl-falcon", version = "0.9.1", optional = true }
 
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }

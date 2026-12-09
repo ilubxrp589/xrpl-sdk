@@ -240,6 +240,10 @@ may break the API, and says so under "Changed (breaking)").
 - `halcyon-xrpl-core`'s `pq` feature takes UOV's AES-128-CTR (`aes`, `ctr`)
   through `halcyon-xrpl-uov` instead of directly; nothing else changes for a
   user of the feature.
+- **`halcyon-xrpl-uov` and `halcyon-xrpl-falcon` are 0.9.1** (they were
+  0.8.3), the version of the crates they ship with, now that 0.9.1 is merged
+  into this branch (2026-12-09, below); `halcyon-xrpl-core` requires them as
+  0.9.1 for its `pq` and `falcon` features. Neither crate's code changed.
 - `Tx` and `LedgerObject` read the post-quantum types typed (above): code
   that matched `Tx::Other` / `LedgerObject::Other` for them must match the
   new variants (both enums are `#[non_exhaustive]`).

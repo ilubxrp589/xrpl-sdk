@@ -1,6 +1,6 @@
 [package]
 name = "halcyon-xrpl-uov"
-version = "0.8.3"
+version = "0.9.1"
 edition = "2021"
 rust-version = "1.88"
 description = "UOV (OV-Ip, compressed public key) as the XRP Ledger's xrpld uses it: a safe-Rust, no_std port of pqov fac2ec1, checked byte for byte against pqov's known answers and reference C"
