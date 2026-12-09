@@ -38,6 +38,21 @@ may break the API, and says so under "Changed (breaking)").
   of one's own (a remote signer, a hardware key) that reported one was
   signed for by the synchronous functions.
 
+### Security
+- **The lockfiles move `serde_json` to 1.0.157 for three advisories
+  published 2026-12-06,
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html),
+  and `serde` to 1.0.230 (1.0.229 is yanked).** The SDK is not affected
+  by itself: two of them need `serde_json`'s `raw_value` feature, which
+  nothing in the SDK enables, and the third needs a map with `bool` keys,
+  which the SDK does not have. An application where another crate enables
+  `raw_value` parses server responses with the vulnerable code, though, so
+  update it there too: `cargo update -p serde_json`. SECURITY.md has the
+  details. `cargo install halcyon-xrpl-cli --locked` builds with the fixed
+  versions.
+
 ## [v0.9.0] (2026-12-05)
 
 `rippled` 3.5.0. The codec, the typed transactions and the typed ledger
