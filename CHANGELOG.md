@@ -11,6 +11,29 @@ Nothing changes in what the crates do or what their docs show: the doc
 examples and the docs now also build with the smaller feature sets, and CI
 checks that they do.
 
+### Changed
+- **`halcyon-xrpl-core` hashes with `sha2` 0.11, `hmac` 0.13 and `ripemd`
+  0.2** (from 0.10, 0.12 and 0.1), the current RustCrypto releases, all
+  three on `digest` 0.11, which `k256` 0.14 and `ed25519-dalek` 3 already
+  use: the crate no longer builds two versions of SHA-2, HMAC and `digest`
+  side by side. Nothing changes for anyone using the SDK. These crates are
+  internal (no type of theirs is part of the API), every hash comes out
+  byte for byte the same, and Rust 1.88, which the crates already require,
+  is still enough (`sha2` 0.11.3 needs exactly that). They compute every
+  hash the SDK makes: address and seed checksums (double SHA-256), account
+  IDs (RIPEMD-160 of SHA-256), keys from a seed (SHA-512Half), BIP-39 seeds
+  (PBKDF2-HMAC-SHA512), BIP-32 keys (HMAC-SHA512), and transaction IDs,
+  signing hashes and ledger hashes (SHA-512Half). Each has a known-answer
+  test, and all pass unchanged: `rippled`'s `wallet_propose` keys and
+  addresses for 23 seeds of both key types, `rippled`'s signed transactions
+  (signed again byte for byte, and verified), xrpl.js's ripple-keypairs
+  fixtures, the BIP-39 (Trezor) and BIP-32 reference vectors, the IDs of
+  186 real transactions, the hashes of mainnet ledger 107852951 and
+  XRPLF's codec fixtures. The lockfiles take `sha2` 0.11.3, the current
+  release (0.11.2 is yanked), for `k256` and `ed25519-dalek` too.
+  `hmac` 0.13 moved `new_from_slice` to its `KeyInit` trait, the one code
+  change.
+
 ### Fixed
 - **`ConfidentialOutstandingAmount` is read and written in base 10, as
   rippled does.** rippled 3.5.0 flags five UInt64 fields `kSmdBaseTen`
