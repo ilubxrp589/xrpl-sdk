@@ -188,6 +188,40 @@ may break the API, and says so under "Changed (breaking)").
     `multisign`, `encode`, `batch-signers`, `channel-claim`,
     `validator-token`, `manifest-revoke`) of `pq/dilithium`, which take the
     `uov` and `falcon` key types too.
+- **Typed post-quantum models, and the client helpers proven against a
+  real `xrpld` (2026-12-09).** See `docs/post-quantum/sdk-quality-2026-12-09.md`.
+  - `transaction::models::PQKeySet`, `PublicKeySet` (`xrplf/uov`'s name for
+    it) and `SetManifest`, with the manifest it carries as
+    `SignedManifest`: typed, with `new`, `with_…`, `publish` / `delete` /
+    `publish_key` (`pq`), `publication_fee_drops`, `SetManifest::envelope`
+    (the one canonical envelope of a manifest, as `xrpld` builds it) and
+    `canonical_fee_drops`; `Tx` has a variant for each, so `Tx::from_value`
+    of such a transaction is typed, no longer `Tx::Other`. `validate()`
+    checks `xrpld`'s preflight rules that need no ledger, under the active
+    numbering (a key form of the type the network publishes and a proof of
+    its length; the envelope's canonical shape, `Sequence` 0 on AlphaNet).
+    `POST_QUANTUM_NAMES` lists them.
+  - `types::ledger_object::PQPublicKey`, `PublishedKey` and `Manifest`
+    (every layout: develop, AlphaNet, `xrplf/uov`), with `key_bytes`,
+    `key_form`, `key_id` and `to_entry` (`pq`) and `manifest_bytes`;
+    `LedgerObject` has a variant for each, so `ledger_entry`,
+    `account_objects` and `ledger_data` answers read them typed.
+  - `codec::definitions::PqResult`: the post-quantum results by meaning,
+    with each numbering's name and code (`terNO_PQ_KEY` is −80 under the
+    develop numbers, −1 on AlphaNet, `terNO_PUBLISHED_KEY` on `xrplf/uov`).
+  - `transaction::sponsor`: a sponsor that signs through its signer list:
+    `sponsor_multisigning_data`, `sign_for_sponsor` (and `_async`),
+    `add_sponsor_signers`; the SDK's `Wallet::sign_as_sponsor` and
+    `Wallet::sign_for_sponsor`.
+  - The SDK's `wallet::collect_signers_with_keys` (`pq`): collect
+    multi-signers that sign by account reference (a UOV wallet always does),
+    checking each with the key a `PqKeyLookup` gives.
+  - `xrpl-client`: `PqPublicKeyRequest::for_entry_id`, `for_address` and
+    `for_reference`, and `ManifestEntryRequest::for_entry_id` and
+    `for_node_public_key`: every form of `ledger_entry` each branch takes.
+  - `crates/xrpl-sdk/tests/pq_xrpld.rs`: the client and SDK helpers end to
+    end against a standalone `xrpld` when `XRPL_PQ_XRPLD` names one
+    (skipped otherwise), recording every submission with `XRPL_PQ_RECORD`.
 
 ### Changed
 - The `async` signing functions (`sign_transaction_async`,
@@ -206,6 +240,37 @@ may break the API, and says so under "Changed (breaking)").
 - `halcyon-xrpl-core`'s `pq` feature takes UOV's AES-128-CTR (`aes`, `ctr`)
   through `halcyon-xrpl-uov` instead of directly; nothing else changes for a
   user of the feature.
+- `Tx` and `LedgerObject` read the post-quantum types typed (above): code
+  that matched `Tx::Other` / `LedgerObject::Other` for them must match the
+  new variants (both enums are `#[non_exhaustive]`).
+- `autofill` fills a `SetManifest` in to its canonical form: the fee at
+  the voted base fee, not scaled by load; the master account's `Sequence`
+  (0 without an account, and always 0 on AlphaNet); empty `SigningPubKey`
+  and `TxnSignature`; and no `LastLedgerSequence`. It used to add a
+  `LastLedgerSequence` and an open-ledger fee, which `xrpld` refuses
+  (`temMALFORMED`, `telMANIFEST_FEE_MISMATCH`).
+- `submit_and_wait` takes a `SetManifest`, which carries no
+  `LastLedgerSequence`: it waits `LAST_LEDGER_OFFSET` ledgers and then says
+  the outcome is unknown (`OutcomeUnknown`), never expired.
+- `hashes::hash_signed_tx` (and `hash_signed_tx_blob`) hash a `SetManifest`,
+  whose envelope no key signs, as they hash a pseudo-transaction.
+- `wallet::collect_signers` refuses a signer by account reference, whose key
+  it cannot check, naming `collect_signers_with_keys` (it failed with an
+  invalid key length before).
+
+### Fixed
+- `ledger::verify_ledger_response` reads API version 1's binary `ledger`
+  answer (the metadata in `meta`, as hex), and says, when a transaction has
+  no binary metadata, that the ledger was not asked for with `binary`. It
+  read version 2's `meta_blob` only.
+- `cargo doc` without `std` (`--no-default-features`, with or without `pq`)
+  is clean: links from the always-built docs to `std`-only items no longer
+  fail it.
+- `manifest::manifest_key_name` names a UOV key form by its `F2`
+  reference without the `pq` feature too (it only hashes), so
+  `set_manifest_account`, `SetManifest::envelope` and its checks give a UOV
+  master's account in every build. Without `pq` it returned the key form,
+  and the account of that.
 
 ## [v0.8.3] (2026-11-24)
 

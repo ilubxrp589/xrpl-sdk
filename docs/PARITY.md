@@ -320,7 +320,10 @@ refused without the sequence).
 ## 4. Typed ledger entries and responses
 
 - **Ledger entries.** All 31 entry types have typed models generated from the
-  definitions. The 20 mainnet entries sampled from ledger #107827070 (the
+  definitions, and the three of XRPLF's post-quantum branches
+  (`PQPublicKey`, `PublishedKey`, `Manifest` in every layout) hand-written
+  models, read from a real `xrpld`'s `ledger_entry` answers in the
+  end-to-end tests (`docs/post-quantum/sdk-quality-2026-12-09.md`). The 20 mainnet entries sampled from ledger #107827070 (the
   fewest-field and most-field sample of each of 15 types) parse into their
   typed variant and serialize back to exactly `rippled`'s JSON.
 - **Responses.** Every typed response is checked against a response recorded
