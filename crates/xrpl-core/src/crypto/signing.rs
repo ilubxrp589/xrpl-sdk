@@ -863,8 +863,11 @@ pub const MAX_MULTISIGNERS: usize = 32;
 /// see [`sign_for_multisigning`]); the errors of
 /// [`encode_for_signing`](crate::codec::encode_for_signing) when it does not
 /// encode; and the key's own errors ([`CoreError::SigningKeyFailed`] for a
-/// public key the XRP Ledger does not take, or a secp256k1 signature that is
-/// not DER).
+/// public key the XRP Ledger does not take, a weak Ed25519 key (a point of
+/// small order, or a `y` that is not reduced: anyone can sign for it, and
+/// `rippled` 3.5.0 refuses it under `fixCleanup3_5_0`; see
+/// [`ed25519::is_weak_public_key`](super::ed25519::is_weak_public_key)), or a
+/// secp256k1 signature that is not DER).
 #[cfg(feature = "std")]
 pub fn sign_transaction<K: SigningKey + ?Sized>(
     tx_json: &serde_json::Value,

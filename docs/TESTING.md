@@ -143,15 +143,21 @@ account).
 | `multisigning_takes_every_key_type` | `autofill_for_multisigning`, `sign_for_multisigning` with every key type, `collect_signers_with_keys`, through `submit_and_wait` and `submit_multisigned` |
 | `manifests_go_on_the_ledger_and_read_back` | `autofill` of a typed `SetManifest` gives `SetManifest::envelope`, `submit_and_wait` applies it, `submit {manifest}` builds the same bytes, `manifest_entry` by every form, typed `Manifest` entries, the profile's `tefPAST_MANIFEST_SEQ`, and a fee off by one refused at ingress |
 | `witness_separation_omits_signatures_and_the_sdk_reads_it` | under `WitnessSeparation`: `verified_ledger`, `verify_ledger_response` of an API version 1 binary answer, and `signatures_omitted` |
-| `a_batch_with_a_multisigned_batch_signer_is_applied` | a `Batch` whose other account approves through its signer list (`sign_batch_for`, `multisigned_batch_signer`, `add_batch_signers`), one per key type the server takes for the members (by key and by reference); the `BatchSigner` has no `SigningPubKey`. The old form (`SigningPubKey: ""` beside the `Signers`) is `temBAD_SIGNATURE` under `fixCleanup3_5_0` and applied without it (needs `BatchV1_1`) |
+| `a_batch_with_a_multisigned_batch_signer_is_applied` | a `Batch` whose other account approves through its signer list (`sign_batch_for`, `multisigned_batch_signer`, `add_batch_signers`), one per key type the server takes for the members (by key and by reference); the `BatchSigner` has no `SigningPubKey`, and `autofill` gave the inner transactions the network's `NetworkID` above 1024. The old form (`SigningPubKey: ""` beside the `Signers`) is `temBAD_SIGNATURE` under `fixCleanup3_5_0` and applied without it (needs `BatchV1_1`) |
+| `a_batch_s_inner_transactions_carry_the_network_id` | `autofill` gives a `Batch`'s inner transactions the network's `NetworkID` above 1024 and none at 1024 or below, and the batch is applied; with the inner `NetworkID` taken out or another network's (above 1024), or present (1024 or below), `xrpld` refuses it, `temINVALID_INNER_BATCH` (needs `BatchV1_1`) |
+| `a_weak_ed25519_signing_key_is_refused` | the SDK refuses to sign or multi-sign with a weak Ed25519 key and `verify_transaction` refuses one; built by hand (a signature anyone can make for the identity point), a payment from the identity key's account, from its unreduced encoding's, and one multi-signed by a signer-list member with the identity key are `temBAD_SIGNATURE` under `fixCleanup3_5_0` and applied without it |
+| `a_loan_s_multisigned_counterparty_signature_is_applied` | a vault, a loan broker, and a `LoanSet` whose `CounterpartySignature` the broker's owner gives through its signer list (`sign_for_counterparty`, `add_counterparty_signers`; `autofill` prices its signers); the old form of the `CounterpartySignature` as for a `BatchSigner` (needs `LendingProtocol`, `SingleAssetVault`, `MPTokensV1`) |
 | `a_multisigned_sponsor_signature_is_applied` | `sign_for_sponsor` and `add_sponsor_signers`; the old form of the `SponsorSignature` as for a `BatchSigner` (needs the `Sponsor` amendment) |
 
 `XRPL_PQ_RECORD=<file>` appends every submission (its intent, the expected
 and the actual outcome, read back with `tx`) and every `ledger_entry` answer
 to a JSON record, which the post-quantum lab's transaction log reads.
 `docs/post-quantum/sdk-quality-2026-12-09.md` has the runs and their
-results, and `docs/post-quantum/sdk-090-merge-2026-12-09.md` the runs with
-`fixCleanup3_5_0` after the 0.9.0 merge.
+results, `docs/post-quantum/sdk-090-merge-2026-12-09.md` the runs with
+`fixCleanup3_5_0` after the 0.9.0 merge, and
+`docs/post-quantum/sdk-batch-networkid-2026-12-09.md` the inner-`NetworkID`,
+weak-key and `LoanSet` runs (networks 1025, 1024 and 24100; a vault and a
+loan broker with the lending amendments).
 
 ## Fuzzing
 

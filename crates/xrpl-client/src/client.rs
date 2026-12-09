@@ -173,6 +173,24 @@ async fn fill_batch<C: Client + ?Sized>(
         .and_then(Value::as_u64)
         .and_then(|s| u32::try_from(s).ok())
         .ok_or_else(|| bad("no Sequence that fits 32 bits"))?;
+    // `xrpld` preflights every inner transaction as a transaction of its own
+    // (`Batch.cpp:454-463` at `xrplf/quantum` @`ab285170bf`), so `preflight0`'s
+    // network rule applies to each (`Transactor.cpp:77-99`): on a network
+    // whose ID is above 1024 an inner transaction without that `NetworkID` is
+    // `telREQUIRES_NETWORK_ID` and one with another is `telWRONG_NETWORK`, on
+    // one of 1024 or less any `NetworkID` is
+    // `telNETWORK_ID_MAKES_TX_NON_CANONICAL`, and the batch is refused
+    // (`temINVALID_INNER_BATCH`). The outer transaction is filled already, so
+    // an inner one without a `NetworkID` gets the outer one's when that is
+    // above 1024, and none otherwise.
+    let network_id = tx
+        .get("NetworkID")
+        .filter(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .is_some_and(|id| id > 1024)
+        })
+        .cloned();
     let raw = tx
         .get_mut("RawTransactions")
         .and_then(Value::as_array_mut)
@@ -189,6 +207,11 @@ async fn fill_batch<C: Client + ?Sized>(
             .get_mut("RawTransaction")
             .ok_or_else(|| bad("expected {\"RawTransaction\": …}"))?;
         *inner = xrpl_core::transaction::batch::inner_transaction(inner)?;
+        if let (Some(id), Some(obj)) = (&network_id, inner.as_object_mut()) {
+            if obj.get("NetworkID").is_none_or(Value::is_null) {
+                obj.insert("NetworkID".into(), id.clone());
+            }
+        }
         let account = inner
             .get("Account")
             .and_then(Value::as_str)
@@ -1829,7 +1852,8 @@ pub trait Client: Transport {
     /// - `NetworkID`: on a network whose ID is above 1024, which requires it.
     ///
     /// A `Batch` also gets its inner transactions filled in (see
-    /// `autofill_batch`). For a multi-signed transaction use
+    /// `autofill_batch`), each of them with the network's `NetworkID` above
+    /// 1024 as well, and none at 1024 or below. For a multi-signed transaction use
     /// [`Client::autofill_for_multisigning`], whose fee counts the signers.
     ///
     /// A key-publishing `PQKeySet` (or `PublicKeySet`) is priced by the
@@ -2083,15 +2107,26 @@ pub trait Client: Transport {
 
     /// The inner-transaction part of [`Client::autofill`] for a `Batch`: mark
     /// each inner transaction (`tfInnerBatchTxn`, `Fee` "0", empty
-    /// `SigningPubKey`), number the ones without a `Sequence` or
-    /// `TicketSequence` (the outer account's continue after the outer
-    /// `Sequence`; other accounts' from their next sequence), and when the fee
+    /// `SigningPubKey`), give the ones without a `NetworkID` the outer
+    /// transaction's when it is above 1024, number the ones without a
+    /// `Sequence` or `TicketSequence` (the outer account's continue after the
+    /// outer `Sequence`; other accounts' from their next sequence), and when the fee
     /// was missing, charge the batch for all of it as `rippled` prices a
     /// batch (two base fees, the outer transaction's own signers, each inner
     /// transaction's own cost, and one per account that must sign the
     /// batch), refused above the fee cap. (A BatchSigner that signs through
     /// its signer list needs one base fee per signer: set the `Fee` yourself
     /// for those.)
+    ///
+    /// `xrpld` checks each inner transaction as a transaction of its own, so
+    /// on a network whose ID is above 1024 each must carry that `NetworkID`,
+    /// and on one of 1024 or less none may (`preflight0`, `Transactor.cpp:77-99`
+    /// at `xrplf/quantum` @`ab285170bf` and `xrplf/alphanet-uov-falcon`
+    /// @`8b755aec22`, run for each inner transaction by `Batch.cpp:454-463` and
+    /// `:400-409`); a batch that breaks the rule is refused,
+    /// `temINVALID_INNER_BATCH`. So the outer `NetworkID` must be set before
+    /// this is called ([`Client::autofill`] sets it), and an inner
+    /// transaction's own `NetworkID` is kept as it is.
     ///
     /// ```
     /// # async fn run() -> Result<(), xrpl_client::ClientError> {
@@ -3972,6 +4007,91 @@ mod tests {
             (json!(0), json!(21338))
         );
         assert_eq!(count(&mock, "account_info"), 0);
+    }
+
+    /// A Batch's inner transactions get the network's ID wherever the outer
+    /// one does (above 1024: xrpld preflights each inner transaction, and
+    /// refuses one without it), and none at 1024 or below; an inner
+    /// transaction's own `NetworkID` is kept.
+    #[tokio::test]
+    async fn autofill_gives_a_batch_s_inner_transactions_the_network_id() {
+        let (ra, rc) = (
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
+        );
+        let pay = |seq: u32| json!({"RawTransaction": {"TransactionType": "Payment", "Account": ra, "Destination": rc, "Amount": "1", "Sequence": seq}});
+        let batch = || {
+            let mut own = pay(8);
+            own["RawTransaction"]["NetworkID"] = json!(7);
+            // (Not named `null`: inside json! that is the JSON literal.)
+            let mut nulled = pay(7);
+            nulled["RawTransaction"]["NetworkID"] = Value::Null;
+            json!({"TransactionType": "Batch", "Account": ra, "Flags": 0x0001_0000, "Sequence": 5,
+                "LastLedgerSequence": 9, "Fee": "40", "RawTransactions": [pay(6), nulled, own]})
+        };
+        let inner_ids = |tx: &Value| -> Vec<Value> {
+            tx["RawTransactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| {
+                    w["RawTransaction"]
+                        .get("NetworkID")
+                        .cloned()
+                        .unwrap_or(json!("absent"))
+                })
+                .collect()
+        };
+        // (network, the outer NetworkID and each inner one's after autofill)
+        for (network, filled) in [
+            (1025, Some(json!(1025))),
+            (21338, Some(json!(21338))),
+            (1024, None),
+            (1, None),
+            (0, None),
+        ] {
+            let mock =
+                Mock::default().reply("server_info", json!({"info": {"network_id": network}}));
+            let mut tx = batch();
+            mock.autofill(&mut tx).await.unwrap();
+            let absent = json!("absent");
+            assert_eq!(
+                tx.get("NetworkID").unwrap_or(&absent),
+                filled.as_ref().unwrap_or(&absent),
+                "{network}"
+            );
+            // Missing and null are filled above 1024 and left as they were
+            // otherwise; the third one's own (wrong) NetworkID is kept: autofill
+            // fills what is missing, it does not correct.
+            let expected = match &filled {
+                Some(id) => vec![id.clone(), id.clone(), json!(7)],
+                None => vec![absent.clone(), Value::Null, json!(7)],
+            };
+            assert_eq!(inner_ids(&tx), expected, "{network}");
+        }
+        // The outer NetworkID already set: no server_info, and the inner
+        // transactions follow it when it is above 1024 (a string too), with
+        // autofill and with autofill_batch alone.
+        for (outer, filled) in [
+            (json!(24100), Some(json!(24100))),
+            (json!("24100"), Some(json!("24100"))),
+            (json!(1024), None),
+        ] {
+            let expected = match &filled {
+                Some(id) => vec![id.clone(), id.clone(), json!(7)],
+                None => vec![json!("absent"), Value::Null, json!(7)],
+            };
+            let mock = Mock::default();
+            let mut tx = batch();
+            tx["NetworkID"] = outer.clone();
+            mock.autofill(&mut tx).await.unwrap();
+            assert_eq!(inner_ids(&tx), expected, "{outer}");
+            let mut tx = batch();
+            tx["NetworkID"] = outer.clone();
+            mock.autofill_batch(&mut tx, ra, None, 0).await.unwrap();
+            assert_eq!(inner_ids(&tx), expected, "{outer}");
+            assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+        }
     }
 
     /// A Testnet X-address in a transaction for a mainnet server is refused.

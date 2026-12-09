@@ -28,8 +28,8 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use xrpl_sdk::models::{
-    AccountSet, BatchFlags, Payment, SetManifest, SignedManifest, SignerEntry, SignerListSet, Tx,
-    TxModel,
+    AccountSet, BatchFlags, LoanBrokerSet, LoanSet, Payment, SetManifest, SignedManifest,
+    SignerEntry, SignerListSet, Tx, TxModel, VaultCreate, VaultDeposit,
 };
 use xrpl_sdk::requests::{
     LedgerEntryRequest, ManifestEntryRequest, PqPublicKeyRequest, Request, SubmitRequest,
@@ -49,8 +49,8 @@ use xrpl_sdk::xrpl_core::ledger::{
 use xrpl_sdk::xrpl_core::manifest;
 use xrpl_sdk::xrpl_core::transaction::{pq_key_set, sponsor};
 use xrpl_sdk::{
-    batch, Amount, Client, ClientError, Definitions, KeyType, LedgerIndex, LedgerObject, Transport,
-    TransportFuture, TxResult, Wallet, XrplHttpClient,
+    batch, loan, Amount, Asset, Client, ClientError, CoreError, Definitions, KeyType, LedgerIndex,
+    LedgerObject, Transport, TransportFuture, TxResult, Wallet, XrplHttpClient,
 };
 
 /// The standalone genesis account's seed (a public test vector).
@@ -1283,8 +1283,10 @@ type Members = Vec<(Box<dyn SigningKey>, String)>;
 /// `approver` pays half of it back, `approver` approving through its signer
 /// list: each member signs with `batch::sign_batch_for`, and
 /// `multisigned_batch_signer` and `add_batch_signers` put the signatures in.
-/// Filled by `autofill` (sequences, last ledger, network) with the fee
-/// `batch_fee` gives for one signature per member. Not yet signed by `outer`.
+/// Filled by `autofill` (sequences, last ledger, and the network's
+/// `NetworkID` on the outer and the inner transactions above 1024) with the
+/// fee `batch_fee` gives for one signature per member. Not yet signed by
+/// `outer`.
 async fn multisigned_batch(
     env: &Env,
     outer: &Keypair,
@@ -1293,12 +1295,8 @@ async fn multisigned_batch(
     drops: u64,
 ) -> Value {
     let inner = |account: &str, destination: &str, amount: u64| {
-        let mut tx = json!({"TransactionType": "Payment", "Account": account,
-            "Destination": destination, "Amount": amount.to_string()});
-        if env.network_id > 1024 {
-            tx["NetworkID"] = json!(env.network_id);
-        }
-        json!({ "RawTransaction": tx })
+        json!({"RawTransaction": {"TransactionType": "Payment", "Account": account,
+            "Destination": destination, "Amount": amount.to_string()}})
     };
     let outer_address = outer.classic_address();
     let mut tx = json!({"TransactionType": "Batch", "Account": outer_address,
@@ -1307,6 +1305,11 @@ async fn multisigned_batch(
         "RawTransactions": [inner(&outer_address, approver, drops),
             inner(approver, &outer_address, drops / 2)]});
     env.autofill(&mut tx).await.unwrap();
+    // autofill gives the inner transactions the network's ID where the outer
+    // one gets it (xrpld preflights each of them), and none otherwise.
+    let expected = network_id_expected(env);
+    assert_eq!(network_id_of(&tx), expected);
+    assert_eq!(inner_network_ids(&tx), vec![expected.clone(), expected]);
     let signatures = members
         .iter()
         .map(|(key, address)| {
@@ -1515,6 +1518,611 @@ async fn a_batch_with_a_multisigned_batch_signer_is_applied() {
             "old_form_ledger": result.ledger_index})
     };
     env.check("the old BatchSigner form (empty SigningPubKey)", outcome);
+    env.finish().await;
+}
+
+/// A transaction's `NetworkID`, or `"absent"`.
+fn network_id_of(tx: &Value) -> Value {
+    tx.get("NetworkID").cloned().unwrap_or(json!("absent"))
+}
+
+/// Each inner transaction's `NetworkID`, or `"absent"`.
+fn inner_network_ids(tx: &Value) -> Vec<Value> {
+    tx["RawTransactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| network_id_of(&w["RawTransaction"]))
+        .collect()
+}
+
+/// The `NetworkID` every transaction on the server's network must carry:
+/// its ID above 1024, none at 1024 or below (`preflight0`,
+/// `Transactor.cpp:77-99` at `ab285170bf` and `8b755aec22`).
+fn network_id_expected(env: &Env) -> Value {
+    if env.network_id > 1024 {
+        json!(env.network_id)
+    } else {
+        json!("absent")
+    }
+}
+
+/// A `Batch` (all or nothing) in which `outer` pays `other` `drops` and
+/// `other` pays half of it back, filled by `autofill` (sequences, fee, last
+/// ledger, `NetworkID`). Not yet signed.
+async fn network_batch(env: &Env, outer: &Keypair, other: &Keypair, drops: u64) -> Value {
+    let (a, b) = (outer.classic_address(), other.classic_address());
+    let inner = |from: &str, to: &str, amount: u64| {
+        json!({"RawTransaction": {"TransactionType": "Payment", "Account": from,
+            "Destination": to, "Amount": amount.to_string()}})
+    };
+    let mut tx = json!({"TransactionType": "Batch", "Account": a,
+        "Flags": u32::from(BatchFlags::ALL_OR_NOTHING),
+        "RawTransactions": [inner(&a, &b, drops), inner(&b, &a, drops / 2)]});
+    env.autofill(&mut tx).await.unwrap();
+    tx
+}
+
+/// `tx` with `other`'s `BatchSigner` (`batch::sign_batch`) and `outer`'s
+/// signature.
+fn sign_network_batch(env: &Env, tx: &Value, outer: &Keypair, other: &Keypair) -> Value {
+    let mut tx = tx.clone();
+    let signer = env.defs.scope(|| batch::sign_batch(&tx, other)).unwrap();
+    batch::add_batch_signers(&mut tx, vec![signer]).unwrap();
+    env.defs.scope(|| sign_transaction(&tx, outer)).unwrap()
+}
+
+/// `autofill` gives a `Batch`'s inner transactions the network's `NetworkID`
+/// where the outer one needs it (a network whose ID is above 1024) and none
+/// where it must have none, because `xrpld` checks each inner transaction
+/// as a transaction of its own: `Batch::preflight` runs `preflight` on each
+/// (`Batch.cpp:454-463` at `ab285170bf`, `:400-409` at `8b755aec22`), whose
+/// `preflight0` applies the network rule (`Transactor.cpp:77-99` in both),
+/// and any refusal there refuses the batch with `temINVALID_INNER_BATCH`.
+/// Above 1024: the batch autofill filled is applied; the same kind of batch
+/// with the inner transactions' `NetworkID` taken out
+/// (`telREQUIRES_NETWORK_ID` inside), or set to another network's
+/// (`telWRONG_NETWORK` inside), is refused. At 1024 or below: the batch
+/// autofill filled (no `NetworkID` anywhere) is applied; one whose inner
+/// transactions carry the network's own ID
+/// (`telNETWORK_ID_MAKES_TX_NON_CANONICAL` inside) is refused. Skipped
+/// without `BatchV1_1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_s_inner_transactions_carry_the_network_id() {
+    let Some(mut env) = Env::new("batch_network_id").await else {
+        return;
+    };
+    if !env.enabled("BatchV1_1").await {
+        eprintln!("batch_network_id: skipped (BatchV1_1 is not enabled)");
+        env.finish().await;
+        return;
+    }
+    let id = env.network_id;
+    let needs = id > 1024;
+    let outer = keys(0xA0, KeyType::Secp256k1);
+    let other = keys(0xA1, KeyType::Secp256k1);
+    env.fund(
+        &outer.classic_address(),
+        "the Batch's outer account (secp256k1)",
+    )
+    .await;
+    env.fund(
+        &other.classic_address(),
+        "the other account of the Batch, which approves it with a BatchSigner (secp256k1)",
+    )
+    .await;
+
+    let filled = network_batch(&env, &outer, &other, 2_000_000).await;
+    let expected = network_id_expected(&env);
+    assert_eq!(network_id_of(&filled), expected);
+    assert_eq!(
+        inner_network_ids(&filled),
+        vec![expected.clone(), expected.clone()]
+    );
+    let signed = sign_network_batch(&env, &filled, &outer, &other);
+    let what = if needs {
+        format!("NetworkID {id} on the outer and on both inner transactions")
+    } else {
+        format!("no NetworkID on the outer or the inner transactions (network {id})")
+    };
+    env.note(
+        "autofill",
+        &format!(
+            "Batch (all or nothing): the two accounts pay each other, filled by autofill: {what}"
+        ),
+        "our SDK autofill, batch::sign_batch (the other account), sign_transaction (the outer \
+         account, secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    let mut outcomes = vec![json!({"case": "autofill", "outer": network_id_of(&filled),
+        "inner": inner_network_ids(&filled), "fee": signed["Fee"],
+        "result": "tesSUCCESS", "ledger": result.ledger_index})];
+
+    // The forms xrpld refuses, each a batch autofill filled with the inner
+    // NetworkID changed by hand before it is signed.
+    let mut refused: Vec<(&str, String, Value)> = Vec::new();
+    if needs {
+        let mut missing = network_batch(&env, &outer, &other, 3_000_000).await;
+        for w in missing["RawTransactions"].as_array_mut().unwrap() {
+            w["RawTransaction"]
+                .as_object_mut()
+                .unwrap()
+                .remove("NetworkID");
+        }
+        refused.push((
+            "inner-missing",
+            format!(
+                "the same kind of Batch with the NetworkID taken out of both inner transactions \
+                 (the outer keeps {id}): each inner transaction is preflighted, \
+                 telREQUIRES_NETWORK_ID"
+            ),
+            missing,
+        ));
+        let mut wrong = network_batch(&env, &outer, &other, 3_000_000).await;
+        for w in wrong["RawTransactions"].as_array_mut().unwrap() {
+            w["RawTransaction"]["NetworkID"] = json!(id + 1);
+        }
+        refused.push((
+            "inner-wrong",
+            format!(
+                "the same kind of Batch with both inner transactions' NetworkID {} (another \
+                 network's; the outer keeps {id}): each inner transaction is preflighted, \
+                 telWRONG_NETWORK",
+                id + 1
+            ),
+            wrong,
+        ));
+    } else {
+        let mut present = network_batch(&env, &outer, &other, 3_000_000).await;
+        for w in present["RawTransactions"].as_array_mut().unwrap() {
+            w["RawTransaction"]["NetworkID"] = json!(id);
+        }
+        refused.push((
+            "inner-present",
+            format!(
+                "the same kind of Batch with both inner transactions carrying NetworkID {id}, \
+                 this network's own, which a network of 1024 or less refuses on any \
+                 transaction (the outer has none): each inner transaction is preflighted, \
+                 telNETWORK_ID_MAKES_TX_NON_CANONICAL"
+            ),
+            present,
+        ));
+    }
+    for (step, intent, tx) in refused {
+        let signed = sign_network_batch(&env, &tx, &outer, &other);
+        env.note(
+            step,
+            &intent,
+            "our SDK autofill, batch::sign_batch, sign_transaction; the inner NetworkID changed \
+             by hand before the signatures",
+            "temINVALID_INNER_BATCH",
+            NOT_IN_LEDGER,
+        );
+        let answer = env.submit_raw(&env.blob(&signed)).await;
+        assert_eq!(
+            answer["engine_result"], "temINVALID_INNER_BATCH",
+            "{answer}"
+        );
+        outcomes.push(json!({"case": step, "outer": network_id_of(&tx),
+            "inner": inner_network_ids(&tx), "result": answer["engine_result"]}));
+    }
+    env.check(
+        "Batch inner transactions and NetworkID",
+        json!({"network_id": id, "outcomes": outcomes}),
+    );
+    env.finish().await;
+}
+
+/// A signing key that reports a weak Ed25519 public key and answers every
+/// request with [`forged_signature`]: what anyone could do, since no secret
+/// key is needed. The SDK never derives such a key from a seed.
+struct WeakEd25519([u8; 33]);
+
+impl SigningKey for WeakEd25519 {
+    fn public_key(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn sign_signing_data(&self, _: &[u8]) -> Result<Vec<u8>, CoreError> {
+        Ok(forged_signature())
+    }
+}
+
+/// R = the base point's encoding, S = 1: for a public key A of small order
+/// (the identity here) S·B − h·A = B whatever h is, so this verifies for
+/// every message under `rippled`'s Ed25519 verification (`ed25519_sign_open`
+/// of ed25519-donna), which checks no key for small order.
+fn forged_signature() -> Vec<u8> {
+    let mut signature = vec![0x58];
+    signature.extend([0x66; 31]);
+    signature.push(1);
+    signature.extend([0; 31]);
+    signature
+}
+
+/// The identity point (y = 1), one of the ten encodings
+/// `kEd25519SmallOrderPoints` lists, and y = p + 1, the same point with a
+/// `y` that is not reduced.
+fn weak_ed25519_keys() -> [(&'static str, [u8; 33], &'static str); 2] {
+    let mut identity = [0u8; 33];
+    identity[0] = 0xED;
+    identity[1] = 1;
+    let mut unreduced = [0xFF; 33];
+    unreduced[0] = 0xED;
+    unreduced[1] = 0xEE;
+    unreduced[32] = 0x7F;
+    [
+        (
+            "identity",
+            identity,
+            "the identity point (y = 1, ED01 00…00), one of rippled's ten small-order encodings",
+        ),
+        (
+            "unreduced",
+            unreduced,
+            "y = p + 1 (EDEE FF…FF 7F): the identity point again, its y not reduced",
+        ),
+    ]
+}
+
+fn address_of(public_key: &[u8]) -> String {
+    xrpl_sdk::xrpl_core::address::encode_account_id(
+        &xrpl_sdk::xrpl_core::crypto::signing::public_key_to_account_id(public_key),
+    )
+}
+
+/// Weak Ed25519 signing keys under `fixCleanup3_5_0` (`rippled` 3.5.0): the
+/// SDK refuses to sign with one (a `SigningKey` that reports one is
+/// refused, `SigningKeyFailed`; a key derived from a seed is never weak) and
+/// its `verify_transaction` refuses a transaction signed with one (0.9.0).
+/// So each is built by hand, with [`forged_signature`], which verifies for
+/// these keys without any secret: a payment from the account whose master
+/// key is the identity point, one from the account of its unreduced
+/// encoding, and a payment from an account whose signer list's one member
+/// is the identity account, multi-signed by it. With the amendment `xrpld`
+/// refuses each, `temBAD_SIGNATURE` (`preflightCheckSigningKeys`,
+/// `Transactor.cpp:149-153` and `:168-172` at `ab285170bf`); without it, it
+/// applies each: anyone can spend from such an account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_weak_ed25519_signing_key_is_refused() {
+    let Some(mut env) = Env::new("weak_ed25519").await else {
+        return;
+    };
+    let fix = env.enabled("fixCleanup3_5_0").await;
+    let genesis = env.genesis.classic_address().to_string();
+    let expect = |note: &Env, step: &str, intent: &str, signed_by: &str| {
+        if fix {
+            note.note(step, intent, signed_by, "temBAD_SIGNATURE", NOT_IN_LEDGER);
+        } else {
+            note.note(step, intent, signed_by, "tesSUCCESS", "tesSUCCESS");
+        }
+    };
+    let weak_refused = |r: Result<String, CoreError>| match r {
+        Err(CoreError::SigningKeyFailed(e)) if e.to_string().contains("weak Ed25519") => {
+            e.to_string()
+        }
+        other => panic!("the SDK signed with a weak key: {other:?}"),
+    };
+    let mut outcomes = Vec::new();
+    for (step, key, what) in weak_ed25519_keys() {
+        let address = address_of(&key);
+        env.fund(
+            &address,
+            &format!("the account whose master key is a weak Ed25519 key: {what}"),
+        )
+        .await;
+        let mut pay = Payment::new(address.as_str(), genesis.as_str(), Amount::Xrp(1_000_000))
+            .to_json()
+            .unwrap();
+        env.autofill(&mut pay).await.unwrap();
+        // The SDK does not sign with it.
+        let refusal = weak_refused(
+            env.defs
+                .scope(|| sign_transaction(&pay, &WeakEd25519(key)))
+                .map(|t| t.to_string()),
+        );
+        // So it is built by hand; the SDK's own check refuses it too.
+        let mut forged = pay.clone();
+        forged["SigningPubKey"] = json!(hex::encode_upper(key));
+        forged["TxnSignature"] = json!(hex::encode_upper(forged_signature()));
+        assert!(!env
+            .defs
+            .scope(|| verify_transaction(&forged))
+            .unwrap_or(false));
+        expect(
+            &env,
+            step,
+            &format!(
+                "Payment of 1 XRP signed with a weak Ed25519 master key, {what}; the signature \
+                 is R = the base point, S = 1, which verifies for it without a secret key"
+            ),
+            "by hand: the SDK refuses to sign with a weak key (SigningKeyFailed), so the key and \
+             the signature were put in by hand; the SDK's autofill and encoding",
+        );
+        let outcome = if fix {
+            let answer = env.submit_raw(&env.blob(&forged)).await;
+            assert_eq!(answer["engine_result"], "temBAD_SIGNATURE", "{answer}");
+            answer["engine_result"].clone()
+        } else {
+            let result = env.submit_and_wait(&env.blob(&forged)).await.unwrap();
+            assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+            json!("tesSUCCESS")
+        };
+        outcomes.push(
+            json!({"case": step, "key": hex::encode_upper(key), "account": address,
+            "sdk_signs": refusal, "sdk_verifies": false, "xrpld": outcome}),
+        );
+    }
+
+    // A member of a signer list whose key is weak.
+    let (_, identity, _) = weak_ed25519_keys()[0];
+    let member = address_of(&identity);
+    let holder = keys(0xB0, KeyType::Secp256k1);
+    env.fund(
+        &holder.classic_address(),
+        "an account whose signer list's one member is the identity-key account (secp256k1)",
+    )
+    .await;
+    let list = SignerListSet::new(holder.classic_address(), 1)
+        .with_signer_entries(vec![SignerEntry::new(member.as_str(), 1)])
+        .to_json()
+        .unwrap();
+    env.note(
+        "signer-list",
+        "SignerListSet: one member, the account whose master key is the identity point, quorum 1",
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&list, &holder).await.unwrap();
+    let mut pay = Payment::new(
+        holder.classic_address(),
+        genesis.as_str(),
+        Amount::Xrp(1_000_000),
+    )
+    .to_json()
+    .unwrap();
+    env.autofill_multisigned(&mut pay, 1).await.unwrap();
+    let refusal = weak_refused(
+        env.defs
+            .scope(|| sign_for_multisigning(&pay, &member, &WeakEd25519(identity)))
+            .map(|s| format!("{s:?}")),
+    );
+    pay["Signers"] = json!([{"Signer": {"Account": member,
+        "SigningPubKey": hex::encode_upper(identity),
+        "TxnSignature": hex::encode_upper(forged_signature())}}]);
+    assert!(!env.defs.scope(|| verify_transaction(&pay)).unwrap_or(false));
+    expect(
+        &env,
+        "multisigned",
+        "Payment of 1 XRP multi-signed by the one member of its signer list, whose key is the \
+         identity point (weak); the signature R = the base point, S = 1",
+        "by hand: the SDK refuses to multi-sign with a weak key (SigningKeyFailed); the SDK's \
+         autofill_for_multisigning and encoding",
+    );
+    let outcome = if fix {
+        let answer = env.submit_raw(&env.blob(&pay)).await;
+        assert_eq!(answer["engine_result"], "temBAD_SIGNATURE", "{answer}");
+        answer["engine_result"].clone()
+    } else {
+        let result = env.submit_and_wait(&env.blob(&pay)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        json!("tesSUCCESS")
+    };
+    outcomes.push(
+        json!({"case": "multisigned", "member": member, "sdk_signs": refusal,
+        "sdk_verifies": false, "xrpld": outcome}),
+    );
+    env.check(
+        "weak Ed25519 signing keys",
+        json!({"fixCleanup3_5_0": fix, "outcomes": outcomes}),
+    );
+    env.finish().await;
+}
+
+/// A `LoanSet` from `borrower` for 10 XRP from `broker`, filled by
+/// `autofill` (its fee counts the counterparty's signers), its
+/// `CounterpartySignature` multi-signed by `members` of the broker owner's
+/// signer list (`loan::sign_for_counterparty`, `add_counterparty_signers`:
+/// no `SigningPubKey` of its own). Not yet signed by `borrower`.
+async fn counterparty_signed_loan(
+    env: &Env,
+    borrower: &Keypair,
+    broker: xrpl_sdk::Hash256,
+    members: &[&Keypair],
+    rules: loan::SigningRules,
+) -> Value {
+    let mut request = LoanSet::new(borrower.classic_address(), broker, "10000000");
+    request.interest_rate = Some(10_000);
+    request.payment_total = Some(2);
+    request.payment_interval = Some(60);
+    let mut tx = request.to_json().unwrap();
+    env.autofill(&mut tx).await.unwrap();
+    // One base fee for the borrower, one per counterparty signer.
+    let signers = u64::try_from(members.len()).unwrap();
+    assert_eq!(tx["Fee"], (env.base_fee * (1 + signers)).to_string());
+    tx["SigningPubKey"] = json!(hex::encode_upper(borrower.public_key()));
+    let signatures = members
+        .iter()
+        .map(|m| {
+            env.defs
+                .scope(|| loan::sign_for_counterparty(&tx, &m.classic_address(), *m, rules))
+                .unwrap()
+        })
+        .collect();
+    loan::add_counterparty_signers(&mut tx, signatures).unwrap();
+    assert!(tx["CounterpartySignature"].get("SigningPubKey").is_none());
+    assert!(env
+        .defs
+        .scope(|| loan::verify_counterparty_signature(&tx, rules))
+        .unwrap());
+    tx
+}
+
+/// A `LoanSet` whose `CounterpartySignature` the loan broker's owner gives
+/// through its signer list (a secp256k1 and an ML-DSA-44 member): as the
+/// SDK writes it (no `SigningPubKey` in the `CounterpartySignature`) it is
+/// applied; in the old form, `SigningPubKey: ""` beside its `Signers`, it is
+/// refused with `temBAD_SIGNATURE` where `fixCleanup3_5_0` is enabled
+/// (`LoanSet::preflight` checks it with `preflightCheckSigningKeys`,
+/// `LoanSet.cpp:102-106` at `ab285170bf`; `Transactor.cpp:135-140`), and
+/// then the same `LoanSet` as the SDK writes it is applied; where the
+/// amendment is not enabled the old form is applied. The vault (XRP, open
+/// ended), its deposit and the loan broker come first. Skipped without
+/// `LendingProtocol`, `SingleAssetVault` and `MPTokensV1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loan_s_multisigned_counterparty_signature_is_applied() {
+    let Some(mut env) = Env::new("loan_counterparty").await else {
+        return;
+    };
+    for amendment in ["LendingProtocol", "SingleAssetVault", "MPTokensV1"] {
+        if !env.enabled(amendment).await {
+            eprintln!("loan_counterparty: skipped ({amendment} is not enabled)");
+            env.finish().await;
+            return;
+        }
+    }
+    let fix = env.enabled("fixCleanup3_5_0").await;
+    let rules = env.node.counterparty_signing_rules().await.unwrap();
+    let owner = keys(0xC0, KeyType::Secp256k1);
+    let borrower = keys(0xC1, KeyType::Ed25519);
+    let member_a = keys(0xC2, KeyType::Secp256k1);
+    let member_b = keys(0xC3, KeyType::Dilithium);
+    env.fund(
+        &owner.classic_address(),
+        "the owner of the vault and the loan broker (secp256k1)",
+    )
+    .await;
+    env.fund(&borrower.classic_address(), "the borrower (Ed25519)")
+        .await;
+    let list = SignerListSet::new(owner.classic_address(), 2)
+        .with_signer_entries(vec![
+            SignerEntry::new(member_a.classic_address(), 1),
+            SignerEntry::new(member_b.classic_address(), 1),
+        ])
+        .to_json()
+        .unwrap();
+    env.note(
+        "signer-list",
+        "SignerListSet for the broker's owner: a secp256k1 and an ML-DSA-44 member, quorum 2",
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&list, &owner).await.unwrap();
+
+    // The vault, its XRP, and the broker that lends from it.
+    let sequence = |env: &Env| -> u32 {
+        u32::try_from(env.last_submitted()["Sequence"].as_u64().unwrap()).unwrap()
+    };
+    let vault = VaultCreate::new(owner.classic_address(), Asset::Xrp)
+        .to_json()
+        .unwrap();
+    env.note(
+        "vault",
+        "VaultCreate: an XRP vault (open ended) for the loan broker",
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&vault, &owner).await.unwrap();
+    let vault_id = keylet::vault(&owner.classic_address(), sequence(&env)).unwrap();
+    let deposit = VaultDeposit::new(owner.classic_address(), vault_id, Amount::Xrp(50_000_000))
+        .to_json()
+        .unwrap();
+    env.note(
+        "deposit",
+        "VaultDeposit: 50 XRP into the vault",
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&deposit, &owner).await.unwrap();
+    let broker = LoanBrokerSet::new(owner.classic_address(), vault_id)
+        .to_json()
+        .unwrap();
+    env.note(
+        "broker",
+        "LoanBrokerSet: the loan broker that lends from the vault",
+        "our SDK sign_and_submit (secp256k1)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    env.sign_and_submit(&broker, &owner).await.unwrap();
+    let broker_id = keylet::loan_broker(&owner.classic_address(), sequence(&env)).unwrap();
+
+    // The LoanSet as the SDK writes it.
+    let members = [&member_a, &member_b];
+    let tx = counterparty_signed_loan(&env, &borrower, broker_id, &members, rules).await;
+    let signed = env.defs.scope(|| sign_transaction(&tx, &borrower)).unwrap();
+    env.note(
+        "loan",
+        "LoanSet for 10 XRP: the broker owner's CounterpartySignature multi-signed by its two \
+         members (secp256k1 + ML-DSA-44), with no SigningPubKey of its own",
+        "our SDK loan::sign_for_counterparty per member, add_counterparty_signers; the borrower \
+         sign_transaction (Ed25519)",
+        "tesSUCCESS",
+        "tesSUCCESS",
+    );
+    let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+    assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+    let mut outcome = json!({"rules": format!("{rules:?}"), "fixCleanup3_5_0": fix,
+        "vault": vault_id.to_string(), "broker": broker_id.to_string(), "fee": signed["Fee"],
+        "sdk_form": "tesSUCCESS", "sdk_form_ledger": result.ledger_index});
+
+    // The old form: an empty SigningPubKey beside the Signers.
+    let new_form = counterparty_signed_loan(&env, &borrower, broker_id, &members, rules).await;
+    let mut old_form = new_form.clone();
+    old_form["CounterpartySignature"]["SigningPubKey"] = json!("");
+    let old_signed = env
+        .defs
+        .scope(|| sign_transaction(&old_form, &borrower))
+        .unwrap();
+    let intent = "the same kind of LoanSet in the old form: its multi-signed \
+                  CounterpartySignature (secp256k1 + ML-DSA-44) carries SigningPubKey \"\" \
+                  beside its Signers";
+    let signed_by = "our SDK (the members' and the borrower's signatures); the empty \
+                     SigningPubKey put into the CounterpartySignature by hand";
+    if fix {
+        env.note(
+            "old-form",
+            intent,
+            signed_by,
+            "temBAD_SIGNATURE",
+            NOT_IN_LEDGER,
+        );
+        let answer = env.submit_raw(&env.blob(&old_signed)).await;
+        assert_eq!(answer["engine_result"], "temBAD_SIGNATURE", "{answer}");
+        // The same LoanSet (the same signatures) as the SDK writes it.
+        let signed = env
+            .defs
+            .scope(|| sign_transaction(&new_form, &borrower))
+            .unwrap();
+        env.note(
+            "new-form",
+            "the same LoanSet as the SDK writes it: the CounterpartySignature without \
+             SigningPubKey",
+            "our SDK loan::sign_for_counterparty per member, add_counterparty_signers; the \
+             borrower sign_transaction (Ed25519)",
+            "tesSUCCESS",
+            "tesSUCCESS",
+        );
+        let result = env.submit_and_wait(&env.blob(&signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        outcome["old_form"] = answer["engine_result"].clone();
+        outcome["new_form_after"] = json!("tesSUCCESS");
+        outcome["new_form_after_ledger"] = json!(result.ledger_index);
+    } else {
+        env.note("old-form", intent, signed_by, "tesSUCCESS", "tesSUCCESS");
+        let result = env.submit_and_wait(&env.blob(&old_signed)).await.unwrap();
+        assert_eq!(result.transaction_result(), Some("tesSUCCESS"));
+        outcome["old_form"] = json!("tesSUCCESS");
+        outcome["old_form_ledger"] = json!(result.ledger_index);
+    }
+    env.check("LoanSet with a multi-signed CounterpartySignature", outcome);
     env.finish().await;
 }
 

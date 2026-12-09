@@ -40,7 +40,7 @@ fn claim_data(channel_id: &str, amount_drops: u64) -> Result<Vec<u8>, CoreError>
 ///
 /// [`CoreError::InvalidHex`] if `channel_id` is not 32 bytes in hex;
 /// otherwise only the key's own errors ([`CoreError::SigningKeyFailed`] for
-/// a public key the XRP Ledger does not take).
+/// a public key the XRP Ledger does not take, or a weak Ed25519 key).
 pub fn sign_payment_channel_claim<K: SigningKey + ?Sized>(
     channel_id: &str,
     amount_drops: u64,
