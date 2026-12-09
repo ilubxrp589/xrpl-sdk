@@ -575,8 +575,8 @@ pub fn verify_signing_data(
     reason = "no OS random source means no safe key; there is nothing to fall back to"
 )]
 pub(crate) fn fill_random(bytes: &mut [u8]) {
-    use rand::TryRngCore;
-    rand::rngs::OsRng
+    use rand::TryRng;
+    rand::rngs::SysRng
         .try_fill_bytes(bytes)
         .expect("the operating system's random source failed");
 }

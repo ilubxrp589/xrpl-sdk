@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn seed_secp256k1_roundtrip() {
         // Generate random 16 bytes and round-trip through encode/decode
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
         let encoded = encode_seed(&bytes, KeyType::Secp256k1);
@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn seed_ed25519_roundtrip() {
         // Generate random 16 bytes and round-trip through encode/decode
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
         let encoded = encode_seed(&bytes, KeyType::Ed25519);
@@ -858,7 +858,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn seed_detect_key_type() {
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
 

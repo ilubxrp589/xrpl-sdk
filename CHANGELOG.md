@@ -33,6 +33,23 @@ checks that they do.
   release (0.11.2 is yanked), for `k256` and `ed25519-dalek` too.
   `hmac` 0.13 moved `new_from_slice` to its `KeyInit` trait, the one code
   change.
+- **`halcyon-xrpl-core` uses `rand` 0.10** (from 0.9) for the random bytes
+  of a new seed or BIP-39 phrase. They still come straight from the
+  operating system's random source through `getrandom`, never from a
+  user-space generator (`rand` 0.10 renamed `OsRng`, the generator the
+  crate uses, to `SysRng`), and from WebCrypto in the browser, as before.
+  Nothing changes for anyone using the SDK: `rand` is internal (no type of
+  its is part of the API), and every feature keeps its name. One thing gets
+  simpler for a `wasm32` build: the `wasm` feature no longer pulls in
+  `getrandom` 0.3, whose JavaScript backend needed
+  `--cfg getrandom_backend="wasm_js"` in `RUSTFLAGS`. `rand` 0.10 draws on
+  `getrandom` 0.4, which the `wasm` feature already set up for `k256` and
+  which needs no flag. A project that sets the flag for the SDK's sake can
+  drop it (leaving it in is harmless), and this repository's
+  `.cargo/config.toml`, which set it here, is gone. `getrandom_03`, the
+  feature the old optional dependency made, stays (and `wasm` still turns
+  it on), but enables nothing. The lockfiles take `rand` 0.10.5, the
+  current release.
 
 ### Fixed
 - **`ConfidentialOutstandingAmount` is read and written in base 10, as
