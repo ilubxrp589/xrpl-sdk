@@ -17,6 +17,7 @@
 //! | `SetManifest` / `Manifest` entry | 97 / 0x004D | **253 / 0x021A** | 97 / 0x004D |
 //! | `ManifestID` / `Manifest` field | 43 / 40 | **239 / 240** | 43 / 40, plus `MasterKeyForm` 54, `SigningKeyForm` 55 |
 //! | manifest results (tel, tef ×3) | −382, −171…−169 | **−301, −103…−105** | as develop |
+//! | UInt64 fields in base 10 ([`Definitions::uint64_base_ten`]) | rippled 3.5.0's five | the five and **`VoteLockedAmount`** (253) | as develop |
 //!
 //! A [`Definitions`] holds one numbering. Three are bundled:
 //!
@@ -115,20 +116,51 @@ pub struct FieldDef {
 }
 
 /// UInt64 fields rippled's JSON writes in base 10 (`kSmdBaseTen` in
-/// sfields.macro); every other UInt64 is hex. (`server_definitions` does not
-/// say which; this list is the same for every set of definitions.)
+/// sfields.macro); every other UInt64 is hex. `server_definitions` does not
+/// say which, so the lists are kept by hand, and each [`Definitions`] holds
+/// one ([`Definitions::uint64_base_ten`]): this one for the develop and
+/// `xrplf/uov` definitions, and for a server's that are not AlphaNet's.
 ///
-/// The list is kept by hand. At rippled 3.5.0 it is exactly these five
-/// (`sfields.macro:157-165`): `grep kSmdBaseTen
-/// include/xrpl/protocol/detail/sfields.macro` when the definitions move to a
-/// new release.
-pub(crate) const UINT64_BASE_TEN: &[&str] = &[
+/// At rippled 3.5.0 it is exactly these five (`sfields.macro:157-165`):
+/// `grep kSmdBaseTen include/xrpl/protocol/detail/sfields.macro` when the
+/// definitions move to a new release. `xrplf/alphanet-uov-falcon`
+/// @`8b755aec22` flags the same five and no other (`sfields.macro:155-163`).
+const UINT64_BASE_TEN: &[&str] = &[
     "MaximumAmount",
     "OutstandingAmount",
     "MPTAmount",
     "LockedAmount",
     "ConfidentialOutstandingAmount",
 ];
+
+/// AlphaNet's UInt64 fields in base 10: the five of rippled 3.5.0 and
+/// `VoteLockedAmount` (UInt64 253, ConfidentialVoting).
+///
+/// AlphaNet runs the `alphanet` compose `f55c277147`, whose tree is that of
+/// `3d9b1abff8` (`3.5.0-alphanet.3+3d9b1ab`). Its `sfields.macro` flags the
+/// five `kSmdBaseTen` (`:156-164`) and `VoteLockedAmount` (`:501`); its other
+/// UInt64s of its own are hex: `BallotWeight` 254 (`:500`),
+/// `ActiveLiquidity` 252 (`:543`), `PositionLiquidity` 251 (`:544`),
+/// `LiquidityGross` 250 (`:545`), `LiquidityNet` 249 (`:546`), `Shares` 248
+/// (`:549`) and `Strike` 247 (`:729`). Its `xrpld` writes a UInt64 in base 10
+/// by that flag (`STInteger.cpp:212`) and reads one so (`STParsedJSON.cpp:483`).
+const ALPHANET_UINT64_BASE_TEN: &[&str] = &[
+    "MaximumAmount",
+    "OutstandingAmount",
+    "MPTAmount",
+    "LockedAmount",
+    "ConfidentialOutstandingAmount",
+    "VoteLockedAmount",
+];
+
+/// The UInt64 fields in base 10 of a numbering of `profile`: AlphaNet's for
+/// AlphaNet, rippled 3.5.0's for every other.
+fn uint64_base_ten_for(profile: Option<Profile>) -> &'static [&'static str] {
+    match profile {
+        Some(Profile::AlphaNet) => ALPHANET_UINT64_BASE_TEN,
+        _ => UINT64_BASE_TEN,
+    }
+}
 
 /// rippled 3.5.0's `server_definitions` result, as embedded in this crate,
 /// with the post-quantum protocol of XRPLF's `xrplf/quantum` branch at
@@ -583,6 +615,7 @@ struct Tables {
     result_names: HashMap<i32, String>,
     fields: HashMap<String, FieldDef>,
     fields_by_id: HashMap<(u16, u16), FieldDef>,
+    uint64_base_ten: &'static [&'static str],
 }
 
 impl core::fmt::Debug for Definitions {
@@ -693,6 +726,7 @@ impl Tables {
             results,
             fields,
             fields_by_id,
+            uint64_base_ten: uint64_base_ten_for(profile),
         })
     }
 }
@@ -779,6 +813,7 @@ fn bundled(json: &str, name: &str, hash: Option<&str>, network_id: Option<u32>) 
         result_names: HashMap::new(),
         fields: HashMap::new(),
         fields_by_id: HashMap::new(),
+        uint64_base_ten: UINT64_BASE_TEN,
     });
     Definitions(Arc::new(Tables {
         network_id,
@@ -921,8 +956,11 @@ impl Definitions {
     /// was cut or altered is refused.
     ///
     /// The [`profile`](Self::profile) is read from the key-publishing
-    /// transaction the definitions hold; a [`network_id`](Self::network_id)
-    /// can be set with [`for_network`](Self::for_network).
+    /// transaction the definitions hold, and the UInt64 fields in base 10
+    /// ([`uint64_base_ten`](Self::uint64_base_ten)) follow it: AlphaNet's
+    /// for [`Profile::AlphaNet`], rippled 3.5.0's five for any other. A
+    /// [`network_id`](Self::network_id) can be set with
+    /// [`for_network`](Self::for_network).
     ///
     /// ```
     /// use xrpl_core::codec::definitions::{Definitions, Profile, ALPHANET_DEFINITIONS_JSON};
@@ -1001,6 +1039,7 @@ impl Definitions {
             result_names: t.result_names.clone(),
             fields: t.fields.clone(),
             fields_by_id: t.fields_by_id.clone(),
+            uint64_base_ten: t.uint64_base_ten,
         }))
     }
 
@@ -1031,6 +1070,43 @@ impl Definitions {
     #[must_use]
     pub fn profile(&self) -> Option<Profile> {
         self.0.profile
+    }
+
+    /// The UInt64 fields these definitions read and write in base 10, as
+    /// `xrpld`'s JSON does for the fields its `sfields.macro` flags
+    /// `kSmdBaseTen`; every other UInt64 is hex. `server_definitions` does
+    /// not carry the flag, so the list goes with the numbering: rippled
+    /// 3.5.0's five (`sfields.macro:157-165`; `xrplf/alphanet-uov-falcon`
+    /// @`8b755aec22` has the same five, `:155-163`), and on AlphaNet
+    /// ([`Profile::AlphaNet`]) those and `VoteLockedAmount` (UInt64 253;
+    /// `sfields.macro:501` of AlphaNet's build, the `alphanet` compose
+    /// `f55c277147` = `3d9b1ab`).
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_core::codec::definitions::Definitions;
+    ///
+    /// let alphanet = Definitions::alphanet();
+    /// assert!(alphanet.uint64_base_ten().contains(&"VoteLockedAmount"));
+    /// assert_eq!(Definitions::develop().uint64_base_ten().len(), 5);
+    /// // "100" is decimal there: 0x64, in UInt64 253 (30 FD).
+    /// let entry = json!({"VoteLockedAmount": "100"});
+    /// let bytes = alphanet.encode(&entry)?;
+    /// assert_eq!(bytes, [0x30, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0x64]);
+    /// assert_eq!(alphanet.decode(&bytes)?, entry);
+    /// // The develop numbers have no such field.
+    /// assert!(Definitions::develop().encode(&entry).is_err());
+    /// # Ok::<(), xrpl_core::CoreError>(())
+    /// ```
+    #[must_use]
+    pub fn uint64_base_ten(&self) -> &[&str] {
+        self.0.uint64_base_ten
+    }
+
+    /// Whether these definitions read and write the UInt64 `field_name` in
+    /// base 10.
+    pub(crate) fn is_uint64_base_ten(&self, field_name: &str) -> bool {
+        self.0.uint64_base_ten.contains(&field_name)
     }
 
     /// The field named `name`.
@@ -1516,6 +1592,64 @@ mod tests {
             ["A", {"isSerialized": true, "isSigningField": true, "isVLEncoded": false, "nth": 1, "type": "UInt8"}],
             ["B", {"isSerialized": true, "isSigningField": true, "isVLEncoded": false, "nth": 1, "type": "UInt8"}]]});
         assert!(Definitions::from_server_definitions(&defs).is_err());
+    }
+
+    /// `VoteLockedAmount` (UInt64 253) is read and written in base 10 under
+    /// AlphaNet's numbering, as AlphaNet's build flags it `kSmdBaseTen`
+    /// (`sfields.macro:501` of the `alphanet` compose `f55c277147` =
+    /// `3d9b1ab`), and is unknown under the develop one. A server's AlphaNet
+    /// answer gets AlphaNet's list, any other answer rippled 3.5.0's, and
+    /// `for_network` keeps the list.
+    #[test]
+    fn vote_locked_amount_is_base_ten_on_alphanet_only() {
+        let entry = serde_json::json!({"VoteLockedAmount": "100"});
+        let alphanet = Definitions::alphanet();
+        assert_eq!(alphanet.uint64_base_ten(), ALPHANET_UINT64_BASE_TEN);
+        let bytes = alphanet.encode(&entry).unwrap();
+        assert_eq!(bytes, [0x30, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0x64]);
+        assert_eq!(alphanet.decode(&bytes).unwrap(), entry);
+        assert_eq!(
+            alphanet
+                .decode(&[0x30, 0xFD, 0, 0, 0, 0, 0, 0, 1, 0])
+                .unwrap(),
+            serde_json::json!({"VoteLockedAmount": "256"})
+        );
+        // BallotWeight (UInt64 254), AlphaNet's too, is hex.
+        let weight = serde_json::json!({"BallotWeight": "100"});
+        assert_eq!(
+            alphanet.encode(&weight).unwrap(),
+            [0x30, 0xFE, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
+
+        let develop = Definitions::develop();
+        assert_eq!(develop.uint64_base_ten(), UINT64_BASE_TEN);
+        assert!(develop.field("VoteLockedAmount").is_none());
+        assert!(matches!(
+            develop.encode(&entry),
+            Err(CoreError::UnknownField(_))
+        ));
+        assert!(matches!(
+            develop.decode(&bytes),
+            Err(CoreError::UnknownField(_))
+        ));
+        let uov = Definitions::uov_develop();
+        assert!(uov.field("VoteLockedAmount").is_none());
+        assert_eq!(uov.uint64_base_ten(), UINT64_BASE_TEN);
+
+        let answer: Value = serde_json::from_str(ALPHANET_DEFINITIONS_JSON).unwrap();
+        let server = Definitions::from_server_definitions(&answer).unwrap();
+        assert_eq!(server.profile(), Some(Profile::AlphaNet));
+        assert_eq!(server.uint64_base_ten(), ALPHANET_UINT64_BASE_TEN);
+        assert_eq!(server.encode(&entry).unwrap(), bytes);
+        let answer: Value = serde_json::from_str(DEFINITIONS_JSON).unwrap();
+        let server = Definitions::from_server_definitions(&answer).unwrap();
+        assert_eq!(server.profile(), Some(Profile::Quantum));
+        assert_eq!(server.uint64_base_ten(), UINT64_BASE_TEN);
+
+        let bound = alphanet.clone().for_network(ALPHANET_NETWORK_ID);
+        assert_eq!(bound.uint64_base_ten(), ALPHANET_UINT64_BASE_TEN);
+        let bound = develop.clone().for_network(21337);
+        assert_eq!(bound.uint64_base_ten(), UINT64_BASE_TEN);
     }
 
     #[test]

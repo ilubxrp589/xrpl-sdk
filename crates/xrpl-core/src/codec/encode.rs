@@ -288,7 +288,7 @@ fn encode_field_value(
         Some(TypeCode::UInt8) => encode_uint8(defs, value, field_name),
         Some(TypeCode::UInt16) => encode_uint16(value, field_name),
         Some(TypeCode::UInt32) => encode_uint32(defs, value, field_name),
-        Some(TypeCode::UInt64) => encode_uint64(value, field_name),
+        Some(TypeCode::UInt64) => encode_uint64(defs, value, field_name),
         Some(TypeCode::Int32) => encode_int32(value, field_name),
         Some(TypeCode::Hash128) => encode_hash(value, 16),
         Some(TypeCode::Hash160) => encode_hash(value, 20),
@@ -409,9 +409,14 @@ fn encode_int32(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
 
 /// UInt64 as rippled's STParsedJSON takes it: a JSON integer, or a string of
 /// hex digits (any length that fits), base 10 for the `kSmdBaseTen` fields
-/// (`MaximumAmount`, `MPTAmount`, …).
-fn encode_uint64(value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
-    let base_ten = super::definitions::UINT64_BASE_TEN.contains(&field_name);
+/// of `defs` ([`Definitions::uint64_base_ten`]: `MaximumAmount`,
+/// `MPTAmount`, …).
+fn encode_uint64(
+    defs: &Definitions,
+    value: &Value,
+    field_name: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let base_ten = defs.is_uint64_base_ten(field_name);
     let n = match value {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => {
@@ -1121,7 +1126,8 @@ mod tests {
     /// testnet test: OracleSet's AssetPrice as a number, MaximumAmount in base 10).
     #[test]
     fn uint64_takes_what_rippled_takes() {
-        let enc = |v: Value, field: &str| encode_uint64(&v, field).map(hex::encode_upper);
+        let develop = Definitions::develop();
+        let enc = |v: Value, field: &str| encode_uint64(develop, &v, field).map(hex::encode_upper);
         assert_eq!(enc(json!(74), "AssetPrice").unwrap(), "000000000000004A");
         assert_eq!(enc(json!("2E4"), "AssetPrice").unwrap(), "00000000000002E4");
         assert_eq!(
@@ -1151,58 +1157,71 @@ mod tests {
             ("MaximumAmount", "00000000000186A0"),
             ("AssetPrice", "00000000000002E4"),
         ] {
-            let (json, _) =
-                crate::codec::decode::tests_decode_uint64(&hex::decode(hex).unwrap(), field);
+            let (json, _) = crate::codec::decode::tests_decode_uint64(
+                develop,
+                &hex::decode(hex).unwrap(),
+                field,
+            );
             assert_eq!(enc(json, field).unwrap(), hex);
         }
     }
 
     /// Every UInt64 that rippled 3.5.0 flags `kSmdBaseTen` (sfields.macro:157-165) is read and written in
     /// base 10, and every other UInt64 in hex. ConfidentialOutstandingAmount (nth 32) was missing until
-    /// 0.9.2, so "100" was read as 0x100 = 256.
+    /// 0.9.2, so "100" was read as 0x100 = 256. Each bundled set of definitions has its own list: AlphaNet's
+    /// build (the `alphanet` compose `f55c277147` = `3d9b1ab`) also flags VoteLockedAmount (UInt64 253,
+    /// sfields.macro:501), and its other UInt64s of its own (BallotWeight, Strike, …) are hex.
     #[test]
     fn uint64_base_ten_fields_match_rippled_3_5_0() {
-        let base_ten = [
+        let rippled = [
             "MaximumAmount",
             "OutstandingAmount",
             "MPTAmount",
             "LockedAmount",
             "ConfidentialOutstandingAmount",
         ];
-        let defs: Value =
-            serde_json::from_str(crate::codec::definitions::DEFINITIONS_JSON).unwrap();
-        let uint64: Vec<&str> = defs["FIELDS"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|f| f[1]["type"] == "UInt64")
-            .map(|f| f[0].as_str().unwrap())
-            .collect();
-        for field in &uint64 {
-            let (json, _) =
-                crate::codec::decode::tests_decode_uint64(&[0, 0, 0, 0, 0, 0, 1, 0], field);
-            let want = if base_ten.contains(field) {
-                "256"
-            } else {
-                "0000000000000100"
-            };
-            assert_eq!(json, json!(want), "{field}");
-            assert_eq!(
-                hex::encode_upper(encode_uint64(&json, field).unwrap()),
-                "0000000000000100",
-                "{field}"
-            );
-        }
-        for field in base_ten {
-            assert!(
-                uint64.contains(&field),
-                "{field} is a UInt64 in the definitions"
-            );
-            assert_eq!(
-                hex::encode_upper(encode_uint64(&json!("100"), field).unwrap()),
-                "0000000000000064",
-                "{field}"
-            );
+        let alphanet = [rippled.as_slice(), &["VoteLockedAmount"]].concat();
+        for (defs, base_ten, count) in [
+            (Definitions::develop(), rippled.to_vec(), 28),
+            (Definitions::alphanet(), alphanet, 33),
+            (Definitions::uov_develop(), rippled.to_vec(), 28),
+        ] {
+            let name = defs.name();
+            let uint64: Vec<&str> = (0..=u16::MAX)
+                .filter_map(|nth| defs.field_by_id(TypeCode::UInt64 as u16, nth))
+                .map(|f| f.name.as_str())
+                .collect();
+            assert_eq!(uint64.len(), count, "{name}: UInt64 fields");
+            assert_eq!(defs.uint64_base_ten(), base_ten.as_slice(), "{name}");
+            for field in &uint64 {
+                let (json, _) = crate::codec::decode::tests_decode_uint64(
+                    defs,
+                    &[0, 0, 0, 0, 0, 0, 1, 0],
+                    field,
+                );
+                let want = if base_ten.contains(field) {
+                    "256"
+                } else {
+                    "0000000000000100"
+                };
+                assert_eq!(json, json!(want), "{name}: {field}");
+                assert_eq!(
+                    hex::encode_upper(encode_uint64(defs, &json, field).unwrap()),
+                    "0000000000000100",
+                    "{name}: {field}"
+                );
+            }
+            for field in &base_ten {
+                assert!(
+                    uint64.contains(field),
+                    "{name}: {field} is a UInt64 in the definitions"
+                );
+                assert_eq!(
+                    hex::encode_upper(encode_uint64(defs, &json!("100"), field).unwrap()),
+                    "0000000000000064",
+                    "{name}: {field}"
+                );
+            }
         }
     }
 

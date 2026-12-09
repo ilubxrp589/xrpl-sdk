@@ -35,8 +35,6 @@ fn low_16_bits(v: u32) -> u16 {
     v as u16
 }
 
-use super::definitions::UINT64_BASE_TEN;
-
 /// Maximum recursion depth for nested STObject/STArray decoding.
 /// Prevents stack overflow from malicious or malformed deeply-nested input.
 const MAX_DECODE_DEPTH: usize = 16;
@@ -183,7 +181,7 @@ fn decode_field_value(
         Some(TypeCode::UInt8) => decode_uint8(defs, buf, field_name),
         Some(TypeCode::UInt16) => decode_uint16(defs, buf, field_name),
         Some(TypeCode::UInt32) => decode_uint32(defs, buf, field_name),
-        Some(TypeCode::UInt64) => decode_uint64(buf, field_name),
+        Some(TypeCode::UInt64) => decode_uint64(defs, buf, field_name),
         Some(TypeCode::Hash128) => decode_hash(buf, 16),
         Some(TypeCode::Hash160) => decode_hash(buf, 20),
         Some(TypeCode::Hash256) => decode_hash(buf, 32),
@@ -299,17 +297,26 @@ fn decode_int32(buf: &[u8]) -> Result<(Value, usize), CoreError> {
 /// `decode_uint64` for the encoder's round-trip test.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-pub(crate) fn tests_decode_uint64(buf: &[u8], field_name: &str) -> (Value, usize) {
-    decode_uint64(buf, field_name).unwrap()
+pub(crate) fn tests_decode_uint64(
+    defs: &Definitions,
+    buf: &[u8],
+    field_name: &str,
+) -> (Value, usize) {
+    decode_uint64(defs, buf, field_name).unwrap()
 }
 
-fn decode_uint64(buf: &[u8], field_name: &str) -> Result<(Value, usize), CoreError> {
+fn decode_uint64(
+    defs: &Definitions,
+    buf: &[u8],
+    field_name: &str,
+) -> Result<(Value, usize), CoreError> {
     let bytes = buf
         .get(..8)
         .ok_or_else(|| CoreError::CodecError("buffer too short for UInt64".to_string()))?;
     // kSmdBaseTen UInt64 fields render as base-10 strings in rippled JSON
-    // (sfields.macro); every other UInt64 renders as padded hex.
-    if UINT64_BASE_TEN.contains(&field_name) {
+    // (sfields.macro; which ones depends on the numbering, see
+    // `Definitions::uint64_base_ten`); every other UInt64 renders as padded hex.
+    if defs.is_uint64_base_ten(field_name) {
         let arr: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CoreError::CodecError("buffer too short for UInt64".to_string()))?;

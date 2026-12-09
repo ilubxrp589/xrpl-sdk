@@ -277,6 +277,22 @@ may break the API, and says so under "Changed (breaking)").
   against the base-10 list both ways, and the list's doc says how to
   re-check it when the definitions move to a new rippled release. Found
   while moving our validator engine onto this codec.
+- **Under AlphaNet's numbering, `VoteLockedAmount` is read and written in
+  base 10, as AlphaNet's `xrpld` does.** Each `Definitions` now holds its
+  own list of UInt64 fields in base 10 (`Definitions::uint64_base_ten`)
+  instead of one list for all. AlphaNet's build (the `alphanet` compose
+  `f55c277147`, whose tree is `3d9b1abff8`'s) flags `VoteLockedAmount`
+  (UInt64 253, ConfidentialVoting) `kSmdBaseTen` besides rippled 3.5.0's
+  five (`sfields.macro:501`), so under `Definitions::alphanet()` the codec
+  encoded "100" there as 0x100 and decoded the field to hex. AlphaNet's
+  other UInt64s of its own (`BallotWeight`, `Strike`, `Shares`, the
+  liquidity fields) are hex there and stay hex; `xrplf/alphanet-uov-falcon`
+  @`8b755aec22` alone flags just the five (`sfields.macro:155-163`).
+  `from_server_definitions` gives an answer of the AlphaNet profile
+  AlphaNet's list and any other rippled 3.5.0's five; `for_network` keeps
+  the list. The develop and `xrplf/uov` definitions have no such field and
+  are unchanged. The base-10 test now checks every UInt64 of each bundled
+  set both ways.
 - **0.9.1 merged into the post-quantum branch (2026-12-09).** 0.9.1 released
   for 0.9.x the two fixes below that this branch made first (its code here
   is this branch's, which covers the post-quantum keys too), and moved
