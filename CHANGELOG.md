@@ -21,7 +21,11 @@ may break the API, and says so under "Changed (breaking)").
   above 1024 a batch it filled was refused unless the caller set the inner
   ones by hand. `autofill_batch` does the same from the outer `NetworkID`;
   an inner transaction's own `NetworkID` is kept. Nothing changes on a
-  network of 1024 or less.
+  network of 1024 or less. Proven against a standalone `xrpld` (3.5.0's
+  `Batch` and network rules) on 2026-12-09: on network 1025 the batch 0.9.0's
+  `autofill` filled was refused, `temINVALID_INNER_BATCH`, and the same kind
+  of batch filled by this one was applied, both inner payments with it; on
+  network 0 both were applied, with no `NetworkID` anywhere.
 - **Signing refuses a weak Ed25519 key.** Every signing function (single,
   multi, `Batch`, counterparty, payment-channel claim; sync and async)
   refuses a `SigningKey` whose public key is a weak Ed25519 key
