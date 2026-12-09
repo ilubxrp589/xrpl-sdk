@@ -168,11 +168,17 @@ static FIELD_BY_ID: LazyLock<HashMap<(u16, u16), FieldDef>> = LazyLock::new(|| {
 
 /// UInt64 fields rippled's JSON writes in base 10 (`kSmdBaseTen` in
 /// sfields.macro); every other UInt64 is hex.
+///
+/// `server_definitions` doesn't carry this flag, so the list is kept by hand.
+/// At rippled 3.5.0 it is exactly these five (`sfields.macro:157-165`):
+/// `grep kSmdBaseTen include/xrpl/protocol/detail/sfields.macro` when the
+/// definitions move to a new release.
 pub(crate) const UINT64_BASE_TEN: &[&str] = &[
     "MaximumAmount",
     "OutstandingAmount",
     "MPTAmount",
     "LockedAmount",
+    "ConfidentialOutstandingAmount",
 ];
 
 /// rippled 3.5.0's `server_definitions` result, as embedded in this crate.

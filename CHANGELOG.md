@@ -12,6 +12,20 @@ examples and the docs now also build with the smaller feature sets, and CI
 checks that they do.
 
 ### Fixed
+- **`ConfidentialOutstandingAmount` is read and written in base 10, as
+  rippled does.** rippled 3.5.0 flags five UInt64 fields `kSmdBaseTen`
+  (`sfields.macro:157-165`): its JSON writes them as decimal strings and
+  reads them back as decimal. The codec's list had the four MPT amount
+  fields (`MaximumAmount`, `OutstandingAmount`, `MPTAmount`,
+  `LockedAmount`) but not `ConfidentialOutstandingAmount` (nth 32, new in
+  3.5.0 for confidential MPTs), so the codec encoded "100" there as hex
+  0x100 (256, not 100), and decoded the field's bytes to a hex string where
+  rippled's JSON has a decimal one. Only an `MPTokenIssuance` carries this
+  field, and only under the ConfidentialTransfer amendment, which is not
+  enabled on mainnet. A new test checks every UInt64 in the definitions
+  against the base-10 list both ways, and the list's doc says how to
+  re-check it when the definitions move to a new rippled release. Found
+  while moving our validator engine onto this codec.
 - **Every doc example compiles with every feature set.** Fourteen examples
   use a transport that exists only with a feature (`XrplHttpClient`, the
   faucet and `BlockingClient` need `http`; `XrplWsClient` needs `ws`)
