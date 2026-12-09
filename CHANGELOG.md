@@ -270,6 +270,35 @@ may break the API, and says so under "Changed (breaking)").
   refused, and the same for a multi-signed `SponsorSignature`. The develop
   definitions are 3.5.0's with the post-quantum items added. See
   `docs/post-quantum/sdk-090-merge-2026-12-09.md`.
+- **`autofill` gives a `Batch`'s inner transactions the `NetworkID`** on a
+  network whose ID is above 1024 (AlphaNet's 24100, or any other), as it
+  gives the outer one, and none on a network of 1024 or less. `xrpld`
+  preflights each inner transaction as a transaction of its own
+  (`Batch.cpp:454-463` at `xrplf/quantum` @`ab285170bf`, `:400-409` at
+  AlphaNet's `8b755aec22`), and its network rule (`preflight0`,
+  `Transactor.cpp:77-99` in both) refuses a batch whose inner transactions
+  lack the network's ID (`telREQUIRES_NETWORK_ID` inside), carry another
+  network's (`telWRONG_NETWORK`), or carry any on a network of 1024 or less
+  (`telNETWORK_ID_MAKES_TX_NON_CANONICAL`): `temINVALID_INNER_BATCH`.
+  `autofill` set it on the outer one only, so a batch it filled was refused
+  on AlphaNet unless the caller set the inner ones by hand.
+  `autofill_batch` does the same from the outer `NetworkID`; an inner
+  transaction's own `NetworkID` is kept. The same gap is in 0.9.0's
+  `autofill`, for any network above 1024. Proven live, network 1025, 1024
+  and 24100: see `docs/post-quantum/sdk-batch-networkid-2026-12-09.md`.
+- **Signing refuses a weak Ed25519 key.** Every signing function (single,
+  multi, `Batch`, sponsor, counterparty, payment-channel claim, manifest;
+  sync and async) refuses a `SigningKey` whose public key is a weak Ed25519
+  key (`ed25519::is_weak_public_key`: a point of small order, or a `y` that
+  is not reduced), with `SigningKeyFailed`. Anyone can make a signature
+  that verifies for such a key (for the identity point, R = the base point
+  and S = 1 verify for every message), and `rippled` 3.5.0 refuses it once
+  `fixCleanup3_5_0` is enabled (`temBAD_SIGNATURE`). 0.9.0 refused it when
+  verifying, and a key derived from a seed is never weak, but a
+  `SigningKey` of one's own that reported one was signed for by the
+  synchronous functions. The same gap is in 0.9.0. Proven live with the
+  amendment on and off, with a multi-signed `LoanSet`
+  `CounterpartySignature` in the old form beside it: see the same file.
 - `ledger::verify_ledger_response` reads API version 1's binary `ledger`
   answer (the metadata in `meta`, as hex), and says, when a transaction has
   no binary metadata, that the ledger was not asked for with `binary`. It
