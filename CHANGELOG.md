@@ -293,6 +293,16 @@ may break the API, and says so under "Changed (breaking)").
   the list. The develop and `xrplf/uov` definitions have no such field and
   are unchanged. The base-10 test now checks every UInt64 of each bundled
   set both ways.
+- **0.9.2 merged into the post-quantum branch (2026-12-09).** 0.9.2
+  released for 0.9.x the `ConfidentialOutstandingAmount` fix above, which
+  this branch has with a list of base-10 fields per numbering (its code here
+  is this branch's). From 0.9.2 the branch also takes `sha2` 0.11, `hmac`
+  0.13, `ripemd` 0.2 and `rand` 0.10 (for `halcyon-xrpl-uov` and
+  `halcyon-xrpl-falcon` too, which hash with the workspace's `sha2`), core's
+  tests without `std`, and the doc examples and docs for every feature set
+  (see [v0.9.2] below). Two ML-DSA-44 tests draw their random bytes
+  through `rand` 0.10's `Rng` (it was `RngCore`), the one change the merge
+  needed.
 - **0.9.1 merged into the post-quantum branch (2026-12-09).** 0.9.1 released
   for 0.9.x the two fixes below that this branch made first (its code here
   is this branch's, which covers the post-quantum keys too), and moved
@@ -350,6 +360,157 @@ may break the API, and says so under "Changed (breaking)").
   `set_manifest_account`, `SetManifest::envelope` and its checks give a UOV
   master's account in every build. Without `pq` it returned the key form,
   and the account of that.
+
+## [v0.9.2] (2026-12-09)
+
+One fix, for confidential MPTs; everything else in this release changes
+nothing for anyone using the SDK. The codec now reads and writes
+`ConfidentialOutstandingAmount` in base 10, as `rippled` 3.5.0 does: 0.9.1
+encoded a JSON `"100"` there as 256 (hex 0x100), and decoded the field to a
+hex string where `rippled`'s JSON has a decimal one. Only the
+`MPTokenIssuance` ledger entry carries the field (no transaction does), and
+only under the ConfidentialTransfer amendment, which is not enabled on
+mainnet, so this matters only to code that encodes or decodes such an entry
+in binary (`ledger_entry` or `ledger_data` with `binary: true`, say);
+signing never meets the field.
+
+The rest is inside the crates: `halcyon-xrpl-core` hashes with `sha2` 0.11,
+`hmac` 0.13 and `ripemd` 0.2 and takes new seeds' random bytes through
+`rand` 0.10, with every hash, key and address byte for byte the same and
+every seed still from the operating system's random source; its tests now
+build and pass without `std`; every doc example and the docs build with
+every feature set, and CI checks each one; and the lockfile takes `zeroize`
+1.9.2 and `clap` 4.6.10. One thing gets simpler: a `wasm32` build no longer
+needs `--cfg getrandom_backend="wasm_js"` for the SDK. Code that builds
+against 0.9.1 builds against 0.9.2 (checked with cargo-semver-checks), and
+every feature keeps its name. Update with `cargo update`.
+
+### Changed
+- **`halcyon-xrpl-core` hashes with `sha2` 0.11, `hmac` 0.13 and `ripemd`
+  0.2** (from 0.10, 0.12 and 0.1), the current RustCrypto releases, all
+  three on `digest` 0.11, which `k256` 0.14 and `ed25519-dalek` 3 already
+  use: the crate no longer builds two versions of SHA-2, HMAC and `digest`
+  side by side. Nothing changes for anyone using the SDK. These crates are
+  internal (no type of theirs is part of the API), every hash comes out
+  byte for byte the same, and Rust 1.88, which the crates already require,
+  is still enough (`sha2` 0.11.3 needs exactly that). They compute every
+  hash the SDK makes: address and seed checksums (double SHA-256), account
+  IDs (RIPEMD-160 of SHA-256), keys from a seed (SHA-512Half), BIP-39 seeds
+  (PBKDF2-HMAC-SHA512), BIP-32 keys (HMAC-SHA512), and transaction IDs,
+  signing hashes and ledger hashes (SHA-512Half). Each has a known-answer
+  test, and all pass unchanged: `rippled`'s `wallet_propose` keys and
+  addresses for 23 seeds of both key types, `rippled`'s signed transactions
+  (signed again byte for byte, and verified), xrpl.js's ripple-keypairs
+  fixtures, the BIP-39 (Trezor) and BIP-32 reference vectors, the IDs of
+  186 real transactions, the hashes of mainnet ledger 107852951 and
+  XRPLF's codec fixtures. The lockfiles take `sha2` 0.11.3, the current
+  release (0.11.2 is yanked), for `k256` and `ed25519-dalek` too.
+  `hmac` 0.13 moved `new_from_slice` to its `KeyInit` trait, the one code
+  change.
+- **`halcyon-xrpl-core` uses `rand` 0.10** (from 0.9) for the random bytes
+  of a new seed or BIP-39 phrase. They still come straight from the
+  operating system's random source through `getrandom`, never from a
+  user-space generator (`rand` 0.10 renamed `OsRng`, the generator the
+  crate uses, to `SysRng`), and from WebCrypto in the browser, as before.
+  Nothing changes for anyone using the SDK: `rand` is internal (no type of
+  its is part of the API), and every feature keeps its name. One thing gets
+  simpler for a `wasm32` build: the `wasm` feature no longer pulls in
+  `getrandom` 0.3, whose JavaScript backend needed
+  `--cfg getrandom_backend="wasm_js"` in `RUSTFLAGS`. `rand` 0.10 draws on
+  `getrandom` 0.4, which the `wasm` feature already set up for `k256` and
+  which needs no flag. A project that sets the flag for the SDK's sake can
+  drop it (leaving it in is harmless), and this repository's
+  `.cargo/config.toml`, which set it here, is gone. `getrandom_03`, the
+  feature the old optional dependency made, stays (and `wasm` still turns
+  it on), but enables nothing. The lockfiles take `rand` 0.10.5, the
+  current release.
+- **Each crate requires 0.9.2 of the others** (it was 0.9.1), so a 0.9.2
+  crate never pairs with a 0.9.1 one: the base-10 fix and the new hashing
+  and random-number crates are in `halcyon-xrpl-core`, and the client, the
+  SDK and the CLI get them.
+- **The lockfile takes `zeroize` 1.9.2 and `clap` 4.6.10** (from 1.9.1 and
+  4.6.7), patch releases: `zeroize` 1.9.2 wipes slices faster, and `clap`
+  (which only `hxrpl` uses) parses arguments with less overhead.
+  `cargo install halcyon-xrpl-cli --locked` builds with them; a project that
+  depends on the SDK resolves both itself.
+
+### Fixed
+- **`ConfidentialOutstandingAmount` is read and written in base 10, as
+  rippled does.** rippled 3.5.0 flags five UInt64 fields `kSmdBaseTen`
+  (`sfields.macro:157-165`): its JSON writes them as decimal strings and
+  reads them back as decimal. The codec's list had the four MPT amount
+  fields (`MaximumAmount`, `OutstandingAmount`, `MPTAmount`,
+  `LockedAmount`) but not `ConfidentialOutstandingAmount` (nth 32, new in
+  3.5.0 for confidential MPTs), so the codec encoded "100" there as hex
+  0x100 (256, not 100), and decoded the field's bytes to a hex string where
+  rippled's JSON has a decimal one. Only an `MPTokenIssuance` carries this
+  field, and only under the ConfidentialTransfer amendment, which is not
+  enabled on mainnet. A new test checks every UInt64 in the definitions
+  against the base-10 list both ways, and the list's doc says how to
+  re-check it when the definitions move to a new rippled release. Found
+  while moving our validator engine onto this codec.
+- **Every doc example compiles with every feature set.** Fourteen examples
+  use a transport that exists only with a feature (`XrplHttpClient`, the
+  faucet and `BlockingClient` need `http`; `XrplWsClient` needs `ws`)
+  without saying so, so `cargo test` with `--no-default-features`,
+  `--features http` alone or `--features ws` alone failed to compile them
+  (`unresolved import xrpl_client::XrplHttpClient`), although every unit and
+  integration test passed. In `halcyon-xrpl-client`: the crate docs' three
+  (Clio requests, the order book, WebSocket subscriptions),
+  `DEFAULT_MAX_FEE_DROPS`, `Transport::max_fee_drops` and the `Client`
+  trait's (which needs both). In `halcyon-xrpl-sdk`: the crate docs' seven
+  (the quick start, Batch, lending, querying, simulate, streaming, the
+  blocking client) and `sign_and_submit`'s. Each now names its feature on a
+  hidden line (`# #[cfg(feature = "http")]`), so it is compiled and run
+  exactly as before when the feature is on, and compiles to nothing when it
+  is off. With the default features, all 1,094 doc tests pass as before; with
+  each smaller feature set, the client's tests (303, 389 and 343) and the
+  SDK's (57, 58 and 57) now all pass, where 1 to 8 failed in each.
+- **The docs build warning-free with every feature set.**
+  `RUSTDOCFLAGS="-D warnings" cargo doc -p halcyon-xrpl-core --no-default-features`
+  stopped at 43 links that the crate docs and the `transaction`, `types` and
+  `utils` module docs make to what only a `std` build has (`codec`, `hashes`,
+  `LedgerObject`, `transaction::models`, `utils::xrp_to_drops`, …); the
+  client's and the SDK's docs without `http` or `ws` stopped the same way,
+  at 2 to 9 links to the transports left out. A build without those
+  features now allows that one lint (`rustdoc::broken_intra_doc_links`), and
+  the names show as plain text there, as they should: the items do not
+  exist in that build. Nothing goes unchecked: every link is still checked
+  with all features on (CI's Docs job, also built as docs.rs builds it), and
+  that build has every item a smaller one has. The docs on docs.rs are
+  unchanged.
+- **`halcyon-xrpl-core`'s tests build and pass without `std`.**
+  `cargo test -p halcyon-xrpl-core --no-default-features` did not compile
+  (47 errors in the unit tests alone, more in the integration tests), and
+  15 doc examples failed: tests and examples that use what only a `std`
+  build has (`Seed::generate`, `rand`, the codec, signing a JSON
+  transaction, the typed transactions and ledger entries, `std::time`), and
+  tests that call `to_string` without the import a `no_std` build needs.
+  Each test that needs `std` now has `#[cfg(feature = "std")]` (the five
+  integration test files that need it, `#![cfg(feature = "std")]`), each
+  such doc example is wrapped in a hidden `# #[cfg(feature = "std")] {` …
+  `# }`, and the tests that need only `to_string` import `ToString` from
+  `alloc`. Without `std`, 68 unit tests, the 2 key-backup tests and 145 doc
+  examples now run and pass, among them the known-answer tests for keys,
+  addresses and signatures (`rippled`'s `wallet_propose` keys and
+  addresses for 23 seeds, xrpl.js's ripple-keypairs fixtures, the BIP-39
+  and BIP-32 reference vectors). With `std` (the default) every test runs
+  as before: 222 unit, 22 integration and 683 doc tests. Only test code
+  and hidden doc lines change, so nothing changes for anyone using the SDK,
+  and the docs read the same. CI's **Feature tests** job now runs core's
+  tests without `std` too, and CONTRIBUTING.md says how to mark a test or
+  example that needs `std`.
+
+### Docs and project
+- **CI tests and documents every feature set**, so neither of the above can
+  come back. **Feature tests** runs the client's and the SDK's unit,
+  integration and doc tests with no transport, `http` only and `ws` only (the
+  feature sets the Features job already lints). **Docs (feature sets)**
+  builds core's docs without `std`, and the client's and the SDK's with
+  those three feature sets, with `-D warnings`. Both run beside the other
+  jobs.
+- CONTRIBUTING.md says how a doc example names the feature it needs (a
+  hidden `#[cfg(feature = …)]` line), and how to run the two checks locally.
 
 ## [v0.9.1] (2026-12-09)
 
@@ -1632,7 +1793,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.2...HEAD
+[v0.9.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...v0.9.2
 [v0.9.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
 [v0.8.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.2...v0.8.3

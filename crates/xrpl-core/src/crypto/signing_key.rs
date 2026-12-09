@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 /// into the low-S form `rippled` requires.
 ///
 /// ```
+/// # #[cfg(feature = "std")] {
 /// use xrpl_core::crypto::{secp256k1, sha512_half, SigningKey};
 /// use xrpl_core::CoreError;
 ///
@@ -59,7 +60,8 @@ use alloc::vec::Vec;
 /// });
 /// let signed = xrpl_core::crypto::sign_transaction(&tx, &device)?;
 /// assert!(xrpl_core::crypto::verify_transaction(&signed)?);
-/// # Ok::<(), CoreError>(())
+/// # }
+/// # Ok::<(), xrpl_core::CoreError>(())
 /// ```
 pub trait SigningKey {
     /// The public key as the XRP Ledger writes it (`SigningPubKey`): 33
@@ -130,6 +132,7 @@ pub trait SigningKey {
 /// [`CoreError::SigningKeyFailed`], not on the network.
 ///
 /// ```
+/// # #[cfg(feature = "std")] {
 /// use xrpl_core::crypto::{secp256k1, sha512_half, AsyncSigningKey};
 /// use xrpl_core::CoreError;
 ///
@@ -179,6 +182,7 @@ pub trait SigningKey {
 /// #     }
 /// # }
 /// # block_on(run()).unwrap();
+/// # }
 /// ```
 pub trait AsyncSigningKey {
     /// The public key as the XRP Ledger writes it (see

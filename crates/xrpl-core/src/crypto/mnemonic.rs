@@ -23,7 +23,7 @@ use super::wordlists::BIP39_ENGLISH;
 use crate::CoreError;
 use core::fmt;
 use core::str::FromStr;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
@@ -241,11 +241,13 @@ impl Mnemonic {
     /// The entropy the phrase holds (16 to 32 bytes).
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::crypto::mnemonic::Mnemonic;
     ///
     /// let mnemonic = Mnemonic::generate(12)?;
     /// assert_eq!(mnemonic.entropy().len(), 16);
     /// assert_eq!(Mnemonic::from_entropy(mnemonic.entropy())?, mnemonic);
+    /// # }
     /// # Ok::<(), xrpl_core::CoreError>(())
     /// ```
     pub fn entropy(&self) -> &[u8] {
@@ -373,6 +375,8 @@ fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
 
     /// The 24 English vectors of the BIP-39 reference implementation
     /// (trezor/python-mnemonic `vectors.json`, passphrase `TREZOR`): entropy,

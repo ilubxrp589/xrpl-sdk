@@ -2,6 +2,8 @@
 //! transactions), recorded from `rippled` 3.4.1's `ledger` method (API
 //! version 2), both as binary with the transactions expanded and as JSON.
 
+// The codec and the ledger module need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use serde_json::Value;

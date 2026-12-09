@@ -633,6 +633,7 @@ impl Keypair {
     /// rippled verifies it: the same as [`Keypair::sign_message`].
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// use xrpl_core::codec::encode_for_signing;
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
     ///
@@ -643,6 +644,7 @@ impl Keypair {
     /// let data = encode_for_signing(&tx)?;
     /// let signature = keys.sign_signing_data(&data)?;
     /// assert!(verify_signing_data(keys.public_key(), &data, &signature)?);
+    /// # }
     /// # Ok::<(), xrpl_core::CoreError>(())
     /// ```
     ///
@@ -687,6 +689,7 @@ impl fmt::Debug for Keypair {
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
 /// ```
+/// # #[cfg(feature = "std")] {
 /// use xrpl_core::codec::{decode_transaction_binary, encode_for_signing};
 /// use xrpl_core::crypto::verify_signing_data;
 ///
@@ -699,6 +702,7 @@ impl fmt::Debug for Keypair {
 /// let data = encode_for_signing(&tx)?;
 /// assert!(verify_signing_data(&public_key, &data, &signature)?);
 /// assert!(!verify_signing_data(&public_key, b"other data", &signature)?);
+/// # }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
@@ -742,8 +746,8 @@ pub fn verify_signing_data(
     reason = "no OS random source means no safe key; there is nothing to fall back to"
 )]
 pub(crate) fn fill_random(bytes: &mut [u8]) {
-    use rand::TryRngCore;
-    rand::rngs::OsRng
+    use rand::TryRng;
+    rand::rngs::SysRng
         .try_fill_bytes(bytes)
         .expect("the operating system's random source failed");
 }
@@ -1400,6 +1404,7 @@ fn transaction_signatures_valid(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "std")]
     #[test]
     fn seed_roundtrip_secp256k1() {
         let seed = Seed::generate_with_type(KeyType::Secp256k1);
@@ -1410,6 +1415,7 @@ mod tests {
         assert_eq!(decoded.to_base58(), encoded);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn seed_roundtrip_ed25519() {
         let seed = Seed::generate();
@@ -1420,6 +1426,7 @@ mod tests {
         assert_eq!(decoded.to_base58(), encoded);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn address_derivation_secp256k1() {
         let seed = Seed::generate_with_type(KeyType::Secp256k1);
@@ -1433,6 +1440,7 @@ mod tests {
         assert_eq!(keypair2.classic_address(), address);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn address_derivation_ed25519() {
         let seed = Seed::generate();
@@ -1446,6 +1454,7 @@ mod tests {
         assert_eq!(keypair2.classic_address(), address);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn sign_verify_roundtrip_ed25519() {
         let seed = Seed::generate();
@@ -1456,6 +1465,7 @@ mod tests {
         assert!(keypair.verify_message(message, &sig).unwrap());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn sign_verify_roundtrip_secp256k1() {
         let seed = Seed::generate_with_type(KeyType::Secp256k1);
@@ -1543,6 +1553,7 @@ mod tests {
 
     // rippled 3.4.1 signed this Payment with the seeds above (`sign`, offline).
     // Both schemes are deterministic, so the blobs must match byte for byte.
+    #[cfg(feature = "std")]
     fn signed_blob(seed: &str, account: &str) -> String {
         let keypair = Keypair::from_seed(&Seed::from_base58(seed).unwrap()).unwrap();
         let tx = serde_json::json!({
@@ -1558,6 +1569,7 @@ mod tests {
         hex::encode_upper(crate::codec::encode_transaction_json(&signed).unwrap())
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn sign_transaction_matches_rippled_secp256k1() {
         assert_eq!(
@@ -1566,6 +1578,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn sign_transaction_matches_rippled_ed25519() {
         assert_eq!(
@@ -1574,6 +1587,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn sign_transaction_produces_valid_blob() {
         use serde_json::json;
@@ -1648,6 +1662,7 @@ mod tests {
         assert!(secp256k1::verify(&uncompressed, &sha512_half(&m1), &sig).is_err());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_keypair_from_a_secret_key_has_its_public_key() {
         for key_type in [KeyType::Ed25519, KeyType::Secp256k1] {
@@ -1660,6 +1675,7 @@ mod tests {
         assert!(Keypair::from_private_key(KeyType::Ed25519, &[1u8; 31]).is_err());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_multi_signed_transaction_is_not_single_signed() {
         let keypair = Keypair::from_seed(&Seed::from_base58(SECP_SEED).unwrap()).unwrap();

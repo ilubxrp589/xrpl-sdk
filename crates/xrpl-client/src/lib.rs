@@ -47,6 +47,7 @@
 //! ones are fields:
 //!
 //! ```no_run
+//! # #[cfg(feature = "http")] {
 //! use xrpl_client::requests::{LedgerDataRequest, NftsByIssuerRequest};
 //! use xrpl_client::{types::LedgerIndex, Client, XrplHttpClient};
 //!
@@ -59,9 +60,11 @@
 //!     .await?;
 //! println!("{} NFTs; {} AMMs on the first page", nfts.len(), page.state.len());
 //! # Ok(()) }
+//! # }
 //! ```
 //!
 //! ```no_run
+//! # #[cfg(feature = "http")] {
 //! use xrpl_client::{Client, XrplHttpClient};
 //! use xrpl_client::requests::BookOffersRequest;
 //! use xrpl_client::types::LedgerIndex;
@@ -86,6 +89,7 @@
 //!     println!("{:?} for {:?}", offer.taker_gets, offer.taker_pays);
 //! }
 //! # Ok(()) }
+//! # }
 //! ```
 //!
 //! ## Submitting
@@ -118,6 +122,7 @@
 //! ## WebSocket subscriptions
 //!
 //! ```no_run
+//! # #[cfg(feature = "ws")] {
 //! use xrpl_client::XrplWsClient;
 //! use xrpl_client::ws::WsEvent;
 //!
@@ -130,6 +135,7 @@
 //!     }
 //! }
 //! # Ok(()) }
+//! # }
 //! ```
 //!
 //! After a dropped connection the client reconnects with backoff, restores
@@ -155,6 +161,15 @@
 #![warn(missing_docs)]
 // docs.rs labels each feature- or platform-gated item with what it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Without `http` or `ws` the crate docs (and `requests`') still name the
+// transports they leave out (`XrplHttpClient`, `XrplWsClient`, `faucet`):
+// those links have nothing to point to and show as plain names. Every one is
+// checked with both features on (CI's Docs job, built as docs.rs builds it),
+// which has every item a smaller feature set has.
+#![cfg_attr(
+    not(all(feature = "http", feature = "ws")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 /// The host (and port) of a URL, without scheme, credentials, path or query:
 /// what logs, errors and `Debug` show of a server (its URL may carry a token).

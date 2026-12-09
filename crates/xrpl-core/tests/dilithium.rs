@@ -147,7 +147,7 @@ fn all_95_rippled_seed_vectors_match() {
 #[test]
 fn ml_dsa_and_fips204_derive_the_same_keys_for_2000_random_seeds() {
     use fips204::traits::{KeyGen, SerDes};
-    use rand::RngCore;
+    use rand::Rng;
     let mut rng = rand::rng();
     let mut agreed = 0;
     for _ in 0..2000 {
@@ -285,7 +285,7 @@ fn classic_key_tokens_match_rippled_both_ways() {
 /// 2560-byte secret key 3503 starting `a`; each decodes back to itself.
 #[test]
 fn every_dilithium_sized_key_gives_tokens_of_fixed_length() {
-    use rand::RngCore;
+    use rand::Rng;
     let mut rng = rand::rng();
     let mut keys: Vec<(Vec<u8>, Vec<u8>)> = vec![
         (vec![0x00; 1312], vec![0x00; 2560]),

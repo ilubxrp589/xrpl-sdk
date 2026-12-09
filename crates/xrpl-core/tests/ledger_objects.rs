@@ -1,3 +1,5 @@
+// The typed ledger entries need the `std` feature.
+#![cfg(feature = "std")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 use xrpl_core::types::LedgerObject;
 

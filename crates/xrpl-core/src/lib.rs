@@ -31,6 +31,7 @@
 //! 3.4.1 signed:
 //!
 //! ```
+//! # #[cfg(feature = "std")] {
 //! use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
 //!
 //! let blob = hex::decode(
@@ -48,6 +49,7 @@
 //!     xrpl_core::hashes::transaction_id(&blob).to_string(),
 //!     "4A37F580F84306C73D3E38D9EB7C183A39154223CB173ACDD18BBB5C06BDD62C",
 //! );
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -86,6 +88,7 @@
 //! error from [`LedgerObject::from_value`].
 //!
 //! ```
+//! # #[cfg(feature = "std")] {
 //! use xrpl_core::types::{Amount, LedgerObject};
 //!
 //! let entry = LedgerObject::from_value(serde_json::json!({
@@ -102,6 +105,7 @@
 //!     LedgerObject::AccountRoot(a) => assert_eq!(a.balance, Amount::Xrp(148_446_663)),
 //!     other => panic!("not an AccountRoot: {}", other.entry_type()),
 //! }
+//! # }
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 //!
@@ -115,6 +119,7 @@
 //! field its type does not have is an error).
 //!
 //! ```
+//! # #[cfg(feature = "std")] {
 //! use xrpl_core::transaction::models::{OfferCreate, OfferCreateFlags, Tx, TxModel};
 //! use xrpl_core::types::Amount;
 //!
@@ -128,6 +133,7 @@
 //! let json = offer.to_json()?;
 //! assert_eq!(json["Flags"], 0x0002_0000);
 //! assert!(matches!(Tx::from_value(json)?, Tx::OfferCreate(_)));
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -184,6 +190,13 @@
 #![cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 // docs.rs labels each feature- or platform-gated item with what it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
+// Without `std` the codec, hashes, transaction models and most utilities are
+// left out, but the docs that describe them (these crate docs and the
+// `transaction`, `types` and `utils` module docs) still name them: those
+// links have nothing to point to and show as plain names. Every one is
+// checked in the `std` build (CI's Docs job, built as docs.rs builds it),
+// which has every item a `no_std` build has, so nothing is left unchecked.
+#![cfg_attr(not(feature = "std"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(not(feature = "std"))]
 #[macro_use]
