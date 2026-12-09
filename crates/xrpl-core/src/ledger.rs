@@ -736,7 +736,9 @@ pub fn witness_separated_blob(tx_blob: &[u8]) -> Result<Vec<u8>, CoreError> {
 pub fn signatures_omitted(tx: &serde_json::Value) -> bool {
     const PSEUDO: [&str; 3] = ["EnableAmendment", "SetFee", "UNLModify"];
     const TF_INNER_BATCH_TXN: u64 = 0x4000_0000;
-    let kind = tx.get("TransactionType").and_then(serde_json::Value::as_str);
+    let kind = tx
+        .get("TransactionType")
+        .and_then(serde_json::Value::as_str);
     let flags = tx
         .get("Flags")
         .and_then(serde_json::Value::as_u64)

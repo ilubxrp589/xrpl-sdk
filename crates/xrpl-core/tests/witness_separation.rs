@@ -48,7 +48,10 @@ fn every_ledger_verifies_by_the_hash_beside_each_stored_transaction() {
     let mut count = 0;
     for answer in ledgers {
         let ledger = verify_ledger_response(answer).unwrap();
-        assert_eq!(ledger.hash.to_string(), answer["ledger_hash"].as_str().unwrap());
+        assert_eq!(
+            ledger.hash.to_string(),
+            answer["ledger_hash"].as_str().unwrap()
+        );
         for tx in &ledger.transactions {
             count += 1;
             assert!(tx.signatures_omitted, "{}", tx.id);
@@ -62,16 +65,25 @@ fn every_ledger_verifies_by_the_hash_beside_each_stored_transaction() {
         }
         // The old rule: keyed by each blob's own hash, the leaves rebuild another root.
         let old_rule = transaction_tree_hash(
-            ledger.transactions.iter().map(|t| (t.tx_blob.as_slice(), t.meta.as_slice())),
+            ledger
+                .transactions
+                .iter()
+                .map(|t| (t.tx_blob.as_slice(), t.meta.as_slice())),
         )
         .unwrap();
         assert_ne!(old_rule, ledger.header.transaction_hash);
     }
     assert_eq!(count, 20);
-    let want: BTreeSet<String> = ["PQKeySet", "Payment", "SetManifest", "SetRegularKey", "SignerListSet"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let want: BTreeSet<String> = [
+        "PQKeySet",
+        "Payment",
+        "SetManifest",
+        "SetRegularKey",
+        "SignerListSet",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(types, want);
 }
 
@@ -87,13 +99,18 @@ fn each_stored_blob_is_the_submitted_transaction_without_its_signatures() {
         for tx in verify_ledger_response(answer).unwrap().transactions {
             let full = hex::decode(submitted[&tx.id.to_string()].as_str().unwrap()).unwrap();
             assert_eq!(transaction_id(&full), tx.id);
-            assert_eq!(witness_separated_blob(&full).unwrap(), tx.tx_blob, "{}", tx.id);
+            assert_eq!(
+                witness_separated_blob(&full).unwrap(),
+                tx.tx_blob,
+                "{}",
+                tx.id
+            );
             let json = xrpl_core::codec::decode_transaction_binary(&full).unwrap();
             let is_reference = |v: &Value| v["SigningPubKey"].as_str().map(str::len) == Some(42);
             by_reference += usize::from(is_reference(&json));
-            by_reference_in_signers += json["Signers"]
-                .as_array()
-                .map_or(0, |s| s.iter().filter(|e| is_reference(&e["Signer"])).count());
+            by_reference_in_signers += json["Signers"].as_array().map_or(0, |s| {
+                s.iter().filter(|e| is_reference(&e["Signer"])).count()
+            });
             with_key_signature += usize::from(json.get("PQKeySignature").is_some());
             multi_signed += usize::from(json.get("Signers").is_some());
         }
@@ -101,7 +118,12 @@ fn each_stored_blob_is_the_submitted_transaction_without_its_signatures() {
     // Signed by reference: proof (a) and two payments (master key, regular
     // key), and one multi-signer; proof (b) once; two multi-signed payments.
     assert_eq!(
-        (by_reference, by_reference_in_signers, with_key_signature, multi_signed),
+        (
+            by_reference,
+            by_reference_in_signers,
+            with_key_signature,
+            multi_signed
+        ),
         (3, 1, 1, 2)
     );
 }
@@ -113,7 +135,11 @@ fn a_changed_stored_transaction_or_id_is_refused() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|l| l["ledger"]["transactions"].as_array().is_some_and(|t| !t.is_empty()))
+        .find(|l| {
+            l["ledger"]["transactions"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty())
+        })
         .unwrap()
         .clone();
     // Another ID beside the stored blob: the tree does not rebuild.
@@ -122,7 +148,10 @@ fn a_changed_stored_transaction_or_id_is_refused() {
     assert!(verify_ledger_response(&renamed).is_err());
     // One byte of the stored blob changed (its last, in an account ID): refused.
     let mut changed = answer.clone();
-    let blob = changed["ledger"]["transactions"][0]["tx_blob"].as_str().unwrap().to_string();
+    let blob = changed["ledger"]["transactions"][0]["tx_blob"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut bytes = hex::decode(&blob).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;

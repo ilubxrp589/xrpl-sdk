@@ -206,13 +206,9 @@ fn the_fixtures_pqclean_signature_regenerates_from_a_byte_counter() {
     // A sampler seed that restarts the counter is another signature (which
     // verifies too).
     let restarted: [u8; 48] = core::array::from_fn(|i| u8::try_from(i).unwrap());
-    let other = falcon::test_vectors::sign_with_randomness(
-        keys.private_key(),
-        &data,
-        &nonce,
-        &restarted,
-    )
-    .unwrap();
+    let other =
+        falcon::test_vectors::sign_with_randomness(keys.private_key(), &data, &nonce, &restarted)
+            .unwrap();
     assert_ne!(other, theirs);
     assert!(falcon::verify(keys.public_key(), &data, &other).unwrap());
 }

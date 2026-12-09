@@ -141,7 +141,9 @@ fn witness_separated(answer: &Value) -> Value {
         tx["tx_blob"] = Value::String(hex::encode_upper(&stored));
     }
     let root = transaction_tree_hash_with_ids(
-        leaves.iter().map(|(id, tx, meta)| (*id, tx.as_slice(), meta.as_slice())),
+        leaves
+            .iter()
+            .map(|(id, tx, meta)| (*id, tx.as_slice(), meta.as_slice())),
     )
     .unwrap();
     let data = hex::decode(answer["ledger"]["ledger_data"].as_str().unwrap()).unwrap();
@@ -163,7 +165,10 @@ fn a_ledger_that_stores_transactions_without_signatures_verifies_by_hash() {
         // The ID is the full transaction's, proven by the tree.
         assert_eq!(stored.id, full.id);
         assert!(!full.signatures_omitted);
-        assert_eq!(stored.tx_blob, witness_separated_blob(&full.tx_blob).unwrap());
+        assert_eq!(
+            stored.tx_blob,
+            witness_separated_blob(&full.tx_blob).unwrap()
+        );
         let json = stored.tx_json().unwrap();
         assert!(json.get("TxnSignature").is_none() && json.get("Signers").is_none());
         if stored.signatures_omitted {
@@ -181,7 +186,10 @@ fn a_ledger_that_stores_transactions_without_signatures_verifies_by_hash() {
     // rebuild this ledger's root.
     let header_root = verified.header.transaction_hash;
     let old_rule = transaction_tree_hash(
-        verified.transactions.iter().map(|t| (t.tx_blob.as_slice(), t.meta.as_slice())),
+        verified
+            .transactions
+            .iter()
+            .map(|t| (t.tx_blob.as_slice(), t.meta.as_slice())),
     )
     .unwrap();
     assert_ne!(old_rule, header_root);

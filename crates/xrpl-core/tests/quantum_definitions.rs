@@ -66,7 +66,14 @@ fn result_codes() {
 #[test]
 fn fields_and_their_headers() {
     for (name, type_code, field_code, vl, signing, header) in [
-        ("PQPublicKeyType", 16, 23, false, true, &[0x00, 0x10, 0x17][..]),
+        (
+            "PQPublicKeyType",
+            16,
+            23,
+            false,
+            true,
+            &[0x00, 0x10, 0x17][..],
+        ),
         ("PQKeyID", 17, 5, false, true, &[0x05, 0x11]),
         ("ManifestID", 5, 43, false, true, &[0x50, 0x2B]),
         ("PQPublicKeyData", 7, 51, true, true, &[0x70, 0x33]),
@@ -76,11 +83,21 @@ fn fields_and_their_headers() {
     ] {
         let def = lookup_field_def(name).unwrap();
         assert_eq!(
-            (def.type_code, def.field_code, def.is_vl_encoded, def.is_serialized, def.is_signing),
+            (
+                def.type_code,
+                def.field_code,
+                def.is_vl_encoded,
+                def.is_serialized,
+                def.is_signing
+            ),
             (type_code, field_code, vl, true, signing),
             "{name}"
         );
-        assert_eq!(FieldId::new(type_code, field_code).encode(), header, "{name}");
+        assert_eq!(
+            FieldId::new(type_code, field_code).encode(),
+            header,
+            "{name}"
+        );
     }
 }
 
@@ -108,15 +125,24 @@ fn a_pq_key_set_round_trips_and_signs_without_its_key_signature() {
     // TransactionType 96: 12 00 60.
     assert_eq!(blob[..3], [0x12, 0x00, 0x60]);
     // PQPublicKey: 70 34, then the length 1314 as C5 61.
-    let at = blob.windows(4).position(|w| w == [0x70, 0x34, 0xC5, 0x61]).unwrap();
+    let at = blob
+        .windows(4)
+        .position(|w| w == [0x70, 0x34, 0xC5, 0x61])
+        .unwrap();
     assert_eq!(blob[at + 4..at + 4 + 1314], key_form[..]);
     // PQKeySignature: 70 35, then the length 2420 as C9 B3.
     assert!(blob.windows(4).any(|w| w == [0x70, 0x35, 0xC9, 0xB3]));
     assert_eq!(decode_transaction_binary(&blob).unwrap(), tx);
 
     let signing = encode_for_signing(&tx).unwrap();
-    assert!(!signing.windows(2).any(|w| w == [0x70, 0x35]), "PQKeySignature is not signed");
-    assert!(signing.windows(4).any(|w| w == [0x70, 0x34, 0xC5, 0x61]), "PQPublicKey is signed");
+    assert!(
+        !signing.windows(2).any(|w| w == [0x70, 0x35]),
+        "PQKeySignature is not signed"
+    );
+    assert!(
+        signing.windows(4).any(|w| w == [0x70, 0x34, 0xC5, 0x61]),
+        "PQPublicKey is signed"
+    );
 }
 
 /// The delete form names the entry by its key id (`PQKeyID`, 20 bytes).

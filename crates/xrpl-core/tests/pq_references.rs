@@ -182,7 +182,10 @@ fn signing_key_account_id() {
     let account = pq_key::account_reference(&key_id(&alice));
     let validator = pq_key::validator_reference(alice.public_key()).unwrap();
     let secp = Keypair::from_seed(&Seed::from_bytes([9; 16], KeyType::Secp256k1)).unwrap();
-    assert_eq!(pq_key::signing_key_account_id(&account), Some(key_id(&alice)));
+    assert_eq!(
+        pq_key::signing_key_account_id(&account),
+        Some(key_id(&alice))
+    );
     assert_eq!(
         pq_key::signing_key_account_id(alice.public_key()),
         Some(key_id(&alice))
@@ -262,7 +265,8 @@ fn sttx_pq_key_signature() {
     let (alice, bob) = (alice(), bob());
     let sender = Keypair::from_seed(&Seed::from_bytes([5; 16], KeyType::Secp256k1)).unwrap();
     let make = |signer: &Keypair| {
-        let mut tx = pq_key_set::publish_key(&sender.classic_address(), alice.public_key()).unwrap();
+        let mut tx =
+            pq_key_set::publish_key(&sender.classic_address(), alice.public_key()).unwrap();
         tx["Sequence"] = json!(1);
         tx["Fee"] = json!("10");
         tx["SigningPubKey"] = json!(hex::encode_upper(sender.public_key()));
@@ -284,8 +288,11 @@ fn sttx_pq_key_signature() {
     tx["Sequence"] = json!(1);
     tx["Fee"] = json!("10");
     tx["SigningPubKey"] = json!(hex::encode_upper(sender.public_key()));
-    let built = sign_transaction(&pq_key_set::add_pq_key_signature(&tx, &alice).unwrap(), &sender)
-        .unwrap();
+    let built = sign_transaction(
+        &pq_key_set::add_pq_key_signature(&tx, &alice).unwrap(),
+        &sender,
+    )
+    .unwrap();
     pq_key_set::check_pq_key_set(&built).unwrap();
     assert_eq!(check(&built, &none()), SignatureCheck::Valid);
     // The builder refuses a key the transaction does not publish.
@@ -298,14 +305,17 @@ fn sttx_lists_its_references() {
     // Alice signs by reference; Bob's reference signs the SponsorSignature.
     let mut tx = account_set(&key_id(&alice));
     tx["Sponsor"] = json!(bob.classic_address());
-    tx["SigningPubKey"] = json!(hex::encode_upper(pq_key::account_reference(&key_id(&alice))));
+    tx["SigningPubKey"] = json!(hex::encode_upper(pq_key::account_reference(&key_id(
+        &alice
+    ))));
     let cosigned = sponsor::sign_as_sponsor(
         &tx,
         &AccountReference::new(bob.clone()).unwrap(),
         SigningRules::Current,
     )
     .unwrap();
-    let signed = sign_transaction(&cosigned, &AccountReference::new(alice.clone()).unwrap()).unwrap();
+    let signed =
+        sign_transaction(&cosigned, &AccountReference::new(alice.clone()).unwrap()).unwrap();
     assert_eq!(
         check(&signed, &none()),
         SignatureCheck::Unresolved {
@@ -326,16 +336,25 @@ fn published_key_of_a_malformed_or_deleting_pq_key_set() {
     delete["Sequence"] = json!(1);
     delete["Fee"] = json!("10");
     let signed = sign_transaction(&delete, &AccountReference::new(alice.clone()).unwrap()).unwrap();
-    assert!(matches!(check(&signed, &none()), SignatureCheck::Unresolved { .. }));
+    assert!(matches!(
+        check(&signed, &none()),
+        SignatureCheck::Unresolved { .. }
+    ));
     // A malformed key form (UOV's type byte) publishes no key.
     let mut malformed = pq_key_set::publish_key(&account, alice.public_key()).unwrap();
-    let form = malformed["PQPublicKey"].as_str().unwrap().replacen("F002", "F001", 1);
+    let form = malformed["PQPublicKey"]
+        .as_str()
+        .unwrap()
+        .replacen("F002", "F001", 1);
     malformed["PQPublicKey"] = json!(form);
     malformed["Sequence"] = json!(1);
     malformed["Fee"] = json!("10");
     let signed =
         sign_transaction(&malformed, &AccountReference::new(alice.clone()).unwrap()).unwrap();
-    assert!(matches!(check(&signed, &none()), SignatureCheck::Unresolved { .. }));
+    assert!(matches!(
+        check(&signed, &none()),
+        SignatureCheck::Unresolved { .. }
+    ));
     assert!(pq_key_set::check_pq_key_set(&signed).is_err());
 }
 
@@ -375,7 +394,10 @@ fn multi_signers_by_reference() {
     ];
     entries.sort_by_key(|e| xrpl_core::address::decode_account_id(&e.account).unwrap());
     let mut multi = tx.clone();
-    multi["Signers"] = json!(entries.iter().map(|e| json!({"Signer": e})).collect::<Vec<_>>());
+    multi["Signers"] = json!(entries
+        .iter()
+        .map(|e| json!({"Signer": e}))
+        .collect::<Vec<_>>());
     assert_eq!(
         check(&multi, &none()),
         SignatureCheck::Unresolved {
@@ -428,7 +450,9 @@ fn a_sponsor_by_reference() {
     )
     .unwrap();
     assert_eq!(
-        cosigned["SponsorSignature"]["SigningPubKey"].as_str().map(str::len),
+        cosigned["SponsorSignature"]["SigningPubKey"]
+            .as_str()
+            .map(str::len),
         Some(42)
     );
     let signed = sign_transaction(&cosigned, &alice).unwrap();
@@ -437,10 +461,12 @@ fn a_sponsor_by_reference() {
     // verify_transaction leaves SponsorSignature out, as before.
     assert!(verify_transaction(&signed).unwrap());
     // A sponsor signature under the other rules does not verify.
-    let old_rules =
-        sponsor::sign_as_sponsor(&tx, &AccountReference::new(bob.clone()).unwrap(),
-            SigningRules::BeforeFixCleanup3_4_0)
-        .unwrap();
+    let old_rules = sponsor::sign_as_sponsor(
+        &tx,
+        &AccountReference::new(bob.clone()).unwrap(),
+        SigningRules::BeforeFixCleanup3_4_0,
+    )
+    .unwrap();
     let signed = sign_transaction(&old_rules, &alice).unwrap();
     assert_eq!(check(&signed, &published), SignatureCheck::Invalid);
 }
@@ -535,7 +561,9 @@ fn a_key_form_or_validator_reference_does_not_sign() {
     let tx = account_set(&key_id(&alice));
     for bytes in [
         pq_key::key_form(alice.public_key()).unwrap(),
-        pq_key::validator_reference(alice.public_key()).unwrap().to_vec(),
+        pq_key::validator_reference(alice.public_key())
+            .unwrap()
+            .to_vec(),
     ] {
         assert!(matches!(
             sign_transaction(&tx, &As(bytes, alice.clone())),
@@ -559,14 +587,26 @@ fn an_ml_dsa_44_manifest() {
     assert!(manifest::verify_manifest(&bytes).unwrap());
     let json = manifest::decode_manifest(&bytes).unwrap();
     assert_eq!(json["PublicKey"], hex::encode_upper(master.public_key()));
-    assert_eq!(json["SigningPubKey"], hex::encode_upper(signing.public_key()));
+    assert_eq!(
+        json["SigningPubKey"],
+        hex::encode_upper(signing.public_key())
+    );
     // Each signature byte matters, and a reference is never a manifest key.
     for at in [10, 3000, 7000] {
         let mut changed = bytes.clone();
         changed[at] ^= 1;
-        assert!(!manifest::verify_manifest(&changed).unwrap_or(false), "byte {at}");
+        assert!(
+            !manifest::verify_manifest(&changed).unwrap_or(false),
+            "byte {at}"
+        );
     }
-    assert!(manifest::sign_manifest(&AccountReference::new(master.clone()).unwrap(), &signing, 1, None).is_err());
+    assert!(manifest::sign_manifest(
+        &AccountReference::new(master.clone()).unwrap(),
+        &signing,
+        1,
+        None
+    )
+    .is_err());
     assert!(manifest::sign_manifest(&master, &master, 1, None).is_err());
     let revoked = manifest::revoke_master_key(&master).unwrap();
     assert!(manifest::verify_manifest(&revoked).unwrap());
