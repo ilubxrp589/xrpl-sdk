@@ -240,10 +240,12 @@ may break the API, and says so under "Changed (breaking)").
 - `halcyon-xrpl-core`'s `pq` feature takes UOV's AES-128-CTR (`aes`, `ctr`)
   through `halcyon-xrpl-uov` instead of directly; nothing else changes for a
   user of the feature.
-- **`halcyon-xrpl-uov` and `halcyon-xrpl-falcon` are 0.9.1** (they were
-  0.8.3), the version of the crates they ship with, now that 0.9.1 is merged
-  into this branch (2026-12-09, below); `halcyon-xrpl-core` requires them as
-  0.9.1 for its `pq` and `falcon` features. Neither crate's code changed.
+- **`halcyon-xrpl-uov` and `halcyon-xrpl-falcon` are 0.9.2** (they were
+  0.8.3, then 0.9.1), the version of the crates they ship with, now that
+  0.9.2 is merged into this branch (2026-12-09, below); `halcyon-xrpl-core`
+  requires them as 0.9.2 for its `pq` and `falcon` features. Neither
+  crate's code changed; `halcyon-xrpl-uov` hashes with `sha2` 0.11 now (the
+  workspace's), and so do `halcyon-xrpl-falcon`'s tests.
 - `Tx` and `LedgerObject` read the post-quantum types typed (above): code
   that matched `Tx::Other` / `LedgerObject::Other` for them must match the
   new variants (both enums are `#[non_exhaustive]`).
@@ -297,8 +299,8 @@ may break the API, and says so under "Changed (breaking)").
   released for 0.9.x the `ConfidentialOutstandingAmount` fix above, which
   this branch has with a list of base-10 fields per numbering (its code here
   is this branch's). From 0.9.2 the branch also takes `sha2` 0.11, `hmac`
-  0.13, `ripemd` 0.2 and `rand` 0.10 (for `halcyon-xrpl-uov` and
-  `halcyon-xrpl-falcon` too, which hash with the workspace's `sha2`), core's
+  0.13, `ripemd` 0.2 and `rand` 0.10 (`halcyon-xrpl-uov` hashes with the
+  workspace's `sha2` too, and so do `halcyon-xrpl-falcon`'s tests), core's
   tests without `std`, and the doc examples and docs for every feature set
   (see [v0.9.2] below). Two ML-DSA-44 tests draw their random bytes
   through `rand` 0.10's `Rng` (it was `RngCore`), the one change the merge

@@ -1,6 +1,6 @@
 [package]
 name = "halcyon-xrpl-falcon"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Falcon-512 (round 3, padded signatures) as the XRP Ledger's xrpld uses it: PQClean's falcon-padded-512 clean code from liboqs 0.16.0, with xrpld's seeded key generation, checked byte for byte"
