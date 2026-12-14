@@ -191,6 +191,38 @@
 //! (bytes). The same stream gives the same signatures byte for byte, which
 //! is how xrpl.js's PQClean signature is reproduced. Never reuse a stream for
 //! anything but a test.
+//!
+//! For AlphaNet's ML-DSA-65 (`ml-dsa-65`, the `mldsa65` feature) and
+//! SLH-DSA-SHA2-128s (`sphincs`, the `slhdsa` feature) keys, the drill
+//! commands of `falcon-*`, with the same answers, under the prefixes
+//! `mldsa65-` and `slhdsa-` (`<p>` below). Seeds are family seeds read as that
+//! key type; `<key type>` may also be `ml-dsa-65` or `sphincs` wherever a
+//! command takes one.
+//!
+//! ```text
+//! ... -- <p>-keygen                          a random seed and its keys
+//! ... -- <p>-derive    <seed>                the keys of a seed: address, key, key hash,
+//!                                            tokens (an ML-DSA-65 key has no node or
+//!                                            secret token: null), SHA-256 of the secret
+//! ... -- <p>-sign      <seed> '<tx json>'    single-sign
+//! ... -- <p>-msign     <seed> '<tx json>'    a Signers entry for the seed's account
+//! ... -- <p>-multisign '<tx json>' <seed>:<key type>[:<key|ref>] ...
+//!                                            the multi-signed transaction, Signers in order
+//! ... -- <p>-batch     <seed> <key type> '<batch json>' [<seed>:<key type>:<account> ...]
+//!                                            the inner BatchSigners, then the outer signature
+//! ... -- <p>-claim     <seed> <channel id> <drops>   a payment channel claim signature
+//! ... -- <p>-verify    <blob hex>            decode, verify every signature, re-encode
+//! ... -- <p>-forge     <blob hex> flip|truncate|key-header
+//!                                            the blob with one bit of its TxnSignature
+//!                                            changed, its TxnSignature one byte short, or
+//!                                            (SLH-DSA only) its SigningPubKey's F5 changed
+//! ```
+//!
+//! Both sign hedged, from the operating system: ML-DSA-65 draws a 32-byte
+//! `rnd`, SLH-DSA a 16-byte `addrnd`. `--random <hex>` right after the
+//! command gives them instead, one draw (32 or 16 bytes) per signature of the
+//! command's key type in the order the command signs, and the answer reports
+//! `random_used` and `random_left`, as for Falcon.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -291,7 +323,8 @@ fn seed(s: &str) -> Result<Seed> {
 }
 
 /// The keys of a seed of the named type (`secp256k1`, `ed25519`, `dilithium`,
-/// `uov`, and with the `falcon` feature `falcon`).
+/// `uov`, with the `falcon` feature `falcon`, with `mldsa65` `ml-dsa-65`, with
+/// `slhdsa` `sphincs`).
 fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
     let key_type = match key_type {
         "secp256k1" => KeyType::Secp256k1,
@@ -302,6 +335,14 @@ fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
         "falcon" => KeyType::Falcon,
         #[cfg(not(feature = "falcon"))]
         "falcon" => return Err("key type falcon: build with --features falcon".into()),
+        #[cfg(feature = "mldsa65")]
+        "ml-dsa-65" => KeyType::MlDsa65,
+        #[cfg(not(feature = "mldsa65"))]
+        "ml-dsa-65" => return Err("key type ml-dsa-65: build with --features mldsa65".into()),
+        #[cfg(feature = "slhdsa")]
+        "sphincs" => KeyType::Sphincs,
+        #[cfg(not(feature = "slhdsa"))]
+        "sphincs" => return Err("key type sphincs: build with --features slhdsa".into()),
         other => return Err(format!("unknown key type {other}").into()),
     };
     Ok(Keypair::from_seed(&Seed::from_base58_with_type(
@@ -1061,17 +1102,86 @@ fn run_uov_command(cmd: &str, args: &[String], salts: Option<&SaltStream>) -> Re
     }
 }
 
+/// What the `falcon-*`, `mldsa65-*` and `slhdsa-*` drill commands share: the
+/// numbering a transaction asks for, and a signed transaction's report.
+#[cfg(any(feature = "falcon", feature = "mldsa65", feature = "slhdsa"))]
+mod drill {
+    use super::{hex_len, merged, signed_json, Result};
+    use serde_json::{json, Value};
+    use xrpl_core::codec::definitions::{Definitions, ALPHANET_NETWORK_ID};
+    use xrpl_core::crypto::{verify_transaction, KeyType, Keypair};
+
+    /// The numbering a transaction's `NetworkID` asks for: the one the
+    /// numbering options chose, else AlphaNet's for 24100 and develop's
+    /// otherwise. A command without a transaction passes `{}`.
+    pub(super) fn numbering(tx: &Value) -> (Definitions, &'static str) {
+        if let Some(chosen) = super::chosen() {
+            return (chosen, "alphanet");
+        }
+        let id = tx.get("NetworkID").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        });
+        if id == Some(u64::from(ALPHANET_NETWORK_ID)) {
+            (Definitions::alphanet().clone(), "alphanet")
+        } else {
+            (Definitions::develop().clone(), "develop")
+        }
+    }
+
+    /// A blob decoded under the chosen numbering, else develop's, then AlphaNet's
+    /// (a blob for AlphaNet, NetworkID 24100, decodes only under its numbering).
+    pub(super) fn decode_any(blob: &[u8]) -> Result<Value> {
+        if let Some(chosen) = super::chosen() {
+            return Ok(chosen.decode(blob)?);
+        }
+        Ok(Definitions::develop()
+            .decode(blob)
+            .or_else(|_| Definitions::alphanet().decode(blob))?)
+    }
+
+    /// Run `f` under the numbering `tx` asks for, and say which.
+    pub(super) fn in_numbering(tx: &Value, f: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let (definitions, name) = numbering(tx);
+        Ok(merged(definitions.scope(f)?, &json!({ "numbering": name })))
+    }
+
+    /// A signed transaction, with what the referee compares, the SDK's own
+    /// verdicts and the signature's length. `own_keys` are the verifying keys
+    /// of the signers that sign by reference (a UOV key always, an ML-DSA-44
+    /// key by `F1`), with which `check_with_own_key` resolves them; `verify`
+    /// is `verify_transaction`'s answer, or its error when a reference has no
+    /// key to resolve it.
+    pub(super) fn signed(tx: &Value, own_keys: &[Vec<u8>]) -> Result<Value> {
+        let verify = match verify_transaction(tx) {
+            Ok(valid) => json!(valid),
+            Err(e) => json!(format!("error: {e}")),
+        };
+        let checks = json!({
+            "verify": verify,
+            "signature_len": hex_len(tx, "TxnSignature"),
+        });
+        Ok(merged(signed_json(tx, own_keys)?, &checks))
+    }
+
+    /// The key that resolves `keys`' signatures by reference: its verifying
+    /// key when it signs by reference (`by_reference`, or a UOV key, which
+    /// always does).
+    pub(super) fn own_key(keys: &Keypair, by_reference: bool) -> Option<Vec<u8>> {
+        (by_reference || keys.key_type() == KeyType::Uov).then(|| keys.verifying_key().to_vec())
+    }
+}
+
 /// The `falcon-*` commands (the `falcon` feature).
 #[cfg(feature = "falcon")]
 mod falcon_mode {
+    use super::drill::{decode_any, in_numbering, own_key, signed};
     use super::{
-        arg, base64, hex_len, manifest_json, merged, public_json, sha256_hex, signed_json,
-        typed_keys, Result,
+        arg, base64, hex_len, manifest_json, merged, public_json, sha256_hex, typed_keys, Result,
     };
     use serde_json::{json, Value};
     use std::cell::RefCell;
     use xrpl_core::address::{encode_key_token, KeyToken};
-    use xrpl_core::codec::definitions::{Definitions, ALPHANET_NETWORK_ID};
     use xrpl_core::codec::encode_transaction_json;
     use xrpl_core::crypto::pq_key::{AccountReference, PqKeys};
     use xrpl_core::crypto::{
@@ -1178,41 +1288,6 @@ mod falcon_mode {
         typed_keys(seed, "falcon")
     }
 
-    /// The numbering a transaction's `NetworkID` asks for: the one the
-    /// numbering options chose, else AlphaNet's for 24100 and develop's
-    /// otherwise. A command without a transaction passes `{}`.
-    fn numbering(tx: &Value) -> (Definitions, &'static str) {
-        if let Some(chosen) = super::chosen() {
-            return (chosen, "alphanet");
-        }
-        let id = tx.get("NetworkID").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        });
-        if id == Some(u64::from(ALPHANET_NETWORK_ID)) {
-            (Definitions::alphanet().clone(), "alphanet")
-        } else {
-            (Definitions::develop().clone(), "develop")
-        }
-    }
-
-    /// A blob decoded under the chosen numbering, else develop's, then AlphaNet's
-    /// (a blob for AlphaNet, NetworkID 24100, decodes only under its numbering).
-    fn decode_any(blob: &[u8]) -> Result<Value> {
-        if let Some(chosen) = super::chosen() {
-            return Ok(chosen.decode(blob)?);
-        }
-        Ok(Definitions::develop()
-            .decode(blob)
-            .or_else(|_| Definitions::alphanet().decode(blob))?)
-    }
-
-    /// Run `f` under the numbering `tx` asks for, and say which.
-    fn in_numbering(tx: &Value, f: impl FnOnce() -> Result<Value>) -> Result<Value> {
-        let (definitions, name) = numbering(tx);
-        Ok(merged(definitions.scope(f)?, &json!({ "numbering": name })))
-    }
-
     /// The public parts of a seed's Falcon keys, and SHA-256 digests of the
     /// secret ones (the 1281-byte key, and the `L9…` token `validation_create`
     /// answers with), so that a referee compares them without seeing them.
@@ -1235,31 +1310,6 @@ mod falcon_mode {
             "private_key_len": keys.private_key().len(),
             "manifest_entry_index": keylet::manifest(public_key).to_string(),
         }))
-    }
-
-    /// A signed transaction, with what the referee compares, the SDK's own
-    /// verdicts and the signature's length. `own_keys` are the verifying keys
-    /// of the signers that sign by reference (a UOV key always, an ML-DSA-44
-    /// key by `F1`), with which `check_with_own_key` resolves them; `verify`
-    /// is `verify_transaction`'s answer, or its error when a reference has no
-    /// key to resolve it.
-    fn signed(tx: &Value, own_keys: &[Vec<u8>]) -> Result<Value> {
-        let verify = match verify_transaction(tx) {
-            Ok(valid) => json!(valid),
-            Err(e) => json!(format!("error: {e}")),
-        };
-        let checks = json!({
-            "verify": verify,
-            "signature_len": hex_len(tx, "TxnSignature"),
-        });
-        Ok(merged(signed_json(tx, own_keys)?, &checks))
-    }
-
-    /// The key that resolves `keys`' signatures by reference: its verifying
-    /// key when it signs by reference (`by_reference`, or a UOV key, which
-    /// always does).
-    fn own_key(keys: &Keypair, by_reference: bool) -> Option<Vec<u8>> {
-        (by_reference || keys.key_type() == KeyType::Uov).then(|| keys.verifying_key().to_vec())
     }
 
     /// `args` without `--random <hex>` after the command, and the stream.
@@ -1591,6 +1641,547 @@ mod falcon_mode {
     }
 }
 
+/// The `mldsa65-*` (the `mldsa65` feature) and `slhdsa-*` (the `slhdsa`
+/// feature) commands: the drill commands of `falcon-*` for an ML-DSA-65 or an
+/// SLH-DSA-SHA2-128s key, with the same answers.
+#[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+mod scheme_mode {
+    use super::drill::{decode_any, in_numbering, own_key, signed};
+    use super::{arg, hex_len, merged, sha256_hex, typed_keys, Result};
+    use serde_json::{json, Value};
+    use std::cell::RefCell;
+    use xrpl_core::address::{encode_key_token, KeyToken};
+    use xrpl_core::codec::encode_transaction_json;
+    use xrpl_core::crypto::pq_key::{AccountReference, PqKeys};
+    use xrpl_core::crypto::{
+        sha512_half, sign_for_multisigning, sign_payment_channel_claim, sign_transaction,
+        verify_payment_channel_claim, verify_transaction, verify_transaction_with_keys, KeyType,
+        Keypair, Seed, SigningKey,
+    };
+    use xrpl_core::hashes::{keylet, transaction_id};
+    use xrpl_core::transaction::batch;
+    use xrpl_core::CoreError;
+
+    /// The key type a command prefix names.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Scheme {
+        /// `mldsa65-*`: ML-DSA-65, an account key only.
+        #[cfg(feature = "mldsa65")]
+        MlDsa65,
+        /// `slhdsa-*`: SLH-DSA-SHA2-128s.
+        #[cfg(feature = "slhdsa")]
+        Sphincs,
+    }
+
+    /// One draw of the random stream as the array a scheme's signing takes.
+    fn draw<const N: usize>(random: &[u8]) -> std::result::Result<[u8; N], CoreError> {
+        random.try_into().map_err(|_| {
+            CoreError::SigningFailed(format!("a draw is {N} bytes, got {}", random.len()))
+        })
+    }
+
+    impl Scheme {
+        /// The scheme of a command (`mldsa65-sign`, `slhdsa-forge`, …).
+        fn of(cmd: &str) -> Result<Self> {
+            if cmd.starts_with("mldsa65-") {
+                #[cfg(feature = "mldsa65")]
+                return Ok(Scheme::MlDsa65);
+                #[cfg(not(feature = "mldsa65"))]
+                return Err(
+                    format!("{cmd}: the ML-DSA-65 commands need --features mldsa65").into(),
+                );
+            }
+            if cmd.starts_with("slhdsa-") {
+                #[cfg(feature = "slhdsa")]
+                return Ok(Scheme::Sphincs);
+                #[cfg(not(feature = "slhdsa"))]
+                return Err(format!("{cmd}: the SLH-DSA commands need --features slhdsa").into());
+            }
+            Err(format!("{cmd}: not an mldsa65-* or slhdsa-* command").into())
+        }
+
+        /// The command prefix, without its dash.
+        fn prefix(self) -> &'static str {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => "mldsa65",
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => "slhdsa",
+            }
+        }
+
+        fn key_type(self) -> KeyType {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => KeyType::MlDsa65,
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => KeyType::Sphincs,
+            }
+        }
+
+        /// The bytes one signature draws, and what they are.
+        fn draw(self) -> (usize, &'static str) {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => (32, "ML-DSA-65's rnd"),
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => (16, "SLH-DSA's addrnd"),
+            }
+        }
+
+        /// A signature over `data` with `random` (one draw) in place of the
+        /// operating system's bytes: the SDK's own signing code.
+        fn sign_with(
+            self,
+            private_key: &[u8],
+            data: &[u8],
+            random: &[u8],
+        ) -> std::result::Result<Vec<u8>, CoreError> {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => xrpl_core::crypto::mldsa65::test_vectors::sign_with_rnd(
+                    private_key,
+                    data,
+                    &draw::<32>(random)?,
+                ),
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => xrpl_core::crypto::slhdsa::test_vectors::sign_with_addrnd(
+                    private_key,
+                    data,
+                    &draw::<16>(random)?,
+                ),
+            }
+        }
+
+        fn is_key(self, key: &[u8]) -> bool {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => xrpl_core::crypto::mldsa65::is_public_key(key),
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => xrpl_core::crypto::slhdsa::is_public_key(key),
+            }
+        }
+
+        /// Whether the key may name a node or sit in a manifest (SLH-DSA may;
+        /// an ML-DSA-65 key is an account key only).
+        fn node_key(self) -> bool {
+            match self {
+                #[cfg(feature = "mldsa65")]
+                Scheme::MlDsa65 => false,
+                #[cfg(feature = "slhdsa")]
+                Scheme::Sphincs => true,
+            }
+        }
+    }
+
+    /// An injected random stream (`--random <hex>`): each signature of the
+    /// command's key type takes the next draw.
+    struct RandomStream {
+        bytes: Vec<u8>,
+        used: RefCell<usize>,
+        draw: usize,
+    }
+
+    impl RandomStream {
+        fn new(scheme: Scheme, text: &str) -> Result<Self> {
+            let (draw, what) = scheme.draw();
+            let bytes = hex::decode(text.trim())?;
+            if bytes.is_empty() || bytes.len() % draw != 0 {
+                return Err(format!(
+                    "--random takes whole draws of {draw} bytes ({what}), got {} bytes",
+                    bytes.len()
+                )
+                .into());
+            }
+            Ok(Self {
+                bytes,
+                used: RefCell::new(0),
+                draw,
+            })
+        }
+
+        /// The next draw.
+        fn take(&self) -> std::result::Result<Vec<u8>, CoreError> {
+            let mut used = self.used.borrow_mut();
+            let next = self
+                .bytes
+                .get(*used..*used + self.draw)
+                .ok_or_else(|| {
+                    CoreError::SigningFailed(format!(
+                        "the --random stream ran out after {} signatures",
+                        *used / self.draw
+                    ))
+                })?
+                .to_vec();
+            *used += self.draw;
+            Ok(next)
+        }
+
+        fn report(&self) -> Value {
+            let used = *self.used.borrow();
+            json!({"random_used": used, "random_left": self.bytes.len() - used})
+        }
+    }
+
+    /// A key pair that signs as it always does, except that a key of the
+    /// command's type takes its random bytes from the injected stream when
+    /// there is one.
+    struct Signer<'a> {
+        keys: &'a Keypair,
+        scheme: Scheme,
+        stream: Option<&'a RandomStream>,
+    }
+
+    impl<'a> Signer<'a> {
+        fn new(keys: &'a Keypair, scheme: Scheme, stream: Option<&'a RandomStream>) -> Self {
+            Self {
+                keys,
+                scheme,
+                stream,
+            }
+        }
+    }
+
+    impl SigningKey for Signer<'_> {
+        fn public_key(&self) -> &[u8] {
+            self.keys.public_key()
+        }
+
+        fn verifying_key(&self) -> &[u8] {
+            self.keys.verifying_key()
+        }
+
+        fn sign_signing_data(&self, data: &[u8]) -> std::result::Result<Vec<u8>, CoreError> {
+            match self.stream {
+                Some(stream) if self.keys.key_type() == self.scheme.key_type() => {
+                    let random = zeroize::Zeroizing::new(stream.take()?);
+                    self.scheme
+                        .sign_with(self.keys.private_key(), data, &random)
+                }
+                _ => self.keys.sign_signing_data(data),
+            }
+        }
+    }
+
+    /// The command's key type's keys of a family seed.
+    fn scheme_keys(scheme: Scheme, seed: &str) -> Result<Keypair> {
+        Ok(Keypair::from_seed(&Seed::from_base58_with_type(
+            seed,
+            scheme.key_type(),
+        )?)?)
+    }
+
+    /// The public parts of a seed's keys, and SHA-256 digests of the secret
+    /// ones, so that a referee compares them without seeing them. An
+    /// ML-DSA-65 key has no node token, no secret token and no manifest
+    /// entry: those are `null`.
+    fn keys_json(scheme: Scheme, seed: &Seed) -> Result<Value> {
+        let keys = Keypair::from_seed(seed)?;
+        let public_key = keys.public_key();
+        let node = scheme.node_key();
+        let node_public = node
+            .then(|| encode_key_token(KeyToken::NodePublic, public_key))
+            .transpose()?;
+        let node_private = node
+            .then(|| encode_key_token(KeyToken::NodePrivate, keys.private_key()))
+            .transpose()?;
+        Ok(json!({
+            "seed": seed.to_base58().as_str(),
+            "seed_hex": hex::encode_upper(seed.as_bytes()),
+            "key_type": scheme.key_type().to_string(),
+            "address": keys.classic_address(),
+            "public_key": hex::encode_upper(public_key),
+            "public_key_len": public_key.len(),
+            "public_key_hash": hex::encode_upper(sha512_half(public_key)),
+            "node_public": node_public.as_ref().map(|t| t.as_str()),
+            "account_public": encode_key_token(KeyToken::AccountPublic, public_key)?.as_str(),
+            "node_private_sha256": node_private.as_ref().map(|t| sha256_hex(t.as_bytes())),
+            "private_key_sha256": sha256_hex(keys.private_key()),
+            "private_key_len": keys.private_key().len(),
+            "manifest_entry_index": node.then(|| keylet::manifest(public_key).to_string()),
+        }))
+    }
+
+    /// `args` without `--random <hex>` after the command, and the stream.
+    fn take_stream(scheme: Scheme, args: &[String]) -> Result<(Vec<String>, Option<RandomStream>)> {
+        if args.get(2).map(String::as_str) != Some("--random") {
+            return Ok((args.to_vec(), None));
+        }
+        let stream = RandomStream::new(scheme, &arg(args, 3, "random stream hex")?)?;
+        let rest = args
+            .iter()
+            .take(2)
+            .chain(args.iter().skip(4))
+            .cloned()
+            .collect();
+        Ok((rest, Some(stream)))
+    }
+
+    /// One `<seed>:<key type>[:<key|ref>]` of `<prefix>-multisign`: the
+    /// signer's account ID, its `Signer` object, and the key that resolves
+    /// it when it signs by reference.
+    fn multisigner(
+        tx: &Value,
+        spec: &str,
+        scheme: Scheme,
+        stream: Option<&RandomStream>,
+    ) -> Result<([u8; 20], Value, Option<Vec<u8>>)> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (seed, key_type, mode) = match parts.as_slice() {
+            [seed, key_type] => (*seed, *key_type, "key"),
+            [seed, key_type, mode] => (*seed, *key_type, *mode),
+            _ => {
+                return Err(format!("a signer is <seed>:<key type>[:<key|ref>], got {spec}").into())
+            }
+        };
+        let keys = typed_keys(seed, key_type)?;
+        let account = keys.classic_address();
+        let entry = match mode {
+            "key" => sign_for_multisigning(tx, &account, &Signer::new(&keys, scheme, stream))?,
+            "ref" => sign_for_multisigning(tx, &account, &AccountReference::new(keys.clone())?)?,
+            other => return Err(format!("signer mode is key or ref, got {other}").into()),
+        };
+        Ok((
+            xrpl_core::address::decode_account_id(&account)?,
+            json!({ "Signer": entry }),
+            own_key(&keys, mode == "ref"),
+        ))
+    }
+
+    /// The blob broken in one of the ways `xrpld` must refuse: its
+    /// `TxnSignature` with one bit changed (`flip`, the middle byte) or one
+    /// byte short (`truncate`; `xrpld` checks the length before anything
+    /// else), or, for an SLH-DSA key, its `SigningPubKey` with another first
+    /// byte than `F5` (`key-header`; no key type reads it).
+    fn forged(scheme: Scheme, mut tx: Value, kind: &str) -> Result<Value> {
+        let mut signature = hex::decode(
+            tx.get("TxnSignature")
+                .and_then(Value::as_str)
+                .ok_or("no TxnSignature")?,
+        )?;
+        match kind {
+            "flip" => {
+                let middle = signature.len() / 2;
+                let byte = signature.get_mut(middle).ok_or("an empty signature")?;
+                *byte ^= 0x01;
+            }
+            "truncate" => {
+                signature.pop().ok_or("an empty signature")?;
+            }
+            "key-header" if scheme.node_key() => {
+                let mut key = hex::decode(
+                    tx.get("SigningPubKey")
+                        .and_then(Value::as_str)
+                        .ok_or("no SigningPubKey")?,
+                )?;
+                let first = key.first_mut().ok_or("an empty SigningPubKey")?;
+                *first ^= 0x01;
+                if let Some(obj) = tx.as_object_mut() {
+                    obj.insert("SigningPubKey".into(), json!(hex::encode_upper(&key)));
+                }
+            }
+            "key-header" => {
+                return Err(
+                    "key-header is for SLH-DSA keys: an ML-DSA-65 key has no header byte".into(),
+                )
+            }
+            other => {
+                return Err(format!("forgery is flip, truncate or key-header, got {other}").into())
+            }
+        }
+        if let Some(obj) = tx.as_object_mut() {
+            obj.insert("TxnSignature".into(), json!(hex::encode_upper(&signature)));
+        }
+        let blob = encode_transaction_json(&tx)?;
+        Ok(json!({
+            "kind": kind,
+            "tx_json": tx,
+            "tx_blob": hex::encode_upper(&blob),
+            "hash": transaction_id(&blob).to_string(),
+            "signature_len": signature.len(),
+            "signing_pub_key_len": hex_len(&tx, "SigningPubKey"),
+            "sdk_verify": match verify_transaction(&tx) {
+                Ok(valid) => json!(valid),
+                Err(e) => json!(format!("refused: {e}")),
+            },
+        }))
+    }
+
+    /// The `mldsa65-*` and `slhdsa-*` commands.
+    pub(super) fn run(cmd: &str, args: &[String]) -> Result<Value> {
+        let scheme = Scheme::of(cmd)?;
+        let (args, stream) = take_stream(scheme, args)?;
+        let args = args.as_slice();
+        let stream = stream.as_ref();
+        let verb = cmd.split_once('-').map_or("", |(_, verb)| verb);
+        let out = match verb {
+            "keygen" => keys_json(scheme, &Seed::generate_with_type(scheme.key_type())),
+            "derive" => keys_json(
+                scheme,
+                &Seed::from_base58_with_type(&arg(args, 2, "seed")?, scheme.key_type())?,
+            ),
+            "sign" => {
+                let keys = scheme_keys(scheme, &arg(args, 2, "seed")?)?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                in_numbering(&tx, || {
+                    signed(
+                        &sign_transaction(&tx, &Signer::new(&keys, scheme, stream))?,
+                        &[],
+                    )
+                })
+            }
+            "msign" => {
+                let keys = scheme_keys(scheme, &arg(args, 2, "seed")?)?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                in_numbering(&tx, || {
+                    let entry = sign_for_multisigning(
+                        &tx,
+                        &keys.classic_address(),
+                        &Signer::new(&keys, scheme, stream),
+                    )?;
+                    Ok(json!({ "Signer": entry }))
+                })
+            }
+            "multisign" => {
+                // Every signer signs with an empty SigningPubKey; the Signers go in
+                // ascending account-ID order, as xrpld requires.
+                let tx = merged(
+                    serde_json::from_str(&arg(args, 2, "tx json")?)?,
+                    &json!({"SigningPubKey": ""}),
+                );
+                in_numbering(&tx, || {
+                    let mut entries = args
+                        .get(3..)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|spec| multisigner(&tx, spec, scheme, stream))
+                        .collect::<Result<Vec<_>>>()?;
+                    entries.sort_by_key(|(id, _, _)| *id);
+                    let own: Vec<Vec<u8>> = entries
+                        .iter()
+                        .filter_map(|(_, _, key)| key.clone())
+                        .collect();
+                    let signers: Vec<Value> = entries.into_iter().map(|(_, e, _)| e).collect();
+                    signed(&merged(tx.clone(), &json!({ "Signers": signers })), &own)
+                })
+            }
+            "batch" => {
+                let outer = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+                let mut tx: Value = serde_json::from_str(&arg(args, 4, "batch json")?)?;
+                let specs = (5..args.len())
+                    .map(|i| arg(args, i, "signer"))
+                    .collect::<Result<Vec<_>>>()?;
+                in_numbering(&tx.clone(), || {
+                    let mut signers = Vec::new();
+                    let mut own: Vec<Vec<u8>> = own_key(&outer, false).into_iter().collect();
+                    for spec in &specs {
+                        let parts: Vec<&str> = spec.split(':').collect();
+                        let [seed, key_type, account] = parts.as_slice() else {
+                            return Err(format!(
+                                "a signer is <seed>:<key type>:<account>, got {spec}"
+                            )
+                            .into());
+                        };
+                        let keys = typed_keys(seed, key_type)?;
+                        signers.push(batch::sign_batch_as(
+                            &tx,
+                            account,
+                            &Signer::new(&keys, scheme, stream),
+                        )?);
+                        own.extend(own_key(&keys, false));
+                    }
+                    if !signers.is_empty() {
+                        batch::add_batch_signers(&mut tx, signers)?;
+                    }
+                    let outer_signed = sign_transaction(&tx, &Signer::new(&outer, scheme, stream))?;
+                    let inner: Vec<Value> = batch::inner_transactions(&outer_signed)?
+                        .into_iter()
+                        .map(|t| -> Result<Value> {
+                            let b = encode_transaction_json(t)?;
+                            Ok(json!({
+                                "hash": transaction_id(&b).to_string(),
+                                "tx_blob": hex::encode_upper(&b),
+                            }))
+                        })
+                        .collect::<Result<_>>()?;
+                    let ids: Vec<String> = batch::inner_transaction_ids(&outer_signed)?
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let batch_signers_verify = match batch::verify_batch_signers(&outer_signed) {
+                        Ok(valid) => json!(valid),
+                        Err(e) => json!(format!("error: {e}")),
+                    };
+                    let checks = json!({
+                        "batch_signers_verify": batch_signers_verify,
+                        "inner_transactions": inner,
+                        "inner_transaction_ids": ids,
+                    });
+                    Ok(merged(signed(&outer_signed, &own)?, &checks))
+                })
+            }
+            "claim" => {
+                let keys = scheme_keys(scheme, &arg(args, 2, "seed")?)?;
+                let channel = arg(args, 3, "channel id")?;
+                let drops: u64 = arg(args, 4, "drops")?.parse()?;
+                let signature = sign_payment_channel_claim(
+                    &channel,
+                    drops,
+                    &Signer::new(&keys, scheme, stream),
+                )?;
+                let public_key = hex::encode_upper(keys.public_key());
+                Ok(json!({
+                    "verify": verify_payment_channel_claim(&channel, drops, &signature, &public_key)?,
+                    "signature_len": signature.len() / 2,
+                    "signature": signature,
+                    "public_key": public_key,
+                    "address": keys.classic_address(),
+                }))
+            }
+            "verify" => {
+                let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
+                let tx = decode_any(&blob)?;
+                in_numbering(&tx, || {
+                    let check = verify_transaction_with_keys(&tx, &PqKeys::default())?;
+                    let is_key = tx
+                        .get("SigningPubKey")
+                        .and_then(Value::as_str)
+                        .and_then(|k| hex::decode(k).ok())
+                        .is_some_and(|k| scheme.is_key(&k));
+                    Ok(json!({
+                        "tx_json": tx,
+                        "verify": verify_transaction(&tx)?,
+                        "check": super::check_name(&check),
+                        "signing_pub_key_len": hex_len(&tx, "SigningPubKey"),
+                        (format!("is_{}_key", scheme.prefix())): is_key,
+                        "signature_len": hex_len(&tx, "TxnSignature"),
+                        "reencodes_to_same_blob": encode_transaction_json(&tx)? == blob,
+                        "hash": transaction_id(&blob).to_string(),
+                    }))
+                })
+            }
+            "forge" => {
+                let blob = hex::decode(arg(args, 2, "blob hex")?.trim())?;
+                let kind = arg(args, 3, "forgery")?;
+                let tx = decode_any(&blob)?;
+                in_numbering(&tx.clone(), || forged(scheme, tx, &kind))
+            }
+            _ => {
+                let p = scheme.prefix();
+                Err(format!(
+                    "unknown command {cmd}: {p}-keygen | {p}-derive | {p}-sign | {p}-msign | \
+                     {p}-multisign | {p}-batch | {p}-claim | {p}-verify | {p}-forge"
+                )
+                .into())
+            }
+        }?;
+        Ok(match stream {
+            Some(stream) => merged(out, &stream.report()),
+            None => out,
+        })
+    }
+}
+
 /// Where a command's transaction JSON is, for the commands that encode one.
 fn tx_json_arg(cmd: &str) -> Option<usize> {
     match cmd {
@@ -1634,6 +2225,15 @@ fn run_command(args: &[String]) -> Result<Value> {
         return falcon_mode::run(&cmd, args);
         #[cfg(not(feature = "falcon"))]
         return Err(format!("{cmd}: the Falcon commands need --features falcon").into());
+    }
+    if cmd.starts_with("mldsa65-") || cmd.starts_with("slhdsa-") {
+        #[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+        return scheme_mode::run(&cmd, args);
+        #[cfg(not(any(feature = "mldsa65", feature = "slhdsa")))]
+        return Err(format!(
+            "{cmd}: the ML-DSA-65 and SLH-DSA commands need --features mldsa65 or slhdsa"
+        )
+        .into());
     }
     // AlphaNet's numbering chosen by the options: every other command runs under it.
     if let Some(defs) = &chosen {
@@ -1995,7 +2595,7 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
              multisign | encode | batch-signers | channel-claim | claim-verify | validator-token | \
-             manifest-revoke | uov-* | falcon-*"
+             manifest-revoke | uov-* | falcon-* | mldsa65-* | slhdsa-*"
         )
         .into()),
     }
@@ -2261,6 +2861,139 @@ mod tests {
             );
             assert_eq!(v["numbering"], numbering);
         }
+    }
+
+    /// The drill commands of one new key type (`mldsa65-*` or `slhdsa-*`),
+    /// end to end under AlphaNet's numbering: keys, a single signature that
+    /// verifies, the forgeries `xrpld` must refuse, a multi-signature, a
+    /// BatchSigner and a claim; `--random` reproduces a signature.
+    #[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+    fn drill_commands_work(prefix: &str, key_type: &str, draw: usize, key_len: usize) {
+        let cmd = |verb: &str| format!("{prefix}-{verb}");
+        let keys = ok(&[&cmd("keygen")]);
+        let seed = text(&keys, "seed");
+        assert_eq!(keys["key_type"], key_type);
+        assert_eq!(keys["public_key_len"], key_len);
+        let derived = ok(&[&cmd("derive"), &seed]);
+        assert_eq!(derived, keys);
+        let address = text(&keys, "address");
+
+        let tx = json!({"TransactionType": "Payment", "Account": address,
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1000000",
+            "Fee": "12", "Sequence": 5, "NetworkID": 24100})
+        .to_string();
+        let signed = ok(&[&cmd("sign"), &seed, &tx]);
+        assert_eq!(signed["numbering"], "alphanet");
+        assert_eq!(signed["verify"], json!(true));
+        let blob = text(&signed, "tx_blob");
+        let verified = ok(&[&cmd("verify"), &blob]);
+        assert_eq!(verified["verify"], json!(true));
+        assert_eq!(verified["reencodes_to_same_blob"], json!(true));
+        assert_eq!(verified[format!("is_{prefix}_key")], json!(true));
+        assert_eq!(verified["signing_pub_key_len"], key_len);
+        assert_eq!(verified["hash"], signed["hash"]);
+
+        let mut kinds = vec!["flip", "truncate"];
+        if key_len == 33 {
+            kinds.push("key-header");
+        } else {
+            assert!(call(&[&cmd("forge"), &blob, "key-header"]).is_err());
+        }
+        for kind in kinds {
+            let forged = ok(&[&cmd("forge"), &blob, kind]);
+            assert_ne!(forged["sdk_verify"], json!(true), "{kind}");
+            assert_ne!(forged["hash"], signed["hash"]);
+        }
+
+        // The same --random gives the same signature; another, another.
+        let random = "5A".repeat(draw);
+        let one = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
+        let two = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
+        assert_eq!(one["tx_blob"], two["tx_blob"]);
+        assert_eq!(
+            (one["random_used"].clone(), one["random_left"].clone()),
+            (json!(draw), json!(0))
+        );
+        assert_ne!(one["tx_blob"], signed["tx_blob"]);
+        assert!(call(&[&cmd("sign"), "--random", "5A", &seed, &tx]).is_err());
+
+        let entry = ok(&[&cmd("msign"), &seed, &tx]);
+        assert_eq!(entry["Signer"]["Account"], json!(address));
+        let other = text(&ok(&[&cmd("keygen")]), "seed");
+        let multi = ok(&[
+            &cmd("multisign"),
+            &json!({"TransactionType": "AccountSet",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "36",
+                "Sequence": 2, "NetworkID": 24100})
+            .to_string(),
+            &format!("{seed}:{key_type}"),
+            &format!("{other}:{key_type}"),
+        ]);
+        assert_eq!(multi["verify"], json!(true));
+        assert_eq!(multi["numbering"], "alphanet");
+
+        let inner = |seq: u32| {
+            json!({"RawTransaction": {"TransactionType": "Payment",
+                "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Destination": address,
+                "Amount": "1000", "Sequence": seq, "Fee": "0", "Flags": 0x4000_0000u32,
+                "SigningPubKey": "", "NetworkID": 24100}})
+        };
+        let outer_seed = "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r";
+        let mut both = vec![inner(7)];
+        both.push(
+            json!({"RawTransaction": {"TransactionType": "Payment", "Account": address,
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1000",
+            "Sequence": 6, "Fee": "0", "Flags": 0x4000_0000u32, "SigningPubKey": "",
+            "NetworkID": 24100}}),
+        );
+        let batch_json = json!({"TransactionType": "Batch",
+            "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "100", "Sequence": 6,
+            "Flags": 0x0001_0000, "NetworkID": 24100, "RawTransactions": both});
+        let batch = ok(&[
+            &cmd("batch"),
+            outer_seed,
+            "ed25519",
+            &batch_json.to_string(),
+            &format!("{seed}:{key_type}:{address}"),
+        ]);
+        assert_eq!(batch["batch_signers_verify"], json!(true));
+        assert_eq!(batch["numbering"], "alphanet");
+
+        let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+        let claim = ok(&[&cmd("claim"), &seed, channel, "1000000"]);
+        assert_eq!(claim["verify"], json!(true));
+        assert_eq!(claim["address"], json!(address));
+    }
+
+    #[cfg(feature = "mldsa65")]
+    #[test]
+    fn mldsa65_drill_commands() {
+        drill_commands_work("mldsa65", "ml-dsa-65", 32, 1952);
+        let keys = ok(&["mldsa65-keygen"]);
+        assert_eq!(keys["node_public"], Value::Null);
+        assert_eq!(keys["manifest_entry_index"], Value::Null);
+        assert_eq!(text(&keys, "account_public").len(), 2673);
+    }
+
+    #[cfg(feature = "slhdsa")]
+    #[test]
+    fn slhdsa_drill_commands() {
+        drill_commands_work("slhdsa", "sphincs", 16, 33);
+        let keys = ok(&["slhdsa-derive", "sp6JdwovBCsiwnMhXuvZGZtPUoGVj"]);
+        assert_eq!(keys["address"], "rttzSwqc7szsNFgPoRFk1qgwMajehKCXV");
+        assert_eq!(
+            keys["node_public"],
+            "nHTEjgDGhSz1YtHsP7ePTH18dbUadWi9QoxuL9EAWTnRQDcXzJRp"
+        );
+    }
+
+    #[cfg(not(all(feature = "mldsa65", feature = "slhdsa")))]
+    #[test]
+    fn a_new_key_type_needs_its_feature() {
+        #[cfg(not(feature = "mldsa65"))]
+        assert!(call(&["mldsa65-keygen"]).is_err());
+        #[cfg(not(feature = "slhdsa"))]
+        assert!(call(&["slhdsa-keygen"]).is_err());
     }
 
     #[test]
