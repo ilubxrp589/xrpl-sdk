@@ -438,8 +438,9 @@ pub fn classic_to_x_address(
 
 /// The signature scheme of a key. Written as `rippled`'s `key_type` writes
 /// it (`"ed25519"`, `"secp256k1"`, with the `pq` feature `"dilithium"` and
-/// `"uov"`, and with the `falcon` feature `"falcon"`): by `Display`, `FromStr`
-/// and serde.
+/// `"uov"`, with the `falcon` feature `"falcon"`, with the `slhdsa` feature
+/// `"sphincs"` and with the `mldsa65` feature `"ml-dsa-65"`): by `Display`,
+/// `FromStr` and serde.
 ///
 /// ```
 /// use xrpl_core::address::KeyType;
@@ -521,6 +522,51 @@ pub enum KeyType {
     /// ```
     #[cfg(feature = "falcon")]
     Falcon,
+    /// SLH-DSA-SHA2-128s (FIPS 205, the standard form of SPHINCS+), the
+    /// post-quantum scheme XRPLF's `xrplf/alphanet-slh-dsa` branch of `xrpld`
+    /// and the AlphaNet test network call `sphincs` (`KeyType::Sphincs = 6`,
+    /// internal, never on the wire). It is in no `rippled` release: a ledger
+    /// takes these keys only where the `QuantumSphincs` amendment is enabled.
+    /// Needs the `slhdsa` feature; see [`crypto::slhdsa`](crate::crypto::slhdsa).
+    ///
+    /// A sphincs seed is an ordinary `s…` seed (the secp256k1 prefix, `0x21`),
+    /// as for dilithium: the key type is always given with the seed. The
+    /// public key is 33 bytes, `F5` and the FIPS 205 key; the address hashes
+    /// all 33.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("sphincs".parse::<KeyType>()?, KeyType::Sphincs);
+    /// assert_eq!(KeyType::Sphincs.to_string(), "sphincs");
+    /// assert_eq!(serde_json::to_string(&KeyType::Sphincs)?, r#""sphincs""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "slhdsa")]
+    Sphincs,
+    /// ML-DSA-65 (FIPS 204), the post-quantum scheme XRPLF's
+    /// `xrplf/alphanet-ml-dsa-65` branch of `xrpld` and the AlphaNet test
+    /// network call `ml-dsa-65` (`KeyType::MLDSA65 = 8`, internal, never on
+    /// the wire). It is in no `rippled` release: a ledger takes these keys
+    /// only where the `QuantumMLDSA65` amendment is enabled, and only as
+    /// account keys (never in a manifest). Needs the `mldsa65` feature; see
+    /// [`crypto::mldsa65`](crate::crypto::mldsa65).
+    ///
+    /// An ml-dsa-65 seed is an ordinary `s…` seed (the secp256k1 prefix,
+    /// `0x21`): the key type is always given with the seed. The public key
+    /// is the raw 1952 bytes; the address hashes all of them.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("ml-dsa-65".parse::<KeyType>()?, KeyType::MlDsa65);
+    /// assert_eq!(KeyType::MlDsa65.to_string(), "ml-dsa-65");
+    /// assert_eq!(serde_json::to_string(&KeyType::MlDsa65)?, r#""ml-dsa-65""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "mldsa65")]
+    #[serde(rename = "ml-dsa-65")]
+    MlDsa65,
 }
 
 impl core::fmt::Display for KeyType {
@@ -534,6 +580,10 @@ impl core::fmt::Display for KeyType {
             KeyType::Uov => "uov",
             #[cfg(feature = "falcon")]
             KeyType::Falcon => "falcon",
+            #[cfg(feature = "slhdsa")]
+            KeyType::Sphincs => "sphincs",
+            #[cfg(feature = "mldsa65")]
+            KeyType::MlDsa65 => "ml-dsa-65",
         })
     }
 }
@@ -543,7 +593,8 @@ impl core::str::FromStr for KeyType {
 
     /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
     /// `"dilithium"` and `"uov"`; with the `falcon` feature, also
-    /// `"falcon"`), in any case.
+    /// `"falcon"`; with `slhdsa`, `"sphincs"`; with `mldsa65`,
+    /// `"ml-dsa-65"`), in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
@@ -562,18 +613,50 @@ impl core::str::FromStr for KeyType {
             if s.eq_ignore_ascii_case("falcon") {
                 return Ok(KeyType::Falcon);
             }
-            #[cfg(feature = "falcon")]
-            const EXPECTED: &str =
-                "\"ed25519\", \"secp256k1\", \"dilithium\", \"uov\" or \"falcon\"";
-            #[cfg(all(feature = "pq", not(feature = "falcon")))]
-            const EXPECTED: &str = "\"ed25519\", \"secp256k1\", \"dilithium\" or \"uov\"";
-            #[cfg(not(feature = "pq"))]
-            const EXPECTED: &str = "\"ed25519\" or \"secp256k1\"";
+            #[cfg(feature = "slhdsa")]
+            if s.eq_ignore_ascii_case("sphincs") {
+                return Ok(KeyType::Sphincs);
+            }
+            #[cfg(feature = "mldsa65")]
+            if s.eq_ignore_ascii_case("ml-dsa-65") {
+                return Ok(KeyType::MlDsa65);
+            }
             Err(CoreError::ValidationError(format!(
-                "a key type is {EXPECTED}, not {s:?}"
+                "a key type is {}, not {s:?}",
+                expected_key_types()
             )))
         }
     }
+}
+
+/// The key type names `FromStr` reads, quoted, for its error message:
+/// `"ed25519" or "secp256k1"`, and the others the features add, in
+/// `xrpld`'s `KeyType` order.
+fn expected_key_types() -> String {
+    let names: &[&str] = &[
+        "ed25519",
+        "secp256k1",
+        #[cfg(feature = "pq")]
+        "dilithium",
+        #[cfg(feature = "pq")]
+        "uov",
+        #[cfg(feature = "falcon")]
+        "falcon",
+        #[cfg(feature = "slhdsa")]
+        "sphincs",
+        #[cfg(feature = "mldsa65")]
+        "ml-dsa-65",
+    ];
+    let mut out = String::new();
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push_str(if i + 1 == names.len() { " or " } else { ", " });
+        }
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
+    }
+    out
 }
 
 /// Encode a 16-byte seed to base58check.
@@ -605,6 +688,12 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
         // Nor a falcon seed (xrplf/falcon's Seed.cpp is develop's).
         #[cfg(feature = "falcon")]
         KeyType::Falcon => &[0x21],
+        // Nor a sphincs or an ml-dsa-65 seed: AlphaNet's Seed.h writes every
+        // seed as a FamilySeed token (TokenType::FamilySeed = 33).
+        #[cfg(feature = "slhdsa")]
+        KeyType::Sphincs => &[0x21],
+        #[cfg(feature = "mldsa65")]
+        KeyType::MlDsa65 => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.
@@ -713,6 +802,16 @@ fn decode_seed_bytes(seed: &str) -> Result<([u8; 16], KeyType), CoreError> {
 /// (`tokens.cpp:305-337` of XRPLF's `xrplf/falcon`; the six AlphaNet
 /// validator keys are such `hf…` tokens).
 ///
+/// With the `slhdsa` feature, a 33-byte SLH-DSA-SHA2-128s public key (`F5`
+/// first) takes both public kinds (`n…`, `a…`, 52 characters, as a 33-byte
+/// classical key) and its 64-byte secret key both secret kinds (94
+/// characters). With the `mldsa65` feature, a 1952-byte ML-DSA-65 public key
+/// takes [`AccountPublic`](Self::AccountPublic) only (2673 characters,
+/// `p…`); it has no node token, and its 4032-byte secret key no token at all
+/// (`maxTokenPayload`, `tokens.cpp:306-321` of AlphaNet's build: the payload
+/// limits are 1312 bytes for `NodePublic`, 1952 for `AccountPublic`, 2560
+/// for the secret kinds).
+///
 /// ```
 /// use xrpl_core::address::{decode_key_token, encode_key_token, KeyToken};
 ///
@@ -784,6 +883,10 @@ impl KeyToken {
     /// every key token). A longer string cannot hold a key of a length the
     /// token takes, so nothing valid is lost; it is refused before decoding.
     ///
+    /// With the `mldsa65` feature, an [`AccountPublic`](Self::AccountPublic)
+    /// token is read up to 2673 characters, the length of an ML-DSA-65 key's
+    /// (AlphaNet's `maxTokenChars`, `tokens.cpp:323-338`).
+    ///
     /// ```
     /// use xrpl_core::address::KeyToken;
     ///
@@ -793,6 +896,8 @@ impl KeyToken {
     pub const fn max_len(self) -> usize {
         if self.is_secret() {
             3503
+        } else if cfg!(feature = "mldsa65") && matches!(self, KeyToken::AccountPublic) {
+            2673
         } else {
             1799
         }
@@ -822,12 +927,37 @@ pub const MAX_KEY_TOKEN_LEN: usize = 3503;
 /// `falcon` feature, also a public key of 897 bytes starting `0x09` and a
 /// secret key of 1281 bytes, whatever its first byte (`parseBase58`,
 /// `PublicKey.cpp` and `SecretKey.cpp:460-473` of `xrplf/falcon`).
+///
+/// With the `slhdsa` feature, also a public key of 33 bytes starting `0xF5`
+/// and a secret key of 64 bytes, for every kind (`parseBase58`,
+/// `PublicKey.cpp:106-114` and `SecretKey.cpp:1230-1235` of AlphaNet's
+/// build). With the `mldsa65` feature, also a public key of 1952 bytes for an
+/// `AccountPublic` token only; a `NodePublic` token refuses one (its payload
+/// stops at 1312 bytes), and no secret token takes a 4032-byte ML-DSA-65
+/// secret key (theirs stop at 2560).
 #[cfg(feature = "pq")]
 fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
     use crate::crypto::dilithium::{PUBLIC_KEY_LEN, SECRET_KEY_LEN};
     #[cfg(feature = "falcon")]
     if falcon_token_key(kind, key) {
         return Ok(());
+    }
+    #[cfg(feature = "slhdsa")]
+    if (kind.is_secret() && key.len() == crate::crypto::slhdsa::SECRET_KEY_LEN)
+        || (!kind.is_secret() && crate::crypto::slhdsa::is_public_key(key))
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "mldsa65")]
+    if !kind.is_secret() && crate::crypto::mldsa65::is_public_key(key) {
+        return if kind == KeyToken::AccountPublic {
+            Ok(())
+        } else {
+            Err(CoreError::ValidationError(String::from(
+                "a 1952-byte (ML-DSA-65) key is an account key: it has an AccountPublic token \
+                 and no NodePublic token",
+            )))
+        };
     }
     #[cfg(feature = "falcon")]
     if !kind.is_secret() && key.len() == crate::crypto::falcon::PUBLIC_KEY_LEN {
@@ -849,7 +979,12 @@ fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
         })
     } else if key.len() == 33 {
         Err(CoreError::ValidationError(String::from(
-            "a 33-byte public key starts 0x02 or 0x03 (secp256k1) or 0xED (Ed25519)",
+            if cfg!(feature = "slhdsa") {
+                "a 33-byte public key starts 0x02 or 0x03 (secp256k1), 0xED (Ed25519) or 0xF5 \
+             (SLH-DSA-SHA2-128s)"
+            } else {
+                "a 33-byte public key starts 0x02 or 0x03 (secp256k1) or 0xED (Ed25519)"
+            },
         )))
     } else {
         Err(CoreError::InvalidKeyLength {
@@ -885,7 +1020,10 @@ fn falcon_token_key(kind: KeyToken, key: &[u8]) -> bool {
 /// `n` or `a`, as a 33-byte key does), and a 2560-byte secret key 3503
 /// characters starting `a`. A Falcon-512 public key always gives 1232
 /// characters (`hf…` as a node key, `ht…` as an account key), and a
-/// Falcon-512 secret key 1756 (`L9…`, `ML…`).
+/// Falcon-512 secret key 1756 (`L9…`, `ML…`). With the `slhdsa` feature an
+/// SLH-DSA public key gives 52 characters and its 64-byte secret key 94;
+/// with the `mldsa65` feature an ML-DSA-65 public key gives an
+/// `AccountPublic` token of 2673 characters (and no other token).
 ///
 /// ```
 /// use xrpl_core::address::{encode_key_token, KeyToken};

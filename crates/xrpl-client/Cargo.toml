@@ -67,6 +67,12 @@ pq = ["xrpl-core/pq"]
 # Post-quantum keys: Falcon-512, `KeyType::Falcon` (halcyon-xrpl-core's
 # `falcon`; builds C code).
 falcon = ["pq", "xrpl-core/falcon"]
+# Post-quantum keys: ML-DSA-65, `KeyType::MlDsa65` (halcyon-xrpl-core's
+# `mldsa65`; AlphaNet, account keys only).
+mldsa65 = ["pq", "xrpl-core/mldsa65"]
+# Post-quantum keys: SLH-DSA-SHA2-128s, `KeyType::Sphincs` (halcyon-xrpl-core's
+# `slhdsa`; AlphaNet).
+slhdsa = ["pq", "xrpl-core/slhdsa"]
 
 [lints]
 workspace = true

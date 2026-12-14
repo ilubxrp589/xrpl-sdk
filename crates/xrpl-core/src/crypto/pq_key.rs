@@ -490,9 +490,10 @@ pub fn is_validator_reference(bytes: &[u8]) -> bool {
 /// the key id of an account reference, or the account ID of a key the
 /// ledger takes (33 bytes starting `ED`, `02` or `03`, or 1312 bytes; with
 /// the `falcon` feature, also 897 bytes starting `09`, as AlphaNet's
-/// `signingKeyAccountID` takes any key its `publicKeyType` knows). Any
-/// other bytes, a key form and a validator reference among them, name no
-/// account.
+/// `signingKeyAccountID` takes any key its `publicKeyType` knows; with
+/// `slhdsa`, 33 bytes starting `F5`; with `mldsa65`, 1952 bytes,
+/// `PQPublicKey.cpp:403-412` of AlphaNet's build). Any other bytes, a key
+/// form and a validator reference among them, name no account.
 ///
 /// ```
 /// use xrpl_core::crypto::pq_key::{account_reference, signing_key_account_id};
@@ -516,6 +517,14 @@ pub fn signing_key_account_id(signing_key: &[u8]) -> Option<[u8; 20]> {
         _ if signing_key.len() == PUBLIC_KEY_LEN => Some(public_key_to_account_id(signing_key)),
         #[cfg(feature = "falcon")]
         _ if super::falcon::is_public_key(signing_key) => {
+            Some(public_key_to_account_id(signing_key))
+        }
+        #[cfg(feature = "slhdsa")]
+        _ if super::slhdsa::is_public_key(signing_key) => {
+            Some(public_key_to_account_id(signing_key))
+        }
+        #[cfg(feature = "mldsa65")]
+        _ if super::mldsa65::is_public_key(signing_key) => {
             Some(public_key_to_account_id(signing_key))
         }
         _ => None,

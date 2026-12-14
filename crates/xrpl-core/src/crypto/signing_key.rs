@@ -21,7 +21,10 @@ use alloc::vec::Vec;
 /// the `pq` feature, an ML-DSA-44 (dilithium) key signs the data itself
 /// (FIPS 204 pure ML-DSA with an empty context) and returns 2420 bytes; with
 /// the `falcon` feature, a Falcon-512 key signs the data itself too and
-/// returns a padded 666-byte signature. A
+/// returns a padded 666-byte signature; with the `mldsa65` feature, an
+/// ML-DSA-65 key signs the data itself (pure, empty context) and returns
+/// 3309 bytes; with the `slhdsa` feature, an SLH-DSA-SHA2-128s key signs the
+/// data itself (pure, empty context) and returns 7856 bytes. A
 /// secp256k1 signature with a high S is fine: the signing functions turn it
 /// into the low-S form `rippled` requires.
 ///
@@ -293,7 +296,10 @@ impl SigningKey for Keypair {
 /// form and the 33-byte validator reference are not signing keys
 /// (`STTx.cpp:451-453`). With the `falcon` feature, also 897 bytes starting
 /// `0x09` (Falcon-512, `keyAlgorithmOf`, `KeyAlgorithm.cpp:31-42` of
-/// `xrplf/falcon`; Falcon has no reference form).
+/// `xrplf/falcon`; Falcon has no reference form). With the `slhdsa` feature,
+/// also 33 bytes starting `0xF5` (SLH-DSA-SHA2-128s), and with the `mldsa65`
+/// feature 1952 bytes (ML-DSA-65, by its length alone): `publicKeyType`,
+/// `PublicKey.cpp:293-294, 314-315` of AlphaNet's build.
 ///
 /// A weak Ed25519 key ([`is_weak_public_key`](super::ed25519::is_weak_public_key):
 /// a point of small order, or a `y` that is not reduced) is refused: anyone
@@ -314,9 +320,13 @@ pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> 
         _ if public_key.len() == super::dilithium::PUBLIC_KEY_LEN => Ok(public_key),
         #[cfg(feature = "falcon")]
         _ if super::falcon::is_public_key(public_key) => Ok(public_key),
+        #[cfg(feature = "slhdsa")]
+        _ if super::slhdsa::is_public_key(public_key) => Ok(public_key),
+        #[cfg(feature = "mldsa65")]
+        _ if super::mldsa65::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if super::pq_key::account_reference_key_id(public_key).is_some() => Ok(public_key),
-        _ => Err(CoreError::SigningKeyFailed(UNTAKEN_PUBLIC_KEY.into())),
+        _ => Err(CoreError::SigningKeyFailed(untaken_public_key().into())),
     }
 }
 
@@ -370,18 +380,28 @@ const WEAK_ED25519_KEY: &str = "its public key is a weak Ed25519 key (a point of
 
 /// Why [`checked_public_key`] refuses a key.
 #[cfg(all(feature = "std", not(feature = "pq")))]
-const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
-                                  0x02 / 0x03 (a compressed secp256k1 key)";
-#[cfg(all(feature = "std", feature = "pq", not(feature = "falcon")))]
-const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
-                                  0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
-                                  (ML-DSA-44), nor a 21-byte account reference (F1 and a key \
-                                  id)";
-#[cfg(feature = "falcon")]
-const UNTAKEN_PUBLIC_KEY: &str = "its public key is not 33 bytes starting 0xED (Ed25519) or \
-                                  0x02 / 0x03 (a compressed secp256k1 key), nor 1312 bytes \
-                                  (ML-DSA-44), nor 897 bytes starting 0x09 (Falcon-512), nor \
-                                  a 21-byte account reference (F1 and a key id)";
+fn untaken_public_key() -> &'static str {
+    "its public key is not 33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 (a compressed \
+     secp256k1 key)"
+}
+
+/// Why [`checked_public_key`] refuses a key: every key the features take,
+/// in turn.
+#[cfg(all(feature = "std", feature = "pq"))]
+fn untaken_public_key() -> String {
+    let taken: &[&str] = &[
+        "33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 (a compressed secp256k1 key)",
+        "1312 bytes (ML-DSA-44)",
+        #[cfg(feature = "falcon")]
+        "897 bytes starting 0x09 (Falcon-512)",
+        #[cfg(feature = "slhdsa")]
+        "33 bytes starting 0xF5 (SLH-DSA-SHA2-128s)",
+        #[cfg(feature = "mldsa65")]
+        "1952 bytes (ML-DSA-65)",
+        "a 21-byte account reference (F1 and a key id)",
+    ];
+    format!("its public key is not {}", taken.join(", nor "))
+}
 
 /// Whether `public_key` is a compressed secp256k1 key (33 bytes starting
 /// `0x02` or `0x03`), whose signatures are DER and must be low-S.
@@ -392,7 +412,7 @@ fn is_secp256k1(public_key: &[u8]) -> bool {
 
 /// A key's signature over `data`, made ready to use: a secp256k1 signature
 /// in the low-S form `rippled` requires (some KMS return a high S); an
-/// Ed25519, ML-DSA-44 or Falcon-512 signature as it is. With `check`, it must also
+/// Ed25519 or post-quantum signature as it is. With `check`, it must also
 /// verify against `public_key`, the key's verifying key (one
 /// [`checked_keys`] took).
 #[cfg(feature = "std")]
@@ -410,8 +430,8 @@ pub(crate) fn finished_signature(
     };
     if check && !verify_signing_data(public_key, data, &signature)? {
         return Err(CoreError::SigningKeyFailed(
-            "its signature does not verify against its public key (an Ed25519, ML-DSA-44 or \
-             Falcon-512 key signs the data itself; a secp256k1 key signs SHA-512Half of the \
+            "its signature does not verify against its public key (an Ed25519 or \
+             post-quantum key signs the data itself; a secp256k1 key signs SHA-512Half of the \
              data)"
                 .into(),
         ));

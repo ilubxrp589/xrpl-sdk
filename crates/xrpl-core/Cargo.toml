@@ -37,6 +37,19 @@ pq = ["dep:ml-dsa", "dep:shake", "dep:xrpl-uov"]
 # through halcyon-xrpl-falcon), so it needs a C compiler. The XRP Ledger
 # takes these keys only where the `QuantumFalcon` amendment is enabled.
 falcon = ["pq", "std", "dep:xrpl-falcon"]
+# Post-quantum keys: ML-DSA-65 (FIPS 204), `KeyType::MlDsa65`, as XRPLF's
+# `xrplf/alphanet-ml-dsa-65` branch and the AlphaNet test network define them
+# (key type "ml-dsa-65"). Experimental and off by default; pure Rust (the
+# `ml-dsa` crate `pq` already brings). An account key only: the XRP Ledger
+# takes these keys only where the `QuantumMLDSA65` amendment is enabled, and
+# never in a manifest or as a node's key.
+mldsa65 = ["pq"]
+# Post-quantum keys: SLH-DSA-SHA2-128s (FIPS 205), `KeyType::Sphincs`, as
+# XRPLF's `xrplf/alphanet-slh-dsa` branch and the AlphaNet test network define
+# them (key type "sphincs"). Experimental and off by default; pure Rust
+# (RustCrypto's `slh-dsa`). The XRP Ledger takes these keys only where the
+# `QuantumSphincs` amendment is enabled.
+slhdsa = ["pq", "dep:slh-dsa"]
 
 [dependencies]
 serde = { workspace = true }
@@ -67,6 +80,11 @@ shake = { version = "0.1", default-features = false, optional = true }
 xrpl-uov = { package = "halcyon-xrpl-uov", path = "../xrpl-uov", version = "0.9.2", optional = true }
 # Falcon-512 (the `falcon` feature): the C code xrpld compiles, behind a safe API.
 xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../xrpl-falcon", version = "0.9.2", optional = true }
+# SLH-DSA-SHA2-128s (the `slhdsa` feature). Pinned exactly: the SDK derives an
+# XRPL key with its `slh_keygen_internal` (FIPS 205 Algorithm 18), which the
+# crate publishes for test vectors outside its SemVer promise. `zeroize` wipes
+# the secret seeds on drop; no `alloc` (the SDK copies the bytes out itself).
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
 
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }
@@ -81,7 +99,8 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"],
 serde_json = { workspace = true }
 # A second, independent ML-DSA implementation: the `pq` tests check that
 # ml-dsa and fips204 derive the same keys.
-fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-44"] }
+# The `mldsa65` tests check ML-DSA-65 the same way.
+fips204 = { version = "=0.5.0", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
 # SHA-3 and SHAKE, for the HashML-DSA groups of NIST's ACVP vectors (the
 # `pq` tests build their pre-hashed messages; the SDK never pre-hashes).
 sha3 = { version = "0.10", default-features = false }
@@ -96,5 +115,5 @@ name = "pq_referee"
 required-features = ["pq"]
 
 [package.metadata.docs.rs]
-features = ["std", "pq", "falcon"]
+features = ["std", "pq", "falcon", "mldsa65", "slhdsa"]
 rustdoc-args = ["--cfg", "docsrs"]

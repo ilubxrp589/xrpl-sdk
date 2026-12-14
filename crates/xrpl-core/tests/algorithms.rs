@@ -75,10 +75,14 @@ fn five_key_types() {
         assert_eq!(serde_json::to_value(key_type).unwrap(), json!(text));
     }
     let refused = "rsa".parse::<KeyType>().unwrap_err().to_string();
-    assert!(
-        refused.contains(r#""ed25519", "secp256k1", "dilithium", "uov" or "falcon""#),
-        "{refused}"
-    );
+    // With `slhdsa` or `mldsa65` too, the refusal names their key types after
+    // these five.
+    let five = if cfg!(any(feature = "slhdsa", feature = "mldsa65")) {
+        r#""ed25519", "secp256k1", "dilithium", "uov", "falcon""#
+    } else {
+        r#""ed25519", "secp256k1", "dilithium", "uov" or "falcon""#
+    };
+    assert!(refused.contains(five), "{refused}");
 }
 
 /// Each key signs the signing data itself and verifies with its verifying

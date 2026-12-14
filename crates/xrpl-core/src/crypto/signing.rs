@@ -339,7 +339,8 @@ impl Keypair {
     /// valid key, which has no real chance of happening (see
     /// [`secp256k1::derive_keypair`](super::secp256k1::derive_keypair)). An
     /// Ed25519 seed always derives, and so do a dilithium or a UOV seed (the
-    /// `pq` feature) and a falcon seed (the `falcon` feature).
+    /// `pq` feature), a falcon seed (the `falcon` feature), a sphincs seed
+    /// (the `slhdsa` feature) and an ml-dsa-65 seed (the `mldsa65` feature).
     ///
     /// A UOV seed derives as `xrpld`'s `generateKeyPair(KeyType::UOV, seed)`:
     /// the 32-byte secret is SHA-512Half of the 16 bytes
@@ -360,6 +361,10 @@ impl Keypair {
             }
             #[cfg(feature = "falcon")]
             KeyType::Falcon => super::falcon::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "slhdsa")]
+            KeyType::Sphincs => super::slhdsa::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "mldsa65")]
+            KeyType::MlDsa65 => super::mldsa65::derive_keypair(&seed.bytes)?,
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
@@ -414,7 +419,9 @@ impl Keypair {
 
     /// A keypair from a secret key (32 bytes; with the `pq` feature, 2560 for
     /// a dilithium key, and for a UOV key its 32-byte seed; with the `falcon`
-    /// feature, 1281 for a falcon key); the public key is derived from it.
+    /// feature, 1281 for a falcon key; with `slhdsa`, 64 for a sphincs key;
+    /// with `mldsa65`, 4032 for an ml-dsa-65 key); the public key is derived
+    /// from it.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -434,7 +441,9 @@ impl Keypair {
     /// [`CoreError::SigningFailed`] if it is not a well-formed ML-DSA-44
     /// secret key (see `dilithium::public_key`); for falcon (1281 bytes),
     /// [`CoreError::SigningFailed`] if it is not a Falcon-512 secret key
-    /// (see `falcon::public_key`).
+    /// (see `falcon::public_key`); for sphincs (64 bytes) and ml-dsa-65 (4032
+    /// bytes), [`CoreError::SigningFailed`] if it does not give its own public
+    /// key (see `slhdsa::public_key`, `mldsa65::public_key`).
     pub fn from_private_key(key_type: KeyType, private_key: &[u8]) -> Result<Self, CoreError> {
         let public_key = match key_type {
             KeyType::Ed25519 => super::ed25519::public_key(private_key)?,
@@ -448,6 +457,10 @@ impl Keypair {
             }
             #[cfg(feature = "falcon")]
             KeyType::Falcon => super::falcon::public_key(private_key)?,
+            #[cfg(feature = "slhdsa")]
+            KeyType::Sphincs => super::slhdsa::public_key(private_key)?,
+            #[cfg(feature = "mldsa65")]
+            KeyType::MlDsa65 => super::mldsa65::public_key(private_key)?,
         };
         Ok(Self {
             private_key: private_key.to_vec(),
@@ -462,7 +475,8 @@ impl Keypair {
     /// raw 1312 bytes of a dilithium key, and for a UOV key the 21-byte
     /// account reference `F1` ‖ key id, which a transaction carries in place
     /// of the key; with the `falcon` feature, the raw 897 bytes of a falcon
-    /// key).
+    /// key; with `slhdsa`, the 33 bytes `F5` ‖ key of a sphincs key; with
+    /// `mldsa65`, the raw 1952 bytes of an ml-dsa-65 key).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -564,7 +578,10 @@ impl Keypair {
     /// (ML-DSA-44, pure, empty context: `dilithium::sign`),
     /// hedged with fresh random bytes, so two signatures over one message
     /// differ; each verifies. So does a falcon key, with the `falcon`
-    /// feature (Falcon-512, padded, 666 bytes: `falcon::sign`).
+    /// feature (Falcon-512, padded, 666 bytes: `falcon::sign`), a sphincs key
+    /// with the `slhdsa` feature (SLH-DSA-SHA2-128s, pure, empty context,
+    /// 7856 bytes: `slhdsa::sign`) and an ml-dsa-65 key with the `mldsa65`
+    /// feature (ML-DSA-65, pure, empty context, 3309 bytes: `mldsa65::sign`).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
@@ -584,6 +601,9 @@ impl Keypair {
     /// feature a dilithium key does not sign ([`CoreError::SigningFailed`]),
     /// since hedged signing needs the operating system's random source. For
     /// a falcon key, as `falcon::sign` (the `falcon` feature implies `std`).
+    /// For a sphincs or an ml-dsa-65 key, as `slhdsa::sign` or
+    /// `mldsa65::sign`; without the `std` feature neither signs, as for
+    /// dilithium.
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
@@ -604,6 +624,20 @@ impl Keypair {
             ))),
             #[cfg(feature = "falcon")]
             KeyType::Falcon => super::falcon::sign(&self.private_key, message),
+            #[cfg(all(feature = "slhdsa", feature = "std"))]
+            KeyType::Sphincs => super::slhdsa::sign(&self.private_key, message),
+            #[cfg(all(feature = "slhdsa", not(feature = "std")))]
+            KeyType::Sphincs => Err(CoreError::SigningFailed(String::from(
+                "SLH-DSA (sphincs) signing is hedged: it needs the operating system's random \
+                 source (the `std` feature)",
+            ))),
+            #[cfg(all(feature = "mldsa65", feature = "std"))]
+            KeyType::MlDsa65 => super::mldsa65::sign(&self.private_key, message),
+            #[cfg(all(feature = "mldsa65", not(feature = "std")))]
+            KeyType::MlDsa65 => Err(CoreError::SigningFailed(String::from(
+                "ML-DSA-65 signing is hedged: it needs the operating system's random source \
+                 (the `std` feature)",
+            ))),
         }
     }
 
@@ -686,6 +720,14 @@ impl fmt::Debug for Keypair {
 /// first byte); its signature is over the data itself (`falcon::verify`:
 /// SHAKE256(nonce ‖ data), exactly 666 bytes).
 ///
+/// With the `slhdsa` feature, a key of 33 bytes starting `0xF5` is a sphincs
+/// (SLH-DSA-SHA2-128s) key, as AlphaNet's `publicKeyType` reads it (without
+/// the feature such a key is read as secp256k1, and refused); its signature
+/// is over the data itself (`slhdsa::verify`: pure, empty context, exactly
+/// 7856 bytes). With the `mldsa65` feature, a key of 1952 bytes is an
+/// ml-dsa-65 key, by its length alone; its signature is over the data
+/// itself (`mldsa65::verify`: pure, empty context, exactly 3309 bytes).
+///
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
 /// ```
@@ -730,6 +772,14 @@ pub fn verify_signing_data(
     #[cfg(feature = "falcon")]
     if super::falcon::is_public_key(public_key) {
         return super::falcon::verify(public_key, data, signature);
+    }
+    #[cfg(feature = "slhdsa")]
+    if super::slhdsa::is_public_key(public_key) {
+        return super::slhdsa::verify(public_key, data, signature);
+    }
+    #[cfg(feature = "mldsa65")]
+    if super::mldsa65::is_public_key(public_key) {
+        return super::mldsa65::verify(public_key, data, signature);
     }
     if public_key.first() == Some(&0xED) {
         super::ed25519::verify(public_key, data, signature)

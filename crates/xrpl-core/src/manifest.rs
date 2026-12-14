@@ -30,6 +30,16 @@
 //! AlphaNet's list publisher and validator manifests. The two keys must
 //! differ.
 //!
+//! On AlphaNet (`alphanet` @`a867de5e6`), with the `slhdsa` feature, either
+//! key may be an SLH-DSA-SHA2-128s key (33 bytes, `F5` first; where
+//! `QuantumSphincs` is enabled): two of them make a manifest of about 15.8
+//! KB, within the bound `xrpld` sets for a manifest in a validator list when
+//! `QuantumSphincs` is enabled (`kMaxSphincsManifestBytes`, 15,928 bytes;
+//! the whole manifest stays within [`MAX_MANIFEST_LEN`]). An ML-DSA-65 key (the
+//! `mldsa65` feature) is an account key only: `xrpld` reads no manifest that
+//! names one (`manifestKey`, `Manifest.cpp:83-85`), so [`sign_manifest`]
+//! refuses one and [`verify_manifest`] answers `false`.
+//!
 //! Under the `OnChainManifests` amendment of that branch, `submit
 //! {"manifest": <hex>}` puts a manifest on the ledger
 //! (`Client::submit_manifest` in `xrpl-client`): `xrpld` builds the
@@ -237,6 +247,12 @@ pub fn revoke_master_key<M: SigningKey + ?Sized>(master: &M) -> Result<Vec<u8>, 
 /// public key is a reference, is held as its key form (its verifying key).
 fn manifest_key<K: SigningKey + ?Sized>(key: &K) -> Result<&[u8], CoreError> {
     let public_key = checked_public_key(key.public_key())?;
+    #[cfg(feature = "mldsa65")]
+    if crate::crypto::mldsa65::is_public_key(public_key) {
+        return Err(CoreError::SigningKeyFailed(
+            "an ML-DSA-65 key is an account key: no manifest holds one (Manifest.cpp:83-85)".into(),
+        ));
+    }
     if public_key.len() == 21 && public_key.first() == Some(&0xF1) {
         #[cfg(feature = "pq")]
         {
@@ -470,6 +486,13 @@ pub fn verify_manifest(bytes: &[u8]) -> Result<bool, CoreError> {
     ) else {
         return Ok(false);
     };
+    // xrpld reads no manifest that names an ML-DSA-65 key (Manifest.cpp:83-85).
+    #[cfg(feature = "mldsa65")]
+    if crate::crypto::mldsa65::is_public_key(&master)
+        || field("SigningPubKey")?.is_some_and(|k| crate::crypto::mldsa65::is_public_key(&k))
+    {
+        return Ok(false);
+    }
     let data = manifest_signing_data(&manifest)?;
     let revoked = sequence == u64::from(REVOKED_SEQUENCE);
     match (field("SigningPubKey")?, field("Signature")?) {

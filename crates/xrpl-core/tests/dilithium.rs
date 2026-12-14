@@ -340,7 +340,15 @@ fn only_key_tokens_read_past_128_characters() {
     for (kind, limit) in [
         (KeyToken::NodePublic, 1799),
         (KeyToken::NodePrivate, 3503),
-        (KeyToken::AccountPublic, 1799),
+        // With `mldsa65`, an AccountPublic token holds a 1952-byte key too.
+        (
+            KeyToken::AccountPublic,
+            if cfg!(feature = "mldsa65") {
+                2673
+            } else {
+                1799
+            },
+        ),
         (KeyToken::AccountSecret, 3503),
     ] {
         assert_eq!(kind.max_len(), limit);
@@ -356,14 +364,16 @@ fn only_key_tokens_read_past_128_characters() {
         );
     }
     // The longest real tokens still decode: every Dilithium token in the file
-    // is exactly at its kind's limit.
+    // is exactly at its kind's limit (1799; with `mldsa65` an AccountPublic
+    // token may be longer, and the Dilithium one is still 1799).
     let dilithium = &tokens["dilithium"];
     for (kind, name) in [
         (KeyToken::NodePublic, "node_public"),
         (KeyToken::AccountPublic, "account_public"),
     ] {
         let token = text(dilithium, name);
-        assert_eq!(token.len(), kind.max_len(), "{name}");
+        assert_eq!(token.len(), 1799, "{name}");
+        assert!(token.len() <= kind.max_len(), "{name}");
         assert!(decode_key_token(kind, token).is_ok(), "{name}");
     }
 }

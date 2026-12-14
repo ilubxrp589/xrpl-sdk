@@ -346,12 +346,13 @@ fn sign_with_rnd(private_key: &[u8], message: &[u8], rnd: &[u8; 32]) -> Result<V
 
 /// The `rnd` of one ML-DSA signature, handed to `ml-dsa` as the random
 /// source it draws it from: 32 bytes, once. Asked for anything else, it
-/// fails rather than give bytes it does not have.
-struct Rnd(Option<Zeroizing<[u8; 32]>>);
+/// fails rather than give bytes it does not have. (ML-DSA-65 signs with it
+/// too, `mldsa65`.)
+pub(super) struct Rnd(pub(super) Option<Zeroizing<[u8; 32]>>);
 
 /// A request [`Rnd`] cannot answer: more than the one 32-byte `rnd`.
 #[derive(Debug)]
-struct RndSpent;
+pub(super) struct RndSpent;
 
 impl core::fmt::Display for RndSpent {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -534,7 +535,7 @@ fn coefficients_in_range(packed: &[u8]) -> bool {
 }
 
 /// SHAKE256 of `data`, `out.len()` bytes of it.
-fn shake256(data: &[u8], out: &mut [u8]) {
+pub(super) fn shake256(data: &[u8], out: &mut [u8]) {
     use shake::{ExtendableOutput, Update, XofReader};
     let mut hasher = shake::Shake256::default();
     hasher.update(data);

@@ -5,10 +5,13 @@
 //! see the `dilithium` module; UOV, `KeyType::Uov`, of XRPLF's UOV
 //! branches and AlphaNet, see the `uov` and `pq_key` modules; and, with the
 //! `falcon` feature, Falcon-512: `KeyType::Falcon`, of XRPLF's `xrplf/falcon`
-//! branch and AlphaNet, see the `falcon` module).
+//! branch and AlphaNet, see the `falcon` module; with the `mldsa65` feature,
+//! ML-DSA-65: `KeyType::MlDsa65`, an AlphaNet account key, see the `mldsa65`
+//! module; with the `slhdsa` feature, SLH-DSA-SHA2-128s: `KeyType::Sphincs`,
+//! of AlphaNet, see the `slhdsa` module).
 //! [`Keypair::sign_signing_data`] signs as `rippled` verifies:
-//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44, UOV and
-//! Falcon-512) over the data itself.
+//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44, UOV,
+//! Falcon-512, ML-DSA-65 and SLH-DSA) over the data itself.
 //! [`channel`] signs and verifies payment channel claims.
 //!
 //! A key can also come from the backups other wallets show:
@@ -38,6 +41,8 @@ pub mod ed25519;
 #[cfg(feature = "falcon")]
 pub mod falcon;
 pub mod hd;
+#[cfg(feature = "mldsa65")]
+pub mod mldsa65;
 pub mod mnemonic;
 #[cfg(feature = "pq")]
 pub mod pq_key;
@@ -48,6 +53,8 @@ pub mod secret_numbers;
 /// Seeds, key pairs and transaction signing.
 pub mod signing;
 pub(crate) mod signing_key;
+#[cfg(feature = "slhdsa")]
+pub mod slhdsa;
 #[cfg(feature = "pq")]
 pub mod uov;
 #[cfg(feature = "std")]

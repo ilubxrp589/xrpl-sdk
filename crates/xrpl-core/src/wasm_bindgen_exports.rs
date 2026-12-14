@@ -283,6 +283,11 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         // does (Falcon-512 over the message itself).
         #[cfg(feature = "falcon")]
         crate::address::KeyType::Falcon => keypair.sign_message(&message),
+        // Nor as sphincs or ml-dsa-65; each would sign as the key pair does.
+        #[cfg(feature = "slhdsa")]
+        crate::address::KeyType::Sphincs => keypair.sign_message(&message),
+        #[cfg(feature = "mldsa65")]
+        crate::address::KeyType::MlDsa65 => keypair.sign_message(&message),
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))

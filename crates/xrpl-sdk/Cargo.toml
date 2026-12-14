@@ -40,6 +40,14 @@ pq = ["xrpl-core/pq", "xrpl-client/pq"]
 # `falcon`). Experimental and off by default; it builds C code (PQClean's
 # falcon-padded-512, the code xrpld compiles), so it needs a C compiler.
 falcon = ["pq", "xrpl-core/falcon", "xrpl-client/falcon"]
+# Post-quantum keys: ML-DSA-65 (FIPS 204), `KeyType::MlDsa65` (halcyon-xrpl-core's
+# `mldsa65`), as the AlphaNet test network defines them: account keys only.
+# Experimental and off by default; pure Rust.
+mldsa65 = ["pq", "xrpl-core/mldsa65", "xrpl-client/mldsa65"]
+# Post-quantum keys: SLH-DSA-SHA2-128s (FIPS 205), `KeyType::Sphincs`
+# (halcyon-xrpl-core's `slhdsa`), as the AlphaNet test network defines them.
+# Experimental and off by default; pure Rust.
+slhdsa = ["pq", "xrpl-core/slhdsa", "xrpl-client/slhdsa"]
 
 [lints]
 workspace = true
