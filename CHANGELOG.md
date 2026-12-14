@@ -222,6 +222,57 @@ may break the API, and says so under "Changed (breaking)").
   - `crates/xrpl-sdk/tests/pq_xrpld.rs`: the client and SDK helpers end to
     end against a standalone `xrpld` when `XRPL_PQ_XRPLD` names one
     (skipped otherwise), recording every submission with `XRPL_PQ_RECORD`.
+- **ML-DSA-65 and SLH-DSA-SHA2-128s keys (experimental): the `mldsa65`
+  and `slhdsa` features (2026-12-13).** Off by default; without them
+  nothing changes. They follow the AlphaNet test network's build
+  (XRPLF/rippled `alphanet` @`a867de5e6`, which composes
+  `xrplf/alphanet-ml-dsa-65` @`2aa8752177` and `xrplf/alphanet-slh-dsa`
+  @`e81ab6cee5`); the XRP Ledger takes these keys only where the
+  `QuantumMLDSA65` or `QuantumSphincs` amendment is enabled
+  (`mldsa65::QUANTUM_MLDSA65`, `slhdsa::QUANTUM_SPHINCS`). Both turn on
+  `pq`. See `docs/post-quantum/mldsa65-slhdsa-2026-12-13.md`.
+  - `KeyType::MlDsa65` (`"ml-dsa-65"`, the `mldsa65` feature): FIPS 204
+    ML-DSA-65 with the `ml-dsa` crate the SDK already uses for ML-DSA-44.
+    A seed derives the key as `xrpld` does (`KeyGen_internal` of
+    SHA-512Half of the 16 seed bytes). The public key is the raw 1952 bytes,
+    told by its length alone; the secret key is the 4032-byte expanded
+    form; signatures are exactly 3309 bytes, pure, with an empty context,
+    hedged. An account key only: an `AccountPublic` token (2673
+    characters), no `NodePublic` or secret token, and no manifest names one
+    (`sign_manifest` refuses one; `verify_manifest` answers `false`).
+  - `KeyType::Sphincs` (`"sphincs"`, the `slhdsa` feature): FIPS 205
+    SLH-DSA-SHA2-128s with RustCrypto's `slh-dsa` 0.2.0, a new optional
+    dependency (pinned exactly: the key generation uses its hidden
+    `slh_keygen_internal`). A seed derives the key as `xrpld` does:
+    SHAKE256 of `"XRPL SLH-DSA-SHA2-128s key"` and the 16 seed bytes gives
+    the 48 bytes `slh_keygen_internal` takes. The public key is 33 bytes,
+    `F5` ‖ PK.seed ‖ PK.root (a 33-byte `F5` key no longer falls through to
+    secp256k1); the secret key 64 bytes; signatures exactly 7856 bytes,
+    pure, with an empty context, hedged with a fresh 16-byte `addrnd`. All
+    four key tokens; manifests may hold one as master or signing key.
+  - Without `std`, neither key signs (no random source for the hedging);
+    both verify.
+  - Both seeds are ordinary family seeds (`0x21`,
+    `Seed::from_base58_with_type`). Both sign the raw signing data of
+    transactions, multi-signatures, `Batch` signatures and payment channel
+    claims (`sign_digest` / `verify_digest` for a 32-byte digest), and the
+    address is RIPEMD-160(SHA-256) of the whole key.
+  - Checked against XRPLF's two saved AlphaNet payments (one per key type:
+    the real signatures verify over the re-encoded signing data, a flipped
+    bit does not, the hash and the account match), xrpl.js's
+    `xrplf/sphincs` fixture (seed, key, address and tokens; slhdsa-c's
+    signature; a payment `xrpld` signed, by hash), `xrpld`'s
+    cross-implementation SLH-DSA signature (reproduced byte for byte from
+    its `addrnd`), NIST's ACVP vectors (ML-DSA-65 keyGen and sigVer;
+    SLH-DSA keyGen, sigGen byte for byte, and sigVer) and a second ML-DSA
+    implementation (`fips204`, test-only, now with `ml-dsa-65`).
+  - The `pq_referee` example gained `mldsa65-*` and `slhdsa-*` commands
+    (`keygen`, `derive`, `sign`, `msign`, `multisign`, `batch`, `claim`,
+    `verify`, `forge`), the drill commands of `falcon-*` with the same
+    answers, and `--random <hex>` for reproducible signatures; every
+    command that takes a key type takes `ml-dsa-65` and `sphincs` too.
+  - A crate that matches on `KeyType` without a wildcard arm does not build
+    once any crate in its build turns on `mldsa65` or `slhdsa`.
 
 ### Changed
 - The `async` signing functions (`sign_transaction_async`,
@@ -237,6 +288,13 @@ may break the API, and says so under "Changed (breaking)").
 - `KeyType` has a new variant with `pq`, `Uov`.
 - `KeyType` has a new variant with `falcon`, `Falcon`; with both, a key type
   that does not parse is refused with a message naming all five.
+- `KeyType` has a new variant with `slhdsa`, `Sphincs`, and one with
+  `mldsa65`, `MlDsa65`; a key type that does not parse is refused with a
+  message naming every key type the build has. With `mldsa65`,
+  `KeyToken::AccountPublic.max_len()` is 2673 (1799 otherwise).
+- A signing key whose signature does not verify against its public key is
+  refused with a message that says "an Ed25519 or post-quantum key signs
+  the data itself" (it named ML-DSA-44 and Falcon-512).
 - `halcyon-xrpl-core`'s `pq` feature takes UOV's AES-128-CTR (`aes`, `ctr`)
   through `halcyon-xrpl-uov` instead of directly; nothing else changes for a
   user of the feature.

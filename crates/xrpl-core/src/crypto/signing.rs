@@ -754,8 +754,8 @@ impl fmt::Debug for Keypair {
 /// for any other, as [`secp256k1::verify`](super::secp256k1::verify):
 /// [`CoreError::InvalidKeyLength`] for a key of the wrong length or prefix,
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
-/// signature that is not DER. A dilithium or falcon signature that is
-/// malformed or of the wrong length is `Ok(false)`.
+/// signature that is not DER. A dilithium, falcon, ML-DSA-65 or SLH-DSA
+/// signature that is malformed or of the wrong length is `Ok(false)`.
 pub fn verify_signing_data(
     public_key: &[u8],
     data: &[u8],
