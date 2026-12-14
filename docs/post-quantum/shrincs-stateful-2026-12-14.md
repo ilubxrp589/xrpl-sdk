@@ -12,7 +12,10 @@ It covers how a signature is made, what the SDK enforces and what no code
 can, the counter in a file and how it survives crashes, recovery from an
 account's history, the referee commands for the live drill, the tests (a
 signing process killed at random moments, over and over), and what is
-left. Nothing was pushed or submitted to any network.
+left. *Update, the same night:* the branch is pushed (a test branch, not
+merged), and the live drill ran on XRPLF's AlphaNet: 50 of 50 submissions
+as expected, every leaf used once as AlphaNet's own history shows
+([the lab's report](https://github.com/ilubxrp589/xrpl-pq-lab/blob/main/referee/alphanet-drill-shrincs-stateful-2026-12-14.md)).
 
 Refs (as in the 13 December note):
 
@@ -302,7 +305,7 @@ that leaf is lost, and the next command takes the one after it.
 |---|---|
 | `shrincs-leaves-init <seed> <file> [<next>]` | starts the count of the seed's account key at 0 (or `next`); refused if the file exists. `file`, `public_key`, `address`, `next`, `budget`, `remaining` |
 | `shrincs-leaves-show <file>` | reads a count without signing. `file`, `public_key`, `address`, `next`, `remaining_if_account_key`, `held_by_a_signer` |
-| `shrincs-scan <public key hex> <transactions> [<structure hex>]` | `<transactions>` is JSON text, `@path` or a path: one `account_tx` answer, a list of them, or a list of transactions (`tx_blob`, `tx_json` or `tx`); structure defaults to `001F`. Transactions are counted once by hash. `public_key`, `structure`, `transactions_read`, `signatures` (each `hash`, `transaction_type`, `ledger_index`, `where`, `path`, `counter`, `signature_len`), `stateful`, `stateless`, `counters_used`, `duplicates` (each `counter`, `hashes`), `highest`, `next_safe` |
+| `shrincs-scan <public key hex> <transactions> [<structure hex>]` | `<transactions>` is JSON text, `@path` or a path: one `account_tx` answer, a list of them, or a list of transactions (`tx_blob`, `tx_json` or `tx`); structure defaults to `001F`. Transactions are counted once by hash; a blob's hash is SHA-512Half of `TXN\0` and its own bytes (binary `account_tx` gives none), and a blob carrying AlphaNet's `NetworkID` is read in AlphaNet's numbering unless `--profile` chose one. `public_key`, `structure`, `transactions_read`, `signatures` (each `hash`, `transaction_type`, `ledger_index`, `where`, `path`, `counter`, `signature_len`), `stateful`, `stateless`, `counters_used`, `duplicates` (each `counter`, `hashes`), `highest`, `next_safe` |
 
 `shrincs-scan` reads no network, like every referee command: the drill
 driver fetches `account_tx` and hands it over. `where` is `TxnSignature`,
@@ -451,8 +454,11 @@ The release `pq_referee` with
 
 ## Left undone
 
-- **The live drill** on AlphaNet: stateful transactions, a crash, a
-  recovery by scan. The commands above are for it.
+- ~~**The live drill** on AlphaNet~~: done the same night, 50 of 50 as
+  expected, with a crash and a scan of AlphaNet's history
+  ([report](https://github.com/ilubxrp589/xrpl-pq-lab/blob/main/referee/alphanet-drill-shrincs-stateful-2026-12-14.md)). Its offline run found that `shrincs-scan` could
+  not hash an AlphaNet blob given without its ID; fixed in `9a93202`
+  before anything was submitted.
 - **Windows** is written for (the lock, the rename, the flush) but was
   not built or tested: the build machine has no Windows target.
 - **An independent review** of the counter and its crash handling. The
