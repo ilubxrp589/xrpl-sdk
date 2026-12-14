@@ -74,8 +74,11 @@ mldsa65 = ["pq", "xrpl-core/mldsa65"]
 # `slhdsa`; AlphaNet).
 slhdsa = ["pq", "xrpl-core/slhdsa"]
 # Post-quantum keys: SHRINCS, `KeyType::Shrincs` (halcyon-xrpl-core's
-# `shrincs`; AlphaNet, stateless signing only).
+# `shrincs`; AlphaNet; stateless signing, stateful through a leaf counter).
 shrincs = ["pq", "xrpl-core/shrincs"]
+# SHRINCS stateful signatures counted in a file (halcyon-xrpl-core's
+# `shrincs-leaf-file`).
+shrincs-leaf-file = ["shrincs", "xrpl-core/shrincs-leaf-file"]
 
 [lints]
 workspace = true

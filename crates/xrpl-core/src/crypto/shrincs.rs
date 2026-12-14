@@ -167,6 +167,10 @@ use sha2::{Digest, Sha512};
 
 mod leaves;
 pub use leaves::{stateful_counter, LeafCounter, StatefulSigner};
+#[cfg(all(feature = "shrincs-leaf-file", any(unix, windows)))]
+mod leaf_file;
+#[cfg(all(feature = "shrincs-leaf-file", any(unix, windows)))]
+pub use leaf_file::{LeafFile, LeafFileState};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(not(feature = "std"))]

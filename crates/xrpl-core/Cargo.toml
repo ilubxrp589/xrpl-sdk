@@ -54,9 +54,15 @@ slhdsa = ["pq", "dep:slh-dsa"]
 # `KeyType::Shrincs`, as XRPLF's `xrplf/alphanet-shrincs` branch and the
 # AlphaNet test network define them (key type "shrincs"). Experimental and
 # off by default; pure Rust (halcyon-xrpl-shrincs, AppliedPQC's shrincs-rs at
-# the commit xrpld pins). Signs on the stateless path only. The XRP Ledger
+# the commit xrpld pins). Signs on the stateless path, except through a
+# `shrincs::StatefulSigner` and the leaf counter it is given. The XRP Ledger
 # takes these keys only where the `QuantumShrincs` amendment is enabled.
 shrincs = ["pq", "dep:xrpl-shrincs"]
+# SHRINCS stateful signatures counted in a file: `shrincs::LeafFile`, a leaf
+# counter that is on disk (fsync'd) before each signature exists and that
+# one signer at a time holds (a file lock, through `fs4`: flock on Unix,
+# LockFileEx on Windows). Unix and Windows only.
+shrincs-leaf-file = ["shrincs", "std", "dep:fs4"]
 
 [dependencies]
 serde = { workspace = true }
@@ -105,6 +111,11 @@ getrandom = { version = "0.2", features = ["js"], optional = true }
 # unlike getrandom 0.3, no getrandom_backend cfg). The SDK never uses k256's RNG.
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }
 
+# The leaf file's lock (the `shrincs-leaf-file` feature). Pure Rust (rustix
+# on Unix, windows-sys on Windows), no libc.
+[target.'cfg(any(unix, windows))'.dependencies]
+fs4 = { version = "1.1", default-features = false, features = ["sync"], optional = true }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 # A second, independent ML-DSA implementation: the `pq` tests check that
@@ -125,5 +136,5 @@ name = "pq_referee"
 required-features = ["pq"]
 
 [package.metadata.docs.rs]
-features = ["std", "pq", "falcon", "mldsa65", "slhdsa", "shrincs"]
+features = ["std", "pq", "falcon", "mldsa65", "slhdsa", "shrincs", "shrincs-leaf-file"]
 rustdoc-args = ["--cfg", "docsrs"]

@@ -51,8 +51,12 @@ slhdsa = ["pq", "xrpl-core/slhdsa", "xrpl-client/slhdsa"]
 # Post-quantum keys: SHRINCS (draft BIP SHRINCS/shrincs-bip f6ec72b),
 # `KeyType::Shrincs` (halcyon-xrpl-core's `shrincs`), as the AlphaNet test
 # network defines them. Experimental and off by default; pure Rust. Signs on
-# the stateless path only (5,777-byte signatures); verifies both paths.
+# the stateless path (5,777-byte signatures) unless a `StatefulSigner` and a
+# leaf counter sign (548 to 1,031 bytes for an account key); verifies both.
 shrincs = ["pq", "xrpl-core/shrincs", "xrpl-client/shrincs"]
+# SHRINCS stateful signatures counted in a file (halcyon-xrpl-core's
+# `shrincs-leaf-file`).
+shrincs-leaf-file = ["shrincs", "xrpl-core/shrincs-leaf-file", "xrpl-client/shrincs-leaf-file"]
 
 [lints]
 workspace = true
