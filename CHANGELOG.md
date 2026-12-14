@@ -295,14 +295,32 @@ may break the API, and says so under "Changed (breaking)").
     a validator token's 48-byte key is a depth-0 key
     (`validator_token_keypair`). Reading a secret key regenerates it and
     compares all 82 bytes.
-  - **Signing is stateless only**: SHA-512Half of the signing data (a
-    32-byte digest signs as itself), empty context, no added randomness,
-    5,777 bytes, deterministic, with or without `std`. There is no stateful
-    signing API: a stateful leaf used twice lets anyone forge, and safe use
-    needs a durable counter the SDK does not keep (nor does `xrpld`).
+  - **Signing is stateless by default**: a `Keypair` signs SHA-512Half of
+    the signing data (a 32-byte digest signs as itself), empty context, no
+    added randomness, 5,777 bytes, deterministic, with or without `std`.
     Verifying takes both paths after `xrpld`'s length gate (548 to 4,619
     bytes, or exactly 5,777); `signature_path` reads a signature's path and
     leaf.
+  - **Stateful signing, one leaf each, never twice**
+    (`shrincs::StatefulSigner`, a `SigningKey`): an account key's 32 leaves
+    sign in 548 to 1,031 bytes, then the stateless fallback. It signs only
+    through a `shrincs::LeafCounter` that reserves each counter value
+    durably before the leaf signs; a value past the key's leaves, or handed
+    out twice, is refused, and every signature is checked to be its leaf's
+    and to verify before it is released. A validator signing key (depth 0)
+    is refused. `xrpld`'s stateful vector (counter 0) is signed again byte
+    for byte. `shrincs::stateful_counter` reads the counter back from a
+    signature (to find, in an account's history, where a new count may
+    start). See `docs/post-quantum/shrincs-stateful-2026-12-14.md`.
+  - **`shrincs-leaf-file`**, a new feature: `shrincs::LeafFile`, the
+    counter in a file. Each reservation is written to a temporary file,
+    flushed, renamed into place, the rename flushed and the file read back
+    before the value is used; an exclusive lock (`fs4`: flock / LockFileEx)
+    on `<file>.lock` lets one signer hold it at a time, across processes; a
+    missing, changed, foreign or rewritten-underneath file, or a failed
+    write, stops it. Unix and Windows (tested on Linux only). Tested by
+    killing signing processes at random moments: 1,000 rounds, 16,214
+    stateful signatures, no leaf used twice.
   - Wired wherever the other post-quantum keys are: transactions,
     multi-signatures, `Batch` signatures, payment channel claims, all four
     key tokens (74 / 119 characters), manifests (master or signing key;
@@ -320,7 +338,12 @@ may break the API, and says so under "Changed (breaking)").
     `forge`), with the same answers as the other drill commands, and
     `shrincs-vl` (every signature of a validator list); `shrincs` is a key
     type wherever a command takes one. `--random` is refused (nothing to
-    draw).
+    draw). With `shrincs-leaf-file`, `--leaves <file>` makes those
+    commands sign statefully with the key a leaf file counts for
+    (`--crash-after-reserve` ends the process once a counter is on disk,
+    for a drill), and `shrincs-leaves-init` / `shrincs-leaves-show` start
+    and read a count. `shrincs-scan` reads a key's signatures and their
+    counters out of `account_tx` answers, and reports any leaf used twice.
   - A crate that matches on `KeyType` without a wildcard arm does not build
     once any crate in its build turns on `shrincs`.
 
