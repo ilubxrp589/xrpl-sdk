@@ -273,6 +273,56 @@ may break the API, and says so under "Changed (breaking)").
     command that takes a key type takes `ml-dsa-65` and `sphincs` too.
   - A crate that matches on `KeyType` without a wildcard arm does not build
     once any crate in its build turns on `mldsa65` or `slhdsa`.
+- **SHRINCS keys (experimental): the `shrincs` feature (2026-12-13).** Off
+  by default; without it nothing changes. It follows the AlphaNet test
+  network's build (XRPLF/rippled `alphanet` @`a867de5e6`, which composes
+  `xrplf/alphanet-shrincs` @`c9e7eeeb5e`); the XRP Ledger takes these keys
+  only where the `QuantumShrincs` amendment is enabled
+  (`shrincs::QUANTUM_SHRINCS`). It turns on `pq`. See
+  `docs/post-quantum/shrincs-2026-12-13.md`.
+  - **`halcyon-xrpl-shrincs` 0.9.2**, a new crate: AppliedPQC's
+    `shrincs-rs` at `4bef57d3b9` (the commit `xrpld` pins; the draft BIP
+    SHRINCS at `f6ec72b`), vendored with `no_std`, `forbid(unsafe_code)`
+    and the BLAKE3 suite removed; no line of the scheme changed
+    (`crates/xrpl-shrincs/UPSTREAM.md`). CC0-1.0 upstream, our changes
+    Apache-2.0.
+  - `KeyType::Shrincs` (`"shrincs"`): 49-byte keys (`F7` ‖ pk_seed ‖
+    sl_root ‖ sf_root, told by length and first byte; a 49-byte `F7` key
+    never reaches secp256k1), 82-byte secret keys. A seed derives the key
+    of a role as `xrpld` does: SHA-512 of the role tag and the 16 seed
+    bytes, the first 48 bytes, with the role's tree (`shrincs::Role`:
+    account `00 1F`, validator signing `00 00`, validator master `00 1F`);
+    a validator token's 48-byte key is a depth-0 key
+    (`validator_token_keypair`). Reading a secret key regenerates it and
+    compares all 82 bytes.
+  - **Signing is stateless only**: SHA-512Half of the signing data (a
+    32-byte digest signs as itself), empty context, no added randomness,
+    5,777 bytes, deterministic, with or without `std`. There is no stateful
+    signing API: a stateful leaf used twice lets anyone forge, and safe use
+    needs a durable counter the SDK does not keep (nor does `xrpld`).
+    Verifying takes both paths after `xrpld`'s length gate (548 to 4,619
+    bytes, or exactly 5,777); `signature_path` reads a signature's path and
+    leaf.
+  - Wired wherever the other post-quantum keys are: transactions,
+    multi-signatures, `Batch` signatures, payment channel claims, all four
+    key tokens (74 / 119 characters), manifests (master or signing key;
+    two SHRINCS keys make 11,668 bytes, within the 11,802 `xrpld` allows a
+    listed manifest), account IDs over all 49 bytes, the `wasm` exports.
+  - Checked against the draft's two vector CSVs (pinned by SHA-256: all
+    six key generations, all six signatures, the stateless one signed again
+    byte for byte), `xrpld`'s XRPL vectors (account, validator signing and
+    validator token keys; a stateful signature at counter 0), xrpl.js's
+    `xrplf/shrincs` fixture key, NIST's ACVP SLH-DSA vectors (in the
+    vendored crate), and every SHRINCS signature in AlphaNet's live
+    validator list (15: 6 stateless, 9 stateful).
+  - The `pq_referee` example gained `shrincs-*` commands (`keygen`,
+    `derive`, `sign`, `msign`, `multisign`, `batch`, `claim`, `verify`,
+    `forge`), with the same answers as the other drill commands, and
+    `shrincs-vl` (every signature of a validator list); `shrincs` is a key
+    type wherever a command takes one. `--random` is refused (nothing to
+    draw).
+  - A crate that matches on `KeyType` without a wildcard arm does not build
+    once any crate in its build turns on `shrincs`.
 
 ### Changed
 - The `async` signing functions (`sign_transaction_async`,
@@ -292,6 +342,11 @@ may break the API, and says so under "Changed (breaking)").
   `mldsa65`, `MlDsa65`; a key type that does not parse is refused with a
   message naming every key type the build has. With `mldsa65`,
   `KeyToken::AccountPublic.max_len()` is 2673 (1799 otherwise).
+- `KeyType` has a new variant with `shrincs`, `Shrincs`. With `shrincs`, a
+  signing key whose signature does not verify is refused with a message
+  that says a secp256k1 or SHRINCS key signs SHA-512Half of the data.
+- `CoreError` has a new variant, `UnknownKeyType` (it is
+  `#[non_exhaustive]`).
 - A signing key whose signature does not verify against its public key is
   refused with a message that says "an Ed25519 or post-quantum key signs
   the data itself" (it named ML-DSA-44 and Falcon-512).
@@ -323,6 +378,14 @@ may break the API, and says so under "Changed (breaking)").
   invalid key length before).
 
 ### Fixed
+- **An unknown 33-byte key is `CoreError::UnknownKeyType`**, not "invalid
+  key length: expected 33 bytes, got 33". A 33-byte key whose first byte
+  names no key type (not `02`, `03`, `ED`, or `F5` with `slhdsa`) used to
+  fall to the secp256k1 code, whose length check then failed with that
+  message; `verify_signing_data` and `secp256k1::verify` now say which
+  byte it was and which first bytes 33-byte keys have, and with `pq` name a
+  33-byte `F2` key as a UOV validator reference. Other lengths are still
+  `InvalidKeyLength`.
 - **`ConfidentialOutstandingAmount` is read and written in base 10, as
   rippled does.** rippled 3.5.0 flags five UInt64 fields `kSmdBaseTen`
   (`sfields.macro:157-165`): its JSON writes them as decimal strings and

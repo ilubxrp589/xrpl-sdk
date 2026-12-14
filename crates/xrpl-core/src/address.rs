@@ -725,8 +725,8 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
         KeyType::Sphincs => &[0x21],
         #[cfg(feature = "mldsa65")]
         KeyType::MlDsa65 => &[0x21],
-        // Nor a shrincs seed ("xrpld encodes a SHRINCS seed as a family seed,
-        // like secp256k1", xrpl.js's ripple-keypairs).
+        // Nor a shrincs seed: xrpld's and xrpl.js's SHRINCS test seeds are
+        // family seeds (`s…`, 0x21), like a secp256k1 one.
         #[cfg(feature = "shrincs")]
         KeyType::Shrincs => &[0x21],
     };
