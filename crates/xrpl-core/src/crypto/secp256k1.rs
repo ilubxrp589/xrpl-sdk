@@ -158,18 +158,25 @@ pub fn sign(private_key: &[u8], prehash: &[u8]) -> Result<Vec<u8>, CoreError> {
 ///
 /// # Errors
 ///
-/// [`CoreError::InvalidKeyLength`] if `public_key` is not 33 bytes starting
-/// 0x02 or 0x03; [`CoreError::SigningFailed`] if `prehash` is not 32 bytes,
+/// [`CoreError::InvalidKeyLength`] if `public_key` is not 33 bytes;
+/// [`CoreError::UnknownKeyType`] if it is 33 bytes not starting 0x02 or
+/// 0x03; [`CoreError::SigningFailed`] if `prehash` is not 32 bytes,
 /// the key is not a point on the curve, or the signature is not DER.
 pub fn verify(public_key: &[u8], prehash: &[u8], signature_der: &[u8]) -> Result<bool, CoreError> {
     use k256::ecdsa::signature::hazmat::PrehashVerifier;
 
     let prehash = prehash32(prehash)?;
-    if !matches!(public_key, [0x02 | 0x03, ..]) || public_key.len() != 33 {
+    if public_key.len() != 33 {
         return Err(CoreError::InvalidKeyLength {
             expected: 33,
             got: public_key.len(),
         });
+    }
+    if let Some(first @ (0x00..=0x01 | 0x04..=0xFF)) = public_key.first() {
+        return Err(CoreError::UnknownKeyType(format!(
+            "a 33-byte public key starting 0x{first:02X} is not a compressed secp256k1 key \
+             (0x02 or 0x03)"
+        )));
     }
     let verifying_key = VerifyingKey::from_sec1_bytes(public_key)
         .map_err(|e| CoreError::SigningFailed(e.to_string()))?;

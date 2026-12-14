@@ -108,4 +108,24 @@ pub enum CoreError {
     /// Nothing was encoded or decoded: the same name has other numbers there.
     #[error("wrong definitions: {0}")]
     WrongDefinitions(String),
+
+    /// A public key whose bytes name no key type this build knows: for
+    /// example 33 bytes whose first byte is not `0x02`/`0x03` (secp256k1),
+    /// `0xED` (Ed25519) or, with the `slhdsa` feature, `0xF5`. Nothing
+    /// verifies against it. (Until this variant, such a key reached the
+    /// secp256k1 check and was reported as [`CoreError::InvalidKeyLength`]
+    /// with `expected: 33, got: 33`.)
+    ///
+    /// ```
+    /// use xrpl_core::crypto::verify_signing_data;
+    /// use xrpl_core::CoreError;
+    ///
+    /// let mut key = [0u8; 33];
+    /// key[0] = 0xF4;
+    /// let refused = verify_signing_data(&key, b"data", &[0; 70]).unwrap_err();
+    /// assert!(matches!(refused, CoreError::UnknownKeyType(_)));
+    /// assert!(refused.to_string().starts_with("unknown key type: a 33-byte public key starting 0xF4"));
+    /// ```
+    #[error("unknown key type: {0}")]
+    UnknownKeyType(String),
 }

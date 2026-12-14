@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 #[cfg(not(feature = "std"))]
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 /// An XRPL seed: 16 secret bytes and the key type they derive (`s…` in
 /// base58, `sEd…` for Ed25519). The bytes are wiped on drop, and `Debug`
@@ -751,8 +751,10 @@ impl fmt::Debug for Keypair {
 /// # Errors
 ///
 /// For a key starting 0xED, as [`ed25519::verify`](super::ed25519::verify);
+/// [`CoreError::UnknownKeyType`] for a 33-byte key whose first byte names no
+/// key type (not 0x02, 0x03 or 0xED, nor 0xF5 with the `slhdsa` feature);
 /// for any other, as [`secp256k1::verify`](super::secp256k1::verify):
-/// [`CoreError::InvalidKeyLength`] for a key of the wrong length or prefix,
+/// [`CoreError::InvalidKeyLength`] for a key of the wrong length,
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
 /// signature that is not DER. A dilithium, falcon, ML-DSA-65 or SLH-DSA
 /// signature that is malformed or of the wrong length is `Ok(false)`.
@@ -781,11 +783,33 @@ pub fn verify_signing_data(
     if super::mldsa65::is_public_key(public_key) {
         return super::mldsa65::verify(public_key, data, signature);
     }
-    if public_key.first() == Some(&0xED) {
-        super::ed25519::verify(public_key, data, signature)
-    } else {
-        super::secp256k1::verify(public_key, &sha512_half(data), signature)
+    match public_key {
+        [0xED, ..] => super::ed25519::verify(public_key, data, signature),
+        [first, ..] if public_key.len() == 33 && !matches!(first, 0x02 | 0x03) => {
+            Err(unknown_33_byte_key(*first))
+        }
+        _ => super::secp256k1::verify(public_key, &sha512_half(data), signature),
     }
+}
+
+/// Why [`verify_signing_data`] refuses a 33-byte key whose first byte names
+/// no key type: every 33-byte key the build reads, in turn.
+fn unknown_33_byte_key(first: u8) -> CoreError {
+    #[cfg(feature = "pq")]
+    if first == 0xF2 {
+        return CoreError::UnknownKeyType(String::from(
+            "a 33-byte key starting 0xF2 is a UOV validator reference: it names a key held \
+             elsewhere and verifies nothing by itself",
+        ));
+    }
+    let known = if cfg!(feature = "slhdsa") {
+        "0x02 or 0x03 (secp256k1), 0xED (Ed25519) or 0xF5 (SLH-DSA-SHA2-128s)"
+    } else {
+        "0x02 or 0x03 (secp256k1) or 0xED (Ed25519)"
+    };
+    CoreError::UnknownKeyType(format!(
+        "a 33-byte public key starting 0x{first:02X}: the 33-byte keys start {known}"
+    ))
 }
 
 /// Random bytes from the operating system (`getrandom`), never a
@@ -1710,6 +1734,39 @@ mod tests {
                 .to_vec()
         };
         assert!(secp256k1::verify(&uncompressed, &sha512_half(&m1), &sig).is_err());
+    }
+
+    /// A 33-byte key whose first byte names no key type is refused as one,
+    /// not as a secp256k1 key of the wrong length ("expected 33 bytes, got
+    /// 33"), by verify_signing_data and by secp256k1::verify.
+    #[test]
+    fn an_unknown_33_byte_key_is_an_unknown_key_type() {
+        use super::super::secp256k1;
+        let taken: &[u8] = if cfg!(feature = "slhdsa") {
+            &[0x02, 0x03, 0xED, 0xF5]
+        } else {
+            &[0x02, 0x03, 0xED]
+        };
+        for first in (0..=255u8).filter(|b| !taken.contains(b)) {
+            let mut key = [0x11u8; 33];
+            key[0] = first;
+            let refused = verify_signing_data(&key, b"data", &[0x30; 70]).unwrap_err();
+            let text = refused.to_string();
+            assert!(matches!(refused, CoreError::UnknownKeyType(_)), "{first:02X}: {text}");
+            assert!(!text.contains("expected 33 bytes"), "{text}");
+            if !(cfg!(feature = "pq") && first == 0xF2) {
+                assert!(text.contains(&format!("starting 0x{first:02X}")), "{text}");
+            }
+            assert!(matches!(
+                secp256k1::verify(&key, &[0; 32], &[0x30; 70]),
+                Err(CoreError::UnknownKeyType(_))
+            ));
+        }
+        // Other lengths are still a wrong length, for secp256k1.
+        assert!(matches!(
+            secp256k1::verify(&[0x02; 34], &[0; 32], &[0x30; 70]),
+            Err(CoreError::InvalidKeyLength { expected: 33, got: 34 })
+        ));
     }
 
     #[cfg(feature = "std")]
