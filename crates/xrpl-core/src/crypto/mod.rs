@@ -8,10 +8,11 @@
 //! branch and AlphaNet, see the `falcon` module; with the `mldsa65` feature,
 //! ML-DSA-65: `KeyType::MlDsa65`, an AlphaNet account key, see the `mldsa65`
 //! module; with the `slhdsa` feature, SLH-DSA-SHA2-128s: `KeyType::Sphincs`,
-//! of AlphaNet, see the `slhdsa` module).
+//! of AlphaNet, see the `slhdsa` module; with the `shrincs` feature,
+//! SHRINCS: `KeyType::Shrincs`, of AlphaNet, see the `shrincs` module).
 //! [`Keypair::sign_signing_data`] signs as `rippled` verifies:
-//! secp256k1 over SHA-512Half of the data, Ed25519 (and ML-DSA-44, UOV,
-//! Falcon-512, ML-DSA-65 and SLH-DSA) over the data itself.
+//! secp256k1 (and SHRINCS) over SHA-512Half of the data, Ed25519 (and
+//! ML-DSA-44, UOV, Falcon-512, ML-DSA-65 and SLH-DSA) over the data itself.
 //! [`channel`] signs and verifies payment channel claims.
 //!
 //! A key can also come from the backups other wallets show:
@@ -50,6 +51,8 @@ pub mod rfc1751;
 /// secp256k1 keys and signatures (DER, low-S).
 pub mod secp256k1;
 pub mod secret_numbers;
+#[cfg(feature = "shrincs")]
+pub mod shrincs;
 /// Seeds, key pairs and transaction signing.
 pub mod signing;
 pub(crate) mod signing_key;

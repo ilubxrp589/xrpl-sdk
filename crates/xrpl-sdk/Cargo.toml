@@ -48,6 +48,11 @@ mldsa65 = ["pq", "xrpl-core/mldsa65", "xrpl-client/mldsa65"]
 # (halcyon-xrpl-core's `slhdsa`), as the AlphaNet test network defines them.
 # Experimental and off by default; pure Rust.
 slhdsa = ["pq", "xrpl-core/slhdsa", "xrpl-client/slhdsa"]
+# Post-quantum keys: SHRINCS (draft BIP SHRINCS/shrincs-bip f6ec72b),
+# `KeyType::Shrincs` (halcyon-xrpl-core's `shrincs`), as the AlphaNet test
+# network defines them. Experimental and off by default; pure Rust. Signs on
+# the stateless path only (5,777-byte signatures); verifies both paths.
+shrincs = ["pq", "xrpl-core/shrincs", "xrpl-client/shrincs"]
 
 [lints]
 workspace = true

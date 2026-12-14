@@ -73,6 +73,9 @@ mldsa65 = ["pq", "xrpl-core/mldsa65"]
 # Post-quantum keys: SLH-DSA-SHA2-128s, `KeyType::Sphincs` (halcyon-xrpl-core's
 # `slhdsa`; AlphaNet).
 slhdsa = ["pq", "xrpl-core/slhdsa"]
+# Post-quantum keys: SHRINCS, `KeyType::Shrincs` (halcyon-xrpl-core's
+# `shrincs`; AlphaNet, stateless signing only).
+shrincs = ["pq", "xrpl-core/shrincs"]
 
 [lints]
 workspace = true

@@ -24,7 +24,10 @@ use alloc::vec::Vec;
 /// returns a padded 666-byte signature; with the `mldsa65` feature, an
 /// ML-DSA-65 key signs the data itself (pure, empty context) and returns
 /// 3309 bytes; with the `slhdsa` feature, an SLH-DSA-SHA2-128s key signs the
-/// data itself (pure, empty context) and returns 7856 bytes. A
+/// data itself (pure, empty context) and returns 7856 bytes; with the
+/// `shrincs` feature, a SHRINCS key signs SHA-512Half of the data, as a
+/// secp256k1 key does, on SHRINCS's stateless path (empty context, no added
+/// randomness) and returns 5,777 bytes. A
 /// secp256k1 signature with a high S is fine: the signing functions turn it
 /// into the low-S form `rippled` requires.
 ///
@@ -298,8 +301,9 @@ impl SigningKey for Keypair {
 /// `0x09` (Falcon-512, `keyAlgorithmOf`, `KeyAlgorithm.cpp:31-42` of
 /// `xrplf/falcon`; Falcon has no reference form). With the `slhdsa` feature,
 /// also 33 bytes starting `0xF5` (SLH-DSA-SHA2-128s), and with the `mldsa65`
-/// feature 1952 bytes (ML-DSA-65, by its length alone): `publicKeyType`,
-/// `PublicKey.cpp:293-294, 314-315` of AlphaNet's build.
+/// feature 1952 bytes (ML-DSA-65, by its length alone), and with the
+/// `shrincs` feature 49 bytes starting `0xF7` (SHRINCS): `publicKeyType`,
+/// `PublicKey.cpp:293-294, 311-315` of AlphaNet's build.
 ///
 /// A weak Ed25519 key ([`is_weak_public_key`](super::ed25519::is_weak_public_key):
 /// a point of small order, or a `y` that is not reduced) is refused: anyone
@@ -324,6 +328,8 @@ pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> 
         _ if super::slhdsa::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "mldsa65")]
         _ if super::mldsa65::is_public_key(public_key) => Ok(public_key),
+        #[cfg(feature = "shrincs")]
+        _ if super::shrincs::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if super::pq_key::account_reference_key_id(public_key).is_some() => Ok(public_key),
         _ => Err(CoreError::SigningKeyFailed(untaken_public_key().into())),
@@ -398,6 +404,8 @@ fn untaken_public_key() -> String {
         "33 bytes starting 0xF5 (SLH-DSA-SHA2-128s)",
         #[cfg(feature = "mldsa65")]
         "1952 bytes (ML-DSA-65)",
+        #[cfg(feature = "shrincs")]
+        "49 bytes starting 0xF7 (SHRINCS)",
         "a 21-byte account reference (F1 and a key id)",
     ];
     format!("its public key is not {}", taken.join(", nor "))
@@ -430,10 +438,16 @@ pub(crate) fn finished_signature(
     };
     if check && !verify_signing_data(public_key, data, &signature)? {
         return Err(CoreError::SigningKeyFailed(
-            "its signature does not verify against its public key (an Ed25519 or \
-             post-quantum key signs the data itself; a secp256k1 key signs SHA-512Half of the \
-             data)"
-                .into(),
+            if cfg!(feature = "shrincs") {
+                "its signature does not verify against its public key (a secp256k1 or SHRINCS \
+                 key signs SHA-512Half of the data; an Ed25519 or other post-quantum key signs \
+                 the data itself)"
+            } else {
+                "its signature does not verify against its public key (an Ed25519 or \
+                 post-quantum key signs the data itself; a secp256k1 key signs SHA-512Half of \
+                 the data)"
+            }
+            .into(),
         ));
     }
     Ok(signature)

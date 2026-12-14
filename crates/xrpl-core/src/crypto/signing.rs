@@ -340,7 +340,10 @@ impl Keypair {
     /// [`secp256k1::derive_keypair`](super::secp256k1::derive_keypair)). An
     /// Ed25519 seed always derives, and so do a dilithium or a UOV seed (the
     /// `pq` feature), a falcon seed (the `falcon` feature), a sphincs seed
-    /// (the `slhdsa` feature) and an ml-dsa-65 seed (the `mldsa65` feature).
+    /// (the `slhdsa` feature), an ml-dsa-65 seed (the `mldsa65` feature) and
+    /// a shrincs seed (the `shrincs` feature; its account key,
+    /// [`shrincs::Role::Account`](super::shrincs::Role::Account); see
+    /// [`shrincs::keypair`](super::shrincs::keypair) for a validator's keys).
     ///
     /// A UOV seed derives as `xrpld`'s `generateKeyPair(KeyType::UOV, seed)`:
     /// the 32-byte secret is SHA-512Half of the 16 bytes
@@ -365,6 +368,8 @@ impl Keypair {
             KeyType::Sphincs => super::slhdsa::derive_keypair(&seed.bytes)?,
             #[cfg(feature = "mldsa65")]
             KeyType::MlDsa65 => super::mldsa65::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "shrincs")]
+            KeyType::Shrincs => super::shrincs::derive_keypair(&seed.bytes)?,
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
@@ -373,6 +378,18 @@ impl Keypair {
             verifying_key: None,
             key_type: seed.key_type,
         })
+    }
+
+    /// A SHRINCS keypair of an 82-byte secret key and its 49-byte public key,
+    /// as `shrincs` derived them.
+    #[cfg(feature = "shrincs")]
+    pub(crate) fn from_shrincs_parts(mut secret: Zeroizing<Vec<u8>>, public_key: Vec<u8>) -> Self {
+        Self {
+            private_key: core::mem::take(&mut *secret),
+            public_key,
+            verifying_key: None,
+            key_type: KeyType::Shrincs,
+        }
     }
 
     /// A UOV keypair: the 32-byte `secret` and its 46,591-byte public key.
@@ -420,8 +437,8 @@ impl Keypair {
     /// A keypair from a secret key (32 bytes; with the `pq` feature, 2560 for
     /// a dilithium key, and for a UOV key its 32-byte seed; with the `falcon`
     /// feature, 1281 for a falcon key; with `slhdsa`, 64 for a sphincs key;
-    /// with `mldsa65`, 4032 for an ml-dsa-65 key); the public key is derived
-    /// from it.
+    /// with `mldsa65`, 4032 for an ml-dsa-65 key; with `shrincs`, 82 for a
+    /// shrincs key, of any role); the public key is derived from it.
     ///
     /// ```
     /// use xrpl_core::crypto::{KeyType, Keypair, Seed};
@@ -443,7 +460,9 @@ impl Keypair {
     /// [`CoreError::SigningFailed`] if it is not a Falcon-512 secret key
     /// (see `falcon::public_key`); for sphincs (64 bytes) and ml-dsa-65 (4032
     /// bytes), [`CoreError::SigningFailed`] if it does not give its own public
-    /// key (see `slhdsa::public_key`, `mldsa65::public_key`).
+    /// key (see `slhdsa::public_key`, `mldsa65::public_key`); for shrincs (82
+    /// bytes), [`CoreError::SigningFailed`] if generating it again from its
+    /// seed and structure gives other bytes (see `shrincs::public_key`).
     pub fn from_private_key(key_type: KeyType, private_key: &[u8]) -> Result<Self, CoreError> {
         let public_key = match key_type {
             KeyType::Ed25519 => super::ed25519::public_key(private_key)?,
@@ -461,6 +480,8 @@ impl Keypair {
             KeyType::Sphincs => super::slhdsa::public_key(private_key)?,
             #[cfg(feature = "mldsa65")]
             KeyType::MlDsa65 => super::mldsa65::public_key(private_key)?,
+            #[cfg(feature = "shrincs")]
+            KeyType::Shrincs => super::shrincs::public_key(private_key)?,
         };
         Ok(Self {
             private_key: private_key.to_vec(),
@@ -476,7 +497,8 @@ impl Keypair {
     /// account reference `F1` ‖ key id, which a transaction carries in place
     /// of the key; with the `falcon` feature, the raw 897 bytes of a falcon
     /// key; with `slhdsa`, the 33 bytes `F5` ‖ key of a sphincs key; with
-    /// `mldsa65`, the raw 1952 bytes of an ml-dsa-65 key).
+    /// `mldsa65`, the raw 1952 bytes of an ml-dsa-65 key; with `shrincs`, the
+    /// 49 bytes `F7` ‖ key of a shrincs key).
     ///
     /// ```
     /// use xrpl_core::crypto::{Keypair, Seed};
@@ -582,6 +604,10 @@ impl Keypair {
     /// with the `slhdsa` feature (SLH-DSA-SHA2-128s, pure, empty context,
     /// 7856 bytes: `slhdsa::sign`) and an ml-dsa-65 key with the `mldsa65`
     /// feature (ML-DSA-65, pure, empty context, 3309 bytes: `mldsa65::sign`).
+    /// A shrincs key, with the `shrincs` feature, signs as a secp256k1 key
+    /// does, SHA-512Half of the message, on SHRINCS's stateless path: 5,777
+    /// bytes, deterministic, so two signatures over one message are the same
+    /// (`shrincs::sign`; there is no stateful signing).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
@@ -603,7 +629,8 @@ impl Keypair {
     /// a falcon key, as `falcon::sign` (the `falcon` feature implies `std`).
     /// For a sphincs or an ml-dsa-65 key, as `slhdsa::sign` or
     /// `mldsa65::sign`; without the `std` feature neither signs, as for
-    /// dilithium.
+    /// dilithium. For a shrincs key, as `shrincs::sign`, with or without
+    /// `std` (it draws no random bytes).
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
@@ -638,6 +665,8 @@ impl Keypair {
                 "ML-DSA-65 signing is hedged: it needs the operating system's random source \
                  (the `std` feature)",
             ))),
+            #[cfg(feature = "shrincs")]
+            KeyType::Shrincs => super::shrincs::sign(&self.private_key, message),
         }
     }
 
@@ -728,6 +757,13 @@ impl fmt::Debug for Keypair {
 /// ml-dsa-65 key, by its length alone; its signature is over the data
 /// itself (`mldsa65::verify`: pure, empty context, exactly 3309 bytes).
 ///
+/// With the `shrincs` feature, a key of 49 bytes starting `0xF7` is a
+/// shrincs (SHRINCS) key, as AlphaNet's `publicKeyType` reads it; its
+/// signature is over SHA-512Half of the data, as a secp256k1 key's
+/// (`shrincs::verify`: either path, empty context, 548 to 4,619 or exactly
+/// 5,777 bytes). Without the feature such a key is refused (a wrong length
+/// for secp256k1), never read as another key type.
+///
 /// This checks a payment `rippled` 3.4.1 signed:
 ///
 /// ```
@@ -756,8 +792,9 @@ impl fmt::Debug for Keypair {
 /// for any other, as [`secp256k1::verify`](super::secp256k1::verify):
 /// [`CoreError::InvalidKeyLength`] for a key of the wrong length,
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
-/// signature that is not DER. A dilithium, falcon, ML-DSA-65 or SLH-DSA
-/// signature that is malformed or of the wrong length is `Ok(false)`.
+/// signature that is not DER. A dilithium, falcon, ML-DSA-65, SLH-DSA or
+/// SHRINCS signature that is malformed or of the wrong length is
+/// `Ok(false)`.
 pub fn verify_signing_data(
     public_key: &[u8],
     data: &[u8],
@@ -782,6 +819,10 @@ pub fn verify_signing_data(
     #[cfg(feature = "mldsa65")]
     if super::mldsa65::is_public_key(public_key) {
         return super::mldsa65::verify(public_key, data, signature);
+    }
+    #[cfg(feature = "shrincs")]
+    if super::shrincs::is_public_key(public_key) {
+        return super::shrincs::verify(public_key, data, signature);
     }
     match public_key {
         [0xED, ..] => super::ed25519::verify(public_key, data, signature),
@@ -1752,7 +1793,10 @@ mod tests {
             key[0] = first;
             let refused = verify_signing_data(&key, b"data", &[0x30; 70]).unwrap_err();
             let text = format!("{refused}");
-            assert!(matches!(refused, CoreError::UnknownKeyType(_)), "{first:02X}: {text}");
+            assert!(
+                matches!(refused, CoreError::UnknownKeyType(_)),
+                "{first:02X}: {text}"
+            );
             assert!(!text.contains("expected 33 bytes"), "{text}");
             if !(cfg!(feature = "pq") && first == 0xF2) {
                 assert!(text.contains(&format!("starting 0x{first:02X}")), "{text}");
@@ -1765,7 +1809,10 @@ mod tests {
         // Other lengths are still a wrong length, for secp256k1.
         assert!(matches!(
             secp256k1::verify(&[0x02; 34], &[0; 32], &[0x30; 70]),
-            Err(CoreError::InvalidKeyLength { expected: 33, got: 34 })
+            Err(CoreError::InvalidKeyLength {
+                expected: 33,
+                got: 34
+            })
         ));
     }
 

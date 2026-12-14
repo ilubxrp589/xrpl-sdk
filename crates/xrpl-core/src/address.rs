@@ -439,8 +439,8 @@ pub fn classic_to_x_address(
 /// The signature scheme of a key. Written as `rippled`'s `key_type` writes
 /// it (`"ed25519"`, `"secp256k1"`, with the `pq` feature `"dilithium"` and
 /// `"uov"`, with the `falcon` feature `"falcon"`, with the `slhdsa` feature
-/// `"sphincs"` and with the `mldsa65` feature `"ml-dsa-65"`): by `Display`,
-/// `FromStr` and serde.
+/// `"sphincs"`, with the `mldsa65` feature `"ml-dsa-65"` and with the
+/// `shrincs` feature `"shrincs"`): by `Display`, `FromStr` and serde.
 ///
 /// ```
 /// use xrpl_core::address::KeyType;
@@ -567,6 +567,29 @@ pub enum KeyType {
     #[cfg(feature = "mldsa65")]
     #[serde(rename = "ml-dsa-65")]
     MlDsa65,
+    /// SHRINCS (the draft BIP SHRINCS/shrincs-bip at `f6ec72b`), the
+    /// post-quantum scheme XRPLF's `xrplf/alphanet-shrincs` branch of `xrpld`
+    /// and the AlphaNet test network call `shrincs` (`KeyType::Shrincs = 7`,
+    /// internal, never on the wire). It is in no `rippled` release: a ledger
+    /// takes these keys only where the `QuantumShrincs` amendment is enabled.
+    /// Needs the `shrincs` feature; see
+    /// [`crypto::shrincs`](crate::crypto::shrincs).
+    ///
+    /// A shrincs seed is an ordinary `s…` seed (the secp256k1 prefix, `0x21`):
+    /// the key type is always given with the seed. The public key is 49
+    /// bytes, `F7` and the SHRINCS key; the address hashes all 49. It signs,
+    /// as `xrpld` does, on SHRINCS's stateless path only.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("shrincs".parse::<KeyType>()?, KeyType::Shrincs);
+    /// assert_eq!(KeyType::Shrincs.to_string(), "shrincs");
+    /// assert_eq!(serde_json::to_string(&KeyType::Shrincs)?, r#""shrincs""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "shrincs")]
+    Shrincs,
 }
 
 impl core::fmt::Display for KeyType {
@@ -584,6 +607,8 @@ impl core::fmt::Display for KeyType {
             KeyType::Sphincs => "sphincs",
             #[cfg(feature = "mldsa65")]
             KeyType::MlDsa65 => "ml-dsa-65",
+            #[cfg(feature = "shrincs")]
+            KeyType::Shrincs => "shrincs",
         })
     }
 }
@@ -594,7 +619,7 @@ impl core::str::FromStr for KeyType {
     /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
     /// `"dilithium"` and `"uov"`; with the `falcon` feature, also
     /// `"falcon"`; with `slhdsa`, `"sphincs"`; with `mldsa65`,
-    /// `"ml-dsa-65"`), in any case.
+    /// `"ml-dsa-65"`; with `shrincs`, `"shrincs"`), in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
@@ -621,6 +646,10 @@ impl core::str::FromStr for KeyType {
             if s.eq_ignore_ascii_case("ml-dsa-65") {
                 return Ok(KeyType::MlDsa65);
             }
+            #[cfg(feature = "shrincs")]
+            if s.eq_ignore_ascii_case("shrincs") {
+                return Ok(KeyType::Shrincs);
+            }
             Err(CoreError::ValidationError(format!(
                 "a key type is {}, not {s:?}",
                 expected_key_types()
@@ -644,6 +673,8 @@ fn expected_key_types() -> String {
         "falcon",
         #[cfg(feature = "slhdsa")]
         "sphincs",
+        #[cfg(feature = "shrincs")]
+        "shrincs",
         #[cfg(feature = "mldsa65")]
         "ml-dsa-65",
     ];
@@ -694,6 +725,10 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
         KeyType::Sphincs => &[0x21],
         #[cfg(feature = "mldsa65")]
         KeyType::MlDsa65 => &[0x21],
+        // Nor a shrincs seed ("xrpld encodes a SHRINCS seed as a family seed,
+        // like secp256k1", xrpl.js's ripple-keypairs).
+        #[cfg(feature = "shrincs")]
+        KeyType::Shrincs => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.
@@ -811,6 +846,13 @@ fn decode_seed_bytes(seed: &str) -> Result<([u8; 16], KeyType), CoreError> {
 /// (`maxTokenPayload`, `tokens.cpp:306-321` of AlphaNet's build: the payload
 /// limits are 1312 bytes for `NodePublic`, 1952 for `AccountPublic`, 2560
 /// for the secret kinds).
+///
+/// With the `shrincs` feature, a 49-byte SHRINCS public key (`F7` first)
+/// takes both public kinds (74 characters: `sL…` as a `NodePublic` token,
+/// `su…` as an `AccountPublic` one) and its 82-byte secret key both secret
+/// kinds (119 characters, `h…`)
+/// (`parseBase58`, `PublicKey.cpp:106-114` and `SecretKey.cpp:1224-1229` of
+/// AlphaNet's build).
 ///
 /// ```
 /// use xrpl_core::address::{decode_key_token, encode_key_token, KeyToken};
@@ -934,7 +976,9 @@ pub const MAX_KEY_TOKEN_LEN: usize = 3503;
 /// build). With the `mldsa65` feature, also a public key of 1952 bytes for an
 /// `AccountPublic` token only; a `NodePublic` token refuses one (its payload
 /// stops at 1312 bytes), and no secret token takes a 4032-byte ML-DSA-65
-/// secret key (theirs stop at 2560).
+/// secret key (theirs stop at 2560). With the `shrincs` feature, also a
+/// public key of 49 bytes starting `0xF7` and a secret key of 82 bytes, for
+/// every kind.
 #[cfg(feature = "pq")]
 fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
     use crate::crypto::dilithium::{PUBLIC_KEY_LEN, SECRET_KEY_LEN};
@@ -945,6 +989,12 @@ fn check_token_key(kind: KeyToken, key: &[u8]) -> Result<(), CoreError> {
     #[cfg(feature = "slhdsa")]
     if (kind.is_secret() && key.len() == crate::crypto::slhdsa::SECRET_KEY_LEN)
         || (!kind.is_secret() && crate::crypto::slhdsa::is_public_key(key))
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "shrincs")]
+    if (kind.is_secret() && key.len() == crate::crypto::shrincs::SECRET_KEY_LEN)
+        || (!kind.is_secret() && crate::crypto::shrincs::is_public_key(key))
     {
         return Ok(());
     }
@@ -1023,7 +1073,9 @@ fn falcon_token_key(kind: KeyToken, key: &[u8]) -> bool {
 /// Falcon-512 secret key 1756 (`L9…`, `ML…`). With the `slhdsa` feature an
 /// SLH-DSA public key gives 52 characters and its 64-byte secret key 94;
 /// with the `mldsa65` feature an ML-DSA-65 public key gives an
-/// `AccountPublic` token of 2673 characters (and no other token).
+/// `AccountPublic` token of 2673 characters (and no other token); with the
+/// `shrincs` feature a SHRINCS public key gives 74 characters and its
+/// 82-byte secret key 119.
 ///
 /// ```
 /// use xrpl_core::address::{encode_key_token, KeyToken};

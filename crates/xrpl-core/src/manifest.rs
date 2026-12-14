@@ -40,6 +40,17 @@
 //! names one (`manifestKey`, `Manifest.cpp:83-85`), so [`sign_manifest`]
 //! refuses one and [`verify_manifest`] answers `false`.
 //!
+//! With the `shrincs` feature, either key may be a SHRINCS key (49 bytes,
+//! `F7` first; where `QuantumShrincs` is enabled; `manifestKeysEnabled`,
+//! `Manifest.cpp:218-228`). Like a secp256k1 key it signs SHA-512Half of the
+//! bytes below, and the SDK signs statelessly (5,777 bytes): two SHRINCS keys
+//! make a manifest of 11,668 bytes, 11,798 with a 128-byte `Domain`, within
+//! the 11,802 bytes `xrpld` allows a manifest in a validator list while
+//! `QuantumShrincs` is enabled
+//! ([`shrincs::MAX_LISTED_MANIFEST_LEN`](crate::crypto::shrincs::MAX_LISTED_MANIFEST_LEN)).
+//! [`verify_manifest`] also takes the stateful master signatures XRPLF's
+//! validator-keys tool makes (AlphaNet's validators' manifests, 6,511 bytes).
+//!
 //! Under the `OnChainManifests` amendment of that branch, `submit
 //! {"manifest": <hex>}` puts a manifest on the ledger
 //! (`Client::submit_manifest` in `xrpl-client`): `xrpld` builds the

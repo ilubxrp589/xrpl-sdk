@@ -50,6 +50,13 @@ mldsa65 = ["pq"]
 # (RustCrypto's `slh-dsa`). The XRP Ledger takes these keys only where the
 # `QuantumSphincs` amendment is enabled.
 slhdsa = ["pq", "dep:slh-dsa"]
+# Post-quantum keys: SHRINCS (the draft BIP SHRINCS/shrincs-bip f6ec72b),
+# `KeyType::Shrincs`, as XRPLF's `xrplf/alphanet-shrincs` branch and the
+# AlphaNet test network define them (key type "shrincs"). Experimental and
+# off by default; pure Rust (halcyon-xrpl-shrincs, AppliedPQC's shrincs-rs at
+# the commit xrpld pins). Signs on the stateless path only. The XRP Ledger
+# takes these keys only where the `QuantumShrincs` amendment is enabled.
+shrincs = ["pq", "dep:xrpl-shrincs"]
 
 [dependencies]
 serde = { workspace = true }
@@ -85,6 +92,9 @@ xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../xrpl-falcon", versio
 # crate publishes for test vectors outside its SemVer promise. `zeroize` wipes
 # the secret seeds on drop; no `alloc` (the SDK copies the bytes out itself).
 slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"], optional = true }
+# SHRINCS (the `shrincs` feature): AppliedPQC's shrincs-rs at the commit xrpld
+# pins (4bef57d3b9), vendored, no_std.
+xrpl-shrincs = { package = "halcyon-xrpl-shrincs", path = "../xrpl-shrincs", version = "0.9.2", optional = true }
 
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }
@@ -115,5 +125,5 @@ name = "pq_referee"
 required-features = ["pq"]
 
 [package.metadata.docs.rs]
-features = ["std", "pq", "falcon", "mldsa65", "slhdsa"]
+features = ["std", "pq", "falcon", "mldsa65", "slhdsa", "shrincs"]
 rustdoc-args = ["--cfg", "docsrs"]

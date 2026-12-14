@@ -288,6 +288,10 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         crate::address::KeyType::Sphincs => keypair.sign_message(&message),
         #[cfg(feature = "mldsa65")]
         crate::address::KeyType::MlDsa65 => keypair.sign_message(&message),
+        // A shrincs key signs as secp256k1 does: SHA-512Half of the message
+        // (stateless, deterministic), inside sign_message.
+        #[cfg(feature = "shrincs")]
+        crate::address::KeyType::Shrincs => keypair.sign_message(&message),
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))
