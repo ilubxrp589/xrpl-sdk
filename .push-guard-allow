@@ -97,3 +97,7 @@ seed": "666ABB5DF93AA059E23F93F231628242C57FEEEFA816DD17D8947ABF82044927
 seed": "63DF227A9E62EFB380DB72C3C551A86602E42C1DD843177440C799767CAEC03C
 seed": "6BB17B1E7687E5A3A65807AAAD3E9FA86ED89E261C4F25E28832E4DFDE47B1EA
 seed": "42C0B3CF969F4161A5D3E007B9347F309795EB59E4C94796C4BBAB7A42593AE9
+# XRPLF xrpld's SHRINCS validator signing vector seed (src/tests/libxrpl/protocol/Shrincs.cpp @a867de5e66,
+# kValidatorSeed), in tests/vectors/shrincs_xrpld_xrpljs.json, crypto/shrincs.rs and the pq_referee tests.
+# A published test vector. (Its account vector seed snMwVWs2hZzfDUF3p2tHZ3EgmyhFs is listed above.)
+shUwVw52ofnCUX5m7kPTKzJdr4HEH
