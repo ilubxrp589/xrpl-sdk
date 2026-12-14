@@ -516,7 +516,7 @@ fn killed_signers_never_use_a_leaf_twice() {
         .unwrap()
         .as_nanos();
     let mut rng = Rng(u64::try_from(seed_rng % u128::from(u64::MAX)).unwrap() | 1);
-    let (mut key_no, mut signed, mut lost, mut killed_mid) = (0u8, 0u64, 0u64, 0u64);
+    let (mut key_no, mut signed, mut lost, mut killed_mid) = (0u64, 0u64, 0u64, 0u64);
     let mut path = PathBuf::new();
     let mut seed = [0u8; 16];
     let mut used: Vec<u64> = Vec::new();
@@ -524,8 +524,11 @@ fn killed_signers_never_use_a_leaf_twice() {
     for round in 0..rounds {
         if round == 0 || next_before >= 32 {
             // A fresh key once the last one is spent.
+            // A seed per key (never the calibration key's), for any number
+            // of rounds.
             key_no += 1;
-            seed = [key_no; 16];
+            seed = [0xC5; 16];
+            seed[..8].copy_from_slice(&key_no.to_le_bytes());
             path = dir.join(format!("key-{key_no}.leaves"));
             let k = keys(seed);
             drop(LeafFile::create(&path, k.public_key()).unwrap());
