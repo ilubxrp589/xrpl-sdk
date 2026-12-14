@@ -20,6 +20,7 @@ use crate::adrs::*;
 use crate::hash::{base_2b, Hash, HashSuite};
 use crate::params::*;
 use crate::Error;
+use alloc::vec::Vec;
 
 fn chain<S: HashSuite>(
     node: Hash,

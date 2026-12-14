@@ -16,7 +16,7 @@
 //! `./fetch-vectors.sh`, or set `ACVP_DIR`. Without them these tests skip.
 
 use serde_json::Value;
-use shrincs::{
+use xrpl_shrincs::{
     adrs::Adrs,
     hash::Sha256,
     params::{SlhParams, SLH_DSA_SHA2_128F, SLH_DSA_SHA2_128S},

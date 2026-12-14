@@ -7,7 +7,7 @@
 //! upstream itself vouches for, byte for byte.
 
 use sha2::{Digest, Sha256};
-use shrincs::{keygen, params::SEED_SIZE, pubkey_from_seckey, sign, verify, Structure};
+use xrpl_shrincs::{keygen, params::SEED_SIZE, pubkey_from_seckey, sign, verify, Structure};
 
 const KEYGEN: &str = include_str!("upstream/keygen.csv");
 const KEYGEN_FP: &str = include_str!("upstream/keygen.csv.fp");

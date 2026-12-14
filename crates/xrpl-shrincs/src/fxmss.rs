@@ -12,6 +12,7 @@ use crate::hash::{Hash, HashSuite};
 use crate::params::*;
 use crate::wots::{wots_c_pubkey_from_sig, wots_c_pubkey_gen, wots_c_sign};
 use crate::{Error, Structure};
+use alloc::vec::Vec;
 
 /// Shifting a `u64` by 64 or more is undefined in Rust but well defined in the
 /// specification's integer model, where the result is zero. FXMSS depths reach

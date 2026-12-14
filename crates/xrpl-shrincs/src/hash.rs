@@ -29,6 +29,7 @@
 
 use crate::adrs::Adrs;
 use crate::params::N;
+use alloc::{vec, vec::Vec};
 
 pub type Hash = [u8; N];
 
@@ -206,40 +207,6 @@ impl HashSuite for Sha256 {
         inner.extend_from_slice(parts);
         let inner = Self::digest(&inner);
         Self::digest(&[&opad, &inner])
-    }
-}
-
-/// BLAKE3. **Not SHRINCS**, and not interoperable with it.
-///
-/// Provided so the cost of the construction can be measured against a
-/// different primitive. Two choices here are this crate's, not the draft's:
-/// `SEED_PAD` is zero, because BLAKE3 has no 64-byte block boundary to align
-/// a cached seed to, and `mac` uses BLAKE3's native keyed mode over a digest
-/// of the key rather than HMAC.
-#[cfg(feature = "blake3")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Blake3;
-
-#[cfg(feature = "blake3")]
-impl HashSuite for Blake3 {
-    const NAME: &'static str = "BLAKE3";
-    const SEED_PAD: usize = 0;
-
-    fn digest(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        for p in parts {
-            h.update(p);
-        }
-        *h.finalize().as_bytes()
-    }
-
-    fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-        let k = Self::digest(&[key]);
-        let mut h = blake3::Hasher::new_keyed(&k);
-        for p in parts {
-            h.update(p);
-        }
-        *h.finalize().as_bytes()
     }
 }
 

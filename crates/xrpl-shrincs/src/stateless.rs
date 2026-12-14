@@ -8,6 +8,7 @@ use crate::adrs::*;
 use crate::hash::{base_2b, Hash, HashSuite};
 use crate::params::*;
 use crate::wots::*;
+use alloc::{vec, vec::Vec};
 
 // ------------------------------- XMSS ------------------------------------
 

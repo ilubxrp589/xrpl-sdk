@@ -5,7 +5,7 @@
 //! the document rather than against itself.
 
 use serde_json::Value;
-use shrincs::{keygen, params::*, sign, verify, Structure};
+use xrpl_shrincs::{keygen, params::*, sign, verify, Structure};
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -22,18 +22,16 @@ fn kat() -> Value {
 fn version_names_the_upstream_commit_the_vectors_came_from() {
     let k = kat();
     let commit = k["_commit"].as_str().unwrap();
-    let (_, upstream) = env!("CARGO_PKG_VERSION")
-        .split_once('+')
-        .expect("the version carries the upstream commit as build metadata");
+    let upstream = xrpl_shrincs::DRAFT_COMMIT;
     assert!(
         upstream.len() >= 7 && commit.starts_with(upstream),
-        "Cargo.toml names upstream {upstream}, but tests/kat.json came from {commit}"
+        "DRAFT_COMMIT names upstream {upstream}, but tests/kat.json came from {commit}"
     );
 }
 
 #[test]
 fn parameters_match_the_draft() {
-    shrincs::verify_parameter_consistency().unwrap();
+    xrpl_shrincs::verify_parameter_consistency().unwrap();
 }
 
 #[test]
@@ -44,9 +42,10 @@ fn components_match_the_reference() {
     let pk_seed = &seed[32..48];
     let digest = hex(c["grind_digest"].as_str().unwrap());
 
-    let mut adrs = shrincs::adrs::Adrs::new();
+    let mut adrs = xrpl_shrincs::adrs::Adrs::new();
     let (counter, indexes) =
-        shrincs::wots::wots_c_grind::<shrincs::hash::Sha256>(pk_seed, &digest, &mut adrs).unwrap();
+        xrpl_shrincs::wots::wots_c_grind::<xrpl_shrincs::hash::Sha256>(pk_seed, &digest, &mut adrs)
+            .unwrap();
     assert_eq!(
         counter as u64,
         c["grind_counter"].as_u64().unwrap(),

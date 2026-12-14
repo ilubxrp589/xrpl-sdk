@@ -452,7 +452,7 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -773,7 +773,7 @@ dependencies = [
  "ripemd",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "sha3",
  "shake",
  "slh-dsa",
@@ -792,7 +792,7 @@ dependencies = [
  "cc",
  "fn-dsa",
  "hex",
- "sha2",
+ "sha2 0.11.3",
  "shake",
  "zeroize",
 ]
@@ -810,6 +810,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "halcyon-xrpl-shrincs"
+version = "0.9.2"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "halcyon-xrpl-uov"
 version = "0.9.2"
 dependencies = [
@@ -817,7 +825,7 @@ dependencies = [
  "ctr",
  "hex",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "shake",
  "zeroize",
 ]
@@ -1105,7 +1113,7 @@ dependencies = [
  "ecdsa",
  "elliptic-curve",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
  "signature",
  "wnaf",
 ]
@@ -1705,6 +1713,17 @@ dependencies = [
 
 [[package]]
 name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -1770,7 +1789,7 @@ dependencies = [
  "hybrid-array",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2",
+ "sha2 0.11.3",
  "shake",
  "signature",
  "typenum",

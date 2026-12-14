@@ -7,11 +7,11 @@
 //! afford fails at once. None of these tests builds a large tree; each refusal
 //! is immediate, and a test that hangs is a test that failed.
 
-use shrincs::fxmss::leaf_select;
-use shrincs::{
+use std::time::Instant;
+use xrpl_shrincs::fxmss::leaf_select;
+use xrpl_shrincs::{
     keygen, sign, verify, Error, Shrincs256, Structure, BXMSS_MAX_DEPTH, DEFAULT_MAX_LEAVES,
 };
-use std::time::Instant;
 
 #[test]
 fn balanced_depth_is_capped_at_64() {

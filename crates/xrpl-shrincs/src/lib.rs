@@ -26,7 +26,7 @@
 //! used alone.
 //!
 //! ```
-//! use shrincs::{keygen, sign, verify, Structure};
+//! use xrpl_shrincs::{keygen, sign, verify, Structure};
 //! let seed = [7u8; 48];
 //! let (sk, pk) = keygen(&seed, Structure::balanced(3).unwrap()).unwrap();
 //!
@@ -40,6 +40,23 @@
 //! assert_eq!(fb.len(), 5777);
 //! assert!(verify(b"hello", &fb, b"", &pk));
 //! ```
+//!
+//! # In the Halcyon XRPL SDK
+//!
+//! This crate, `halcyon-xrpl-shrincs`, is AppliedPQC's `shrincs-rs` at
+//! commit [`UPSTREAM_COMMIT`] (its version `0.1.0+f6ec72b`, CC0-1.0): the
+//! commit XRPLF's `xrpld` builds for its `QuantumShrincs` keys. Its code is
+//! upstream's, with only the changes `UPSTREAM.md` lists: it is `no_std`
+//! (with `alloc`), it has the SHA-256 suite only (no BLAKE3), and its
+//! library is named `xrpl_shrincs`. Every vector upstream checks, it still
+//! checks.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::{format, string::String, vec::Vec};
 
 pub mod adrs;
 pub mod fxmss;
@@ -53,6 +70,14 @@ use hash::HashSuite;
 use params::*;
 
 pub use params::BXMSS_MAX_DEPTH;
+
+/// The commit of the draft BIP (SHRINCS/shrincs-bip) this code implements.
+/// Upstream carries it as its version's build metadata (`0.1.0+f6ec72b`);
+/// this crate's version is the SDK's, so it carries it here.
+pub const DRAFT_COMMIT: &str = "f6ec72b";
+
+/// The commit of AppliedPQC's `shrincs-rs` this crate vendors.
+pub const UPSTREAM_COMMIT: &str = "4bef57d3b98d6b7520a6de905f49062dc30741e8";
 
 /// Why a key could not be generated or a message could not be signed.
 ///
@@ -85,7 +110,7 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The default ceiling on stateful-tree work, counted in WOTS+C leaves.
 ///
