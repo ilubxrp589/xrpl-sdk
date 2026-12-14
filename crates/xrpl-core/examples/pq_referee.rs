@@ -2600,6 +2600,7 @@ mod shrincs_scan {
     use super::{arg, Result};
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, BTreeSet};
+    use xrpl_core::codec::definitions::Definitions;
     use xrpl_core::codec::encode_transaction_json;
     use xrpl_core::crypto::shrincs::{self, stateful_counter, SignaturePath};
     use xrpl_core::hashes::transaction_id;
@@ -2621,10 +2622,22 @@ mod shrincs_scan {
         }
     }
 
-    /// The transaction of an entry, and its hash.
+    /// The transaction of an entry, and its hash. A blob's ID is hashed from
+    /// its own bytes (`account_tx` in binary mode gives no hash in API
+    /// version 1), never from a decoding encoded again; a blob carrying
+    /// AlphaNet's `NetworkID` is read in AlphaNet's numbering unless
+    /// `--profile` chose one.
     fn transaction(entry: &Value) -> Result<Option<(Value, String)>> {
+        let mut blob_id = None;
         let tx = if let Some(blob) = entry.get("tx_blob").and_then(Value::as_str) {
-            decode_any(&hex::decode(blob)?)?
+            let bytes = hex::decode(blob)?;
+            blob_id = Some(transaction_id(&bytes).to_string());
+            let tx = decode_any(&bytes)?;
+            if super::chosen().is_none() && super::is_alphanet(&tx) {
+                Definitions::alphanet().decode(&bytes)?
+            } else {
+                tx
+            }
         } else if let Some(tx) = entry.get("tx_json").or_else(|| entry.get("tx")) {
             tx.clone()
         } else if entry.get("TransactionType").is_some() {
@@ -2638,6 +2651,7 @@ mod shrincs_scan {
             .and_then(Value::as_str)
         {
             Some(h) => h.to_uppercase(),
+            None if blob_id.is_some() => blob_id.unwrap_or_default(),
             None => {
                 let mut bare = tx.clone();
                 if let Some(obj) = bare.as_object_mut() {
@@ -3989,6 +4003,18 @@ mod tests {
         let key = text(&keys, "public_key");
         let scan = ok(&["shrincs-scan", &key, &pages.to_string()]);
         assert_eq!(scan["counters_used"], json!([0, 1, 2, 3, 4]));
+        // Binary entries with no hash (account_tx, API version 1): the ID is
+        // hashed from the blob itself, whatever its numbering.
+        let bare = json!([{"tx_blob": one["tx_blob"]}, {"tx_blob": two["tx_blob"]}]);
+        let by_blob = ok(&["shrincs-scan", &key, &bare.to_string()]);
+        assert_eq!(by_blob["counters_used"], json!([0, 1]));
+        let hashes: Vec<Value> = by_blob["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["hash"].clone())
+            .collect();
+        assert_eq!(hashes, vec![one["hash"].clone(), two["hash"].clone()]);
         assert_eq!(scan["duplicates"], json!([]));
         assert_eq!(
             (scan["highest"].clone(), scan["next_safe"].clone()),
