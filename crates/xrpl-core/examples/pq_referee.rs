@@ -223,6 +223,25 @@
 //! command gives them instead, one draw (32 or 16 bytes) per signature of the
 //! command's key type in the order the command signs, and the answer reports
 //! `random_used` and `random_left`, as for Falcon.
+//!
+//! For AlphaNet's SHRINCS keys (`shrincs`, the `shrincs` feature), the same
+//! drill commands under the prefix `shrincs-`; `<key type>` may also be
+//! `shrincs` wherever a command takes one. A seed's key is its account key
+//! (role tag `XRPL SHRINCS account`, structure `00 1F`), and every signature
+//! is SHRINCS's stateless one over SHA-512Half of the signing data: 5,777
+//! bytes, deterministic, so `--random` is refused (there is nothing to draw)
+//! and signing twice gives the same signature. No command signs statefully.
+//! `shrincs-derive` also reports the secret key's structure bytes,
+//! `shrincs-verify` the `TxnSignature`'s path (`stateless` or `stateful` with
+//! its leaf), and `shrincs-forge key-header` changes the `F7`. One command
+//! more, for a validator list:
+//!
+//! ```text
+//! ... -- shrincs-vl    <vl.json path>        verify a validator list's every SHRINCS
+//!                                            signature: the publisher's manifest, the
+//!                                            blob's signature, each validator's manifest;
+//!                                            each signature's length, path and result
+//! ```
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -343,6 +362,10 @@ fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
         "sphincs" => KeyType::Sphincs,
         #[cfg(not(feature = "slhdsa"))]
         "sphincs" => return Err("key type sphincs: build with --features slhdsa".into()),
+        #[cfg(feature = "shrincs")]
+        "shrincs" => KeyType::Shrincs,
+        #[cfg(not(feature = "shrincs"))]
+        "shrincs" => return Err("key type shrincs: build with --features shrincs".into()),
         other => return Err(format!("unknown key type {other}").into()),
     };
     Ok(Keypair::from_seed(&Seed::from_base58_with_type(
@@ -1102,9 +1125,15 @@ fn run_uov_command(cmd: &str, args: &[String], salts: Option<&SaltStream>) -> Re
     }
 }
 
-/// What the `falcon-*`, `mldsa65-*` and `slhdsa-*` drill commands share: the
-/// numbering a transaction asks for, and a signed transaction's report.
-#[cfg(any(feature = "falcon", feature = "mldsa65", feature = "slhdsa"))]
+/// What the `falcon-*`, `mldsa65-*`, `slhdsa-*` and `shrincs-*` drill
+/// commands share: the numbering a transaction asks for, and a signed
+/// transaction's report.
+#[cfg(any(
+    feature = "falcon",
+    feature = "mldsa65",
+    feature = "slhdsa",
+    feature = "shrincs"
+))]
 mod drill {
     use super::{hex_len, merged, signed_json, Result};
     use serde_json::{json, Value};
@@ -1641,10 +1670,11 @@ mod falcon_mode {
     }
 }
 
-/// The `mldsa65-*` (the `mldsa65` feature) and `slhdsa-*` (the `slhdsa`
-/// feature) commands: the drill commands of `falcon-*` for an ML-DSA-65 or an
-/// SLH-DSA-SHA2-128s key, with the same answers.
-#[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+/// The `mldsa65-*` (the `mldsa65` feature), `slhdsa-*` (the `slhdsa`
+/// feature) and `shrincs-*` (the `shrincs` feature) commands: the drill
+/// commands of `falcon-*` for an ML-DSA-65, an SLH-DSA-SHA2-128s or a SHRINCS
+/// key, with the same answers.
+#[cfg(any(feature = "mldsa65", feature = "slhdsa", feature = "shrincs"))]
 mod scheme_mode {
     use super::drill::{decode_any, in_numbering, own_key, signed};
     use super::{arg, hex_len, merged, sha256_hex, typed_keys, Result};
@@ -1671,9 +1701,13 @@ mod scheme_mode {
         /// `slhdsa-*`: SLH-DSA-SHA2-128s.
         #[cfg(feature = "slhdsa")]
         Sphincs,
+        /// `shrincs-*`: SHRINCS, stateless signing only.
+        #[cfg(feature = "shrincs")]
+        Shrincs,
     }
 
     /// One draw of the random stream as the array a scheme's signing takes.
+    #[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
     fn draw<const N: usize>(random: &[u8]) -> std::result::Result<[u8; N], CoreError> {
         random.try_into().map_err(|_| {
             CoreError::SigningFailed(format!("a draw is {N} bytes, got {}", random.len()))
@@ -1697,7 +1731,13 @@ mod scheme_mode {
                 #[cfg(not(feature = "slhdsa"))]
                 return Err(format!("{cmd}: the SLH-DSA commands need --features slhdsa").into());
             }
-            Err(format!("{cmd}: not an mldsa65-* or slhdsa-* command").into())
+            if cmd.starts_with("shrincs-") {
+                #[cfg(feature = "shrincs")]
+                return Ok(Scheme::Shrincs);
+                #[cfg(not(feature = "shrincs"))]
+                return Err(format!("{cmd}: the SHRINCS commands need --features shrincs").into());
+            }
+            Err(format!("{cmd}: not an mldsa65-*, slhdsa-* or shrincs-* command").into())
         }
 
         /// The command prefix, without its dash.
@@ -1707,6 +1747,8 @@ mod scheme_mode {
                 Scheme::MlDsa65 => "mldsa65",
                 #[cfg(feature = "slhdsa")]
                 Scheme::Sphincs => "slhdsa",
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => "shrincs",
             }
         }
 
@@ -1716,16 +1758,21 @@ mod scheme_mode {
                 Scheme::MlDsa65 => KeyType::MlDsa65,
                 #[cfg(feature = "slhdsa")]
                 Scheme::Sphincs => KeyType::Sphincs,
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => KeyType::Shrincs,
             }
         }
 
-        /// The bytes one signature draws, and what they are.
+        /// The bytes one signature draws, and what they are; none for
+        /// SHRINCS, which signs deterministically.
         fn draw(self) -> (usize, &'static str) {
             match self {
                 #[cfg(feature = "mldsa65")]
                 Scheme::MlDsa65 => (32, "ML-DSA-65's rnd"),
                 #[cfg(feature = "slhdsa")]
                 Scheme::Sphincs => (16, "SLH-DSA's addrnd"),
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => (0, "none: SHRINCS signs deterministically"),
             }
         }
 
@@ -1737,6 +1784,8 @@ mod scheme_mode {
             data: &[u8],
             random: &[u8],
         ) -> std::result::Result<Vec<u8>, CoreError> {
+            #[cfg(not(any(feature = "mldsa65", feature = "slhdsa")))]
+            let _ = random;
             match self {
                 #[cfg(feature = "mldsa65")]
                 Scheme::MlDsa65 => xrpl_core::crypto::mldsa65::test_vectors::sign_with_rnd(
@@ -1750,6 +1799,9 @@ mod scheme_mode {
                     data,
                     &draw::<16>(random)?,
                 ),
+                // Never reached: a SHRINCS command takes no stream.
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => xrpl_core::crypto::shrincs::sign(private_key, data),
             }
         }
 
@@ -1759,17 +1811,21 @@ mod scheme_mode {
                 Scheme::MlDsa65 => xrpl_core::crypto::mldsa65::is_public_key(key),
                 #[cfg(feature = "slhdsa")]
                 Scheme::Sphincs => xrpl_core::crypto::slhdsa::is_public_key(key),
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => xrpl_core::crypto::shrincs::is_public_key(key),
             }
         }
 
-        /// Whether the key may name a node or sit in a manifest (SLH-DSA may;
-        /// an ML-DSA-65 key is an account key only).
+        /// Whether the key may name a node or sit in a manifest (SLH-DSA and
+        /// SHRINCS may; an ML-DSA-65 key is an account key only).
         fn node_key(self) -> bool {
             match self {
                 #[cfg(feature = "mldsa65")]
                 Scheme::MlDsa65 => false,
                 #[cfg(feature = "slhdsa")]
                 Scheme::Sphincs => true,
+                #[cfg(feature = "shrincs")]
+                Scheme::Shrincs => true,
             }
         }
     }
@@ -1785,6 +1841,11 @@ mod scheme_mode {
     impl RandomStream {
         fn new(scheme: Scheme, text: &str) -> Result<Self> {
             let (draw, what) = scheme.draw();
+            if draw == 0 {
+                return Err(
+                    format!("{}-* takes no --random: it draws {what}", scheme.prefix()).into(),
+                );
+            }
             let bytes = hex::decode(text.trim())?;
             if bytes.is_empty() || bytes.len() % draw != 0 {
                 return Err(format!(
@@ -1899,7 +1960,52 @@ mod scheme_mode {
             "private_key_sha256": sha256_hex(keys.private_key()),
             "private_key_len": keys.private_key().len(),
             "manifest_entry_index": node.then(|| keylet::manifest(public_key).to_string()),
+            "structure": structure(scheme, keys.private_key()),
         }))
+    }
+
+    /// A SHRINCS secret key's two structure bytes (shape, depth) in hex;
+    /// `null` for another key type.
+    fn structure(scheme: Scheme, private_key: &[u8]) -> Value {
+        match scheme {
+            #[cfg(feature = "shrincs")]
+            Scheme::Shrincs => private_key
+                .get(64..66)
+                .map_or(Value::Null, |s| json!(hex::encode_upper(s))),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = private_key;
+                Value::Null
+            }
+        }
+    }
+
+    /// The path of a SHRINCS signature (`stateless`, or `stateful` with its
+    /// leaf), `null` for another key type or a signature of no SHRINCS length.
+    fn signature_path(scheme: Scheme, signature: &[u8]) -> Value {
+        match scheme {
+            #[cfg(feature = "shrincs")]
+            Scheme::Shrincs => path_json(signature),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = signature;
+                Value::Null
+            }
+        }
+    }
+
+    /// A SHRINCS signature's path as JSON.
+    #[cfg(feature = "shrincs")]
+    fn path_json(signature: &[u8]) -> Value {
+        use xrpl_core::crypto::shrincs::{signature_path, SignaturePath};
+        match signature_path(signature) {
+            Some(SignaturePath::Stateless) => json!({"path": "stateless"}),
+            Some(SignaturePath::Stateful {
+                leaf_height,
+                leaf_index,
+            }) => json!({"path": "stateful", "leaf_height": leaf_height, "leaf_index": leaf_index}),
+            Some(_) | None => Value::Null,
+        }
     }
 
     /// `args` without `--random <hex>` after the command, and the stream.
@@ -1951,8 +2057,9 @@ mod scheme_mode {
     /// The blob broken in one of the ways `xrpld` must refuse: its
     /// `TxnSignature` with one bit changed (`flip`, the middle byte) or one
     /// byte short (`truncate`; `xrpld` checks the length before anything
-    /// else), or, for an SLH-DSA key, its `SigningPubKey` with another first
-    /// byte than `F5` (`key-header`; no key type reads it).
+    /// else), or, for an SLH-DSA or SHRINCS key, its `SigningPubKey` with
+    /// another first byte than `F5` or `F7` (`key-header`; no key type reads
+    /// it).
     fn forged(scheme: Scheme, mut tx: Value, kind: &str) -> Result<Value> {
         let mut signature = hex::decode(
             tx.get("TxnSignature")
@@ -1982,7 +2089,9 @@ mod scheme_mode {
             }
             "key-header" => {
                 return Err(
-                    "key-header is for SLH-DSA keys: an ML-DSA-65 key has no header byte".into(),
+                    "key-header is for SLH-DSA and SHRINCS keys: an ML-DSA-65 key has no header \
+                     byte"
+                        .into(),
                 )
             }
             other => {
@@ -2155,6 +2264,13 @@ mod scheme_mode {
                         "signing_pub_key_len": hex_len(&tx, "SigningPubKey"),
                         (format!("is_{}_key", scheme.prefix())): is_key,
                         "signature_len": hex_len(&tx, "TxnSignature"),
+                        "signature_path": signature_path(
+                            scheme,
+                            &tx.get("TxnSignature")
+                                .and_then(Value::as_str)
+                                .and_then(|s| hex::decode(s).ok())
+                                .unwrap_or_default(),
+                        ),
                         "reencodes_to_same_blob": encode_transaction_json(&tx)? == blob,
                         "hash": transaction_id(&blob).to_string(),
                     }))
@@ -2166,11 +2282,22 @@ mod scheme_mode {
                 let tx = decode_any(&blob)?;
                 in_numbering(&tx.clone(), || forged(scheme, tx, &kind))
             }
+            #[cfg(feature = "shrincs")]
+            "vl" if scheme == Scheme::Shrincs => {
+                let given = args.get(2).ok_or("missing argument: vl.json path")?;
+                let bytes = if given.trim_start().starts_with('{') {
+                    given.as_bytes().to_vec()
+                } else {
+                    std::fs::read(given.trim_start_matches('@'))?
+                };
+                super::shrincs_vl::run(&bytes)
+            }
             _ => {
                 let p = scheme.prefix();
+                let vl = if p == "shrincs" { " | shrincs-vl" } else { "" };
                 Err(format!(
                     "unknown command {cmd}: {p}-keygen | {p}-derive | {p}-sign | {p}-msign | \
-                     {p}-multisign | {p}-batch | {p}-claim | {p}-verify | {p}-forge"
+                     {p}-multisign | {p}-batch | {p}-claim | {p}-verify | {p}-forge{vl}"
                 )
                 .into())
             }
@@ -2179,6 +2306,177 @@ mod scheme_mode {
             Some(stream) => merged(out, &stream.report()),
             None => out,
         })
+    }
+}
+
+/// `shrincs-vl`: every signature of a validator list (`vl.json` as a
+/// publisher serves it, version 1), each checked as `xrpld` checks it:
+/// the publisher's manifest (master and signing key over `MAN\0` and the
+/// fields), the blob's signature (the publisher's signing key over the raw
+/// blob bytes), and each listed validator's manifest. A SHRINCS signature
+/// also reports its path; a key of another type is verified all the same.
+#[cfg(feature = "shrincs")]
+mod shrincs_vl {
+    use super::{sha256_hex, Result};
+    use serde_json::{json, Value};
+    use xrpl_core::crypto::shrincs::{self, SignaturePath};
+    use xrpl_core::crypto::verify_signing_data;
+    use xrpl_core::manifest::{decode_manifest, manifest_signing_data, verify_manifest};
+
+    /// Standard base64 with padding (RFC 4648 §4), as a validator list
+    /// writes its blob and manifests.
+    fn unbase64(text: &str) -> Result<Vec<u8>> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::with_capacity(text.len() / 4 * 3);
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for c in text.trim().bytes().filter(|&c| c != b'=') {
+            let value = ALPHABET
+                .iter()
+                .position(|&a| a == c)
+                .ok_or_else(|| format!("not base64: {:?}", char::from(c)))?;
+            acc = ((acc << 6) | u32::try_from(value)?) & 0xFFFF;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(u8::try_from((acc >> bits) & 0xFF)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+        Ok(v.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("no {key}"))?)
+    }
+
+    fn path(signature: &[u8]) -> Value {
+        match shrincs::signature_path(signature) {
+            Some(SignaturePath::Stateless) => json!("stateless"),
+            Some(SignaturePath::Stateful {
+                leaf_height,
+                leaf_index,
+            }) => json!(format!(
+                "stateful, leaf {leaf_index} at height {leaf_height}"
+            )),
+            Some(_) | None => Value::Null,
+        }
+    }
+
+    /// One signature: who signed what, its length and path, and whether it
+    /// verifies.
+    fn check(what: &str, key: &[u8], data: &[u8], signature: &[u8]) -> Result<Value> {
+        let shrincs = shrincs::is_public_key(key);
+        let valid = verify_signing_data(key, data, signature)?;
+        Ok(json!({
+            "what": what,
+            "key": hex::encode_upper(key),
+            "key_is_shrincs": shrincs,
+            "signature_len": signature.len(),
+            "path": (if shrincs { path(signature) } else { Value::Null }),
+            "verify": valid,
+        }))
+    }
+
+    /// The two signatures of a manifest, and whether the whole manifest
+    /// verifies.
+    fn manifest(who: &str, bytes: &[u8]) -> Result<(Value, Vec<Value>)> {
+        let fields = decode_manifest(bytes)?;
+        let data = manifest_signing_data(&fields)?;
+        let master = hex::decode(text(&fields, "PublicKey")?)?;
+        let mut checks = vec![check(
+            &format!("{who} manifest, master key"),
+            &master,
+            &data,
+            &hex::decode(text(&fields, "MasterSignature")?)?,
+        )?];
+        if let (Ok(signing), Ok(signature)) =
+            (text(&fields, "SigningPubKey"), text(&fields, "Signature"))
+        {
+            checks.push(check(
+                &format!("{who} manifest, signing key"),
+                &hex::decode(signing)?,
+                &data,
+                &hex::decode(signature)?,
+            )?);
+        }
+        let summary = json!({
+            "master_key": hex::encode_upper(&master),
+            "signing_key": fields.get("SigningPubKey"),
+            "sequence": fields.get("Sequence"),
+            "domain": fields.get("Domain"),
+            "manifest_len": bytes.len(),
+            "within_listed_bound": bytes.len() <= shrincs::MAX_LISTED_MANIFEST_LEN,
+            "verify_manifest": verify_manifest(bytes)?,
+        });
+        Ok((summary, checks))
+    }
+
+    pub(super) fn run(bytes: &[u8]) -> Result<Value> {
+        let vl: Value = serde_json::from_slice(bytes)?;
+        let publisher = unbase64(text(&vl, "manifest")?)?;
+        let (publisher_summary, mut checks) = manifest("publisher", &publisher)?;
+        let publisher_fields = decode_manifest(&publisher)?;
+        let listed_key = hex::decode(text(&vl, "public_key")?)?;
+        let master_matches = publisher_fields.get("PublicKey").and_then(Value::as_str)
+            == Some(hex::encode_upper(&listed_key).as_str());
+        let signing = hex::decode(text(&publisher_fields, "SigningPubKey")?)?;
+        let blob = unbase64(text(&vl, "blob")?)?;
+        checks.push(check(
+            "the list (blob), publisher's signing key",
+            &signing,
+            &blob,
+            &hex::decode(text(&vl, "signature")?)?,
+        )?);
+        let list: Value = serde_json::from_slice(&blob)?;
+        let mut validators = Vec::new();
+        for (i, validator) in list
+            .get("validators")
+            .and_then(Value::as_array)
+            .ok_or("the blob lists no validators")?
+            .iter()
+            .enumerate()
+        {
+            let key = text(validator, "validation_public_key")?;
+            let bytes = unbase64(text(validator, "manifest")?)?;
+            let (summary, more) = manifest(&format!("validator {i}"), &bytes)?;
+            let names_it = summary.get("master_key").and_then(Value::as_str)
+                == Some(key.to_ascii_uppercase().as_str());
+            validators.push(json!({
+                "validation_public_key": key,
+                "manifest_master_is_the_listed_key": names_it,
+                "manifest": summary,
+            }));
+            checks.extend(more);
+        }
+        let count = |f: &dyn Fn(&Value) -> bool| checks.iter().filter(|c| f(c)).count();
+        let valid = count(&|c| c["verify"] == json!(true));
+        let shrincs = count(&|c| c["key_is_shrincs"] == json!(true));
+        let stateless = count(&|c| c["path"] == json!("stateless"));
+        let stateful = count(&|c| {
+            c["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("stateful"))
+        });
+        Ok(json!({
+            "vl_sha256": sha256_hex(bytes),
+            "vl_len": bytes.len(),
+            "version": vl.get("version"),
+            "sequence": list.get("sequence"),
+            "expiration": list.get("expiration"),
+            "publisher_key": hex::encode_upper(&listed_key),
+            "publisher_manifest_names_it": master_matches,
+            "publisher": publisher_summary,
+            "validators": validators,
+            "signatures": checks.len(),
+            "shrincs_signatures": shrincs,
+            "stateless": stateless,
+            "stateful": stateful,
+            "valid": valid,
+            "all_valid": valid == checks.len(),
+            "checks": checks,
+        }))
     }
 }
 
@@ -2226,12 +2524,13 @@ fn run_command(args: &[String]) -> Result<Value> {
         #[cfg(not(feature = "falcon"))]
         return Err(format!("{cmd}: the Falcon commands need --features falcon").into());
     }
-    if cmd.starts_with("mldsa65-") || cmd.starts_with("slhdsa-") {
-        #[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+    if cmd.starts_with("mldsa65-") || cmd.starts_with("slhdsa-") || cmd.starts_with("shrincs-") {
+        #[cfg(any(feature = "mldsa65", feature = "slhdsa", feature = "shrincs"))]
         return scheme_mode::run(&cmd, args);
-        #[cfg(not(any(feature = "mldsa65", feature = "slhdsa")))]
+        #[cfg(not(any(feature = "mldsa65", feature = "slhdsa", feature = "shrincs")))]
         return Err(format!(
-            "{cmd}: the ML-DSA-65 and SLH-DSA commands need --features mldsa65 or slhdsa"
+            "{cmd}: the ML-DSA-65, SLH-DSA and SHRINCS commands need --features mldsa65, slhdsa \
+             or shrincs"
         )
         .into());
     }
@@ -2863,11 +3162,12 @@ mod tests {
         }
     }
 
-    /// The drill commands of one new key type (`mldsa65-*` or `slhdsa-*`),
-    /// end to end under AlphaNet's numbering: keys, a single signature that
-    /// verifies, the forgeries `xrpld` must refuse, a multi-signature, a
-    /// BatchSigner and a claim; `--random` reproduces a signature.
-    #[cfg(any(feature = "mldsa65", feature = "slhdsa"))]
+    /// The drill commands of one new key type (`mldsa65-*`, `slhdsa-*` or
+    /// `shrincs-*`), end to end under AlphaNet's numbering: keys, a single
+    /// signature that verifies, the forgeries `xrpld` must refuse, a
+    /// multi-signature, a BatchSigner and a claim; `--random` reproduces a
+    /// signature (SHRINCS: is refused, and signing again gives the same).
+    #[cfg(any(feature = "mldsa65", feature = "slhdsa", feature = "shrincs"))]
     fn drill_commands_work(prefix: &str, key_type: &str, draw: usize, key_len: usize) {
         let cmd = |verb: &str| format!("{prefix}-{verb}");
         let keys = ok(&[&cmd("keygen")]);
@@ -2894,7 +3194,7 @@ mod tests {
         assert_eq!(verified["hash"], signed["hash"]);
 
         let mut kinds = vec!["flip", "truncate"];
-        if key_len == 33 {
+        if key_len == 33 || key_len == 49 {
             kinds.push("key-header");
         } else {
             assert!(call(&[&cmd("forge"), &blob, "key-header"]).is_err());
@@ -2905,17 +3205,26 @@ mod tests {
             assert_ne!(forged["hash"], signed["hash"]);
         }
 
-        // The same --random gives the same signature; another, another.
-        let random = "5A".repeat(draw);
-        let one = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
-        let two = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
-        assert_eq!(one["tx_blob"], two["tx_blob"]);
-        assert_eq!(
-            (one["random_used"].clone(), one["random_left"].clone()),
-            (json!(draw), json!(0))
-        );
-        assert_ne!(one["tx_blob"], signed["tx_blob"]);
-        assert!(call(&[&cmd("sign"), "--random", "5A", &seed, &tx]).is_err());
+        if draw == 0 {
+            // Deterministic: no --random, and the same signature every time.
+            assert!(call(&[&cmd("sign"), "--random", "5A", &seed, &tx]).is_err());
+            assert_eq!(
+                ok(&[&cmd("sign"), &seed, &tx])["tx_blob"],
+                signed["tx_blob"]
+            );
+        } else {
+            // The same --random gives the same signature; another, another.
+            let random = "5A".repeat(draw);
+            let one = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
+            let two = ok(&[&cmd("sign"), "--random", &random, &seed, &tx]);
+            assert_eq!(one["tx_blob"], two["tx_blob"]);
+            assert_eq!(
+                (one["random_used"].clone(), one["random_left"].clone()),
+                (json!(draw), json!(0))
+            );
+            assert_ne!(one["tx_blob"], signed["tx_blob"]);
+            assert!(call(&[&cmd("sign"), "--random", "5A", &seed, &tx]).is_err());
+        }
 
         let entry = ok(&[&cmd("msign"), &seed, &tx]);
         assert_eq!(entry["Signer"]["Account"], json!(address));
@@ -2987,13 +3296,91 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "mldsa65", feature = "slhdsa")))]
+    #[cfg(feature = "shrincs")]
+    #[test]
+    fn shrincs_drill_commands() {
+        drill_commands_work("shrincs", "shrincs", 0, 49);
+        // xrpld's account vector (Shrincs.cpp:450-459 at a867de5e66).
+        let keys = ok(&["shrincs-derive", "snMwVWs2hZzfDUF3p2tHZ3EgmyhFs"]);
+        assert_eq!(keys["address"], "rp4sjGtLGKoMGNri5vHmhx93U3hMW7gkAj");
+        assert_eq!(
+            keys["public_key"],
+            "F74526AC2F0C2CAEE6FD6CE52E362E8B09ADCB2C1D64112F1A037BBDC3659CAF3C758F54C69FB4F52AC9D82880941A69A2"
+        );
+        assert_eq!(keys["structure"], "001F");
+        assert_eq!(keys["private_key_len"], 82);
+        assert!(text(&keys, "node_public").starts_with("sL"));
+        assert_eq!(text(&keys, "node_public").len(), 74);
+
+        // A signature's path, and a multi-signature of every key type built in.
+        let seed = text(&keys, "seed");
+        let tx = json!({"TransactionType": "AccountSet",
+            "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "60",
+            "Sequence": 2, "NetworkID": 24100})
+        .to_string();
+        let mut specs = vec![
+            format!("{seed}:shrincs"),
+            "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r:ed25519".to_owned(),
+        ];
+        if cfg!(feature = "falcon") {
+            specs.push("sp6JdwovBCsiwnMhXuvZGZtPUoGVj:falcon".to_owned());
+        }
+        if cfg!(feature = "mldsa65") {
+            specs.push("snMwVWs2hZzfDUF3p2tHZ3EgmyhFs:ml-dsa-65".to_owned());
+        }
+        if cfg!(feature = "slhdsa") {
+            specs.push("shUwVw52ofnCUX5m7kPTKzJdr4HEH:sphincs".to_owned());
+        }
+        let mut argv = vec!["shrincs-multisign", tx.as_str()];
+        argv.extend(specs.iter().map(String::as_str));
+        let multi = ok(&argv);
+        assert_eq!(multi["verify"], json!(true));
+        assert_eq!(
+            multi["tx_json"]["Signers"].as_array().unwrap().len(),
+            specs.len()
+        );
+        let pay = json!({"TransactionType": "Payment", "Account": keys["address"],
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1",
+            "Fee": "12", "Sequence": 1, "NetworkID": 24100})
+        .to_string();
+        let signed = ok(&["shrincs-sign", &seed, &pay]);
+        let verified = ok(&["shrincs-verify", &text(&signed, "tx_blob")]);
+        assert_eq!(verified["signature_len"], 5777);
+        assert_eq!(verified["signature_path"]["path"], "stateless");
+
+        // AlphaNet's live list: fifteen SHRINCS signatures, nine stateful.
+        let vl = ok(&[
+            "shrincs-vl",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/vectors/shrincs_alphanet_vl.json"
+            ),
+        ]);
+        assert_eq!(vl["signatures"], 15);
+        assert_eq!(vl["shrincs_signatures"], 15);
+        assert_eq!(vl["stateless"], 6);
+        assert_eq!(vl["stateful"], 9);
+        assert_eq!(vl["all_valid"], json!(true));
+        assert_eq!(vl["publisher_manifest_names_it"], json!(true));
+        assert_eq!(
+            vl["vl_sha256"],
+            "E1C0C153D19598E4F4480920D146A1B6B6C8613875445A4CD63F1A71F6500931"
+        );
+        for v in vl["validators"].as_array().unwrap() {
+            assert_eq!(v["manifest_master_is_the_listed_key"], json!(true));
+            assert_eq!(v["manifest"]["verify_manifest"], json!(true));
+        }
+    }
+
+    #[cfg(not(all(feature = "mldsa65", feature = "slhdsa", feature = "shrincs")))]
     #[test]
     fn a_new_key_type_needs_its_feature() {
         #[cfg(not(feature = "mldsa65"))]
         assert!(call(&["mldsa65-keygen"]).is_err());
         #[cfg(not(feature = "slhdsa"))]
         assert!(call(&["slhdsa-keygen"]).is_err());
+        #[cfg(not(feature = "shrincs"))]
+        assert!(call(&["shrincs-keygen"]).is_err());
     }
 
     #[test]
