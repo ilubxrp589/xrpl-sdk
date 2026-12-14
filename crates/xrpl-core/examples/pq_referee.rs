@@ -230,17 +230,48 @@
 //! (role tag `XRPL SHRINCS account`, structure `00 1F`), and every signature
 //! is SHRINCS's stateless one over SHA-512Half of the signing data: 5,777
 //! bytes, deterministic, so `--random` is refused (there is nothing to draw)
-//! and signing twice gives the same signature. No command signs statefully.
-//! `shrincs-derive` also reports the secret key's structure bytes,
-//! `shrincs-verify` the `TxnSignature`'s path (`stateless` or `stateful` with
-//! its leaf), and `shrincs-forge key-header` changes the `F7`. One command
-//! more, for a validator list:
+//! and signing twice gives the same signature. `shrincs-derive` also reports
+//! the secret key's structure bytes, `shrincs-verify` the `TxnSignature`'s
+//! path (`stateless` or `stateful` with its leaf), and `shrincs-forge
+//! key-header` changes the `F7`. One command more, for a validator list, and
+//! one to read a key's signatures out of an account's history:
 //!
 //! ```text
 //! ... -- shrincs-vl    <vl.json path>        verify a validator list's every SHRINCS
 //!                                            signature: the publisher's manifest, the
 //!                                            blob's signature, each validator's manifest;
 //!                                            each signature's length, path and result
+//! ... -- shrincs-scan  <public key hex> <transactions> [<structure hex, 001F>]
+//!                                            every signature of the key in account_tx
+//!                                            answers (JSON, @path or path; binary or JSON
+//!                                            mode, one page or a list of pages): where,
+//!                                            path, counter; counters_used, duplicates
+//!                                            (a leaf used twice: must be []), highest,
+//!                                            next_safe
+//! ```
+//!
+//! With the `shrincs-leaf-file` feature, a SHRINCS key also signs
+//! **statefully**, with a leaf file (`shrincs::LeafFile`): `--leaves <file>`
+//! anywhere on a `shrincs-sign`, `-msign`, `-multisign`, `-batch` or
+//! `-claim` command line makes the key the file counts for sign through a
+//! `shrincs::StatefulSigner` (each signature takes the next leaf: 548 bytes
+//! at counter 0, up to 1,031 at 31, then stateless 5,777), and every other
+//! key as before. The answer gains `leaves`: `file`, `public_key`, `address`,
+//! `used` (one `{counter, signature_len, path}` per signature of that key),
+//! `next`, `budget`, `remaining`. A command none of whose signatures is by
+//! the file's key is an error. The file is held (locked) while the command
+//! runs. `--crash-after-reserve` (with `--leaves`) ends the process with exit
+//! status 9 and no output as soon as a counter value is on disk, before
+//! anything is signed: the crash a drill makes, which loses that leaf.
+//!
+//! ```text
+//! ... -- shrincs-leaves-init <seed> <file> [<next>]
+//!                                            start the count of the seed's account key
+//!                                            (refused if the file exists): file,
+//!                                            public_key, address, next, budget, remaining
+//! ... -- shrincs-leaves-show <file>          what it says, without signing: file,
+//!                                            public_key, address, next,
+//!                                            remaining_if_account_key, held_by_a_signer
 //! ```
 
 use serde_json::{json, Map, Value};
@@ -1701,7 +1732,7 @@ mod scheme_mode {
         /// `slhdsa-*`: SLH-DSA-SHA2-128s.
         #[cfg(feature = "slhdsa")]
         Sphincs,
-        /// `shrincs-*`: SHRINCS, stateless signing only.
+        /// `shrincs-*`: SHRINCS: stateless, or stateful with `--leaves`.
         #[cfg(feature = "shrincs")]
         Shrincs,
     }
@@ -1891,16 +1922,26 @@ mod scheme_mode {
         keys: &'a Keypair,
         scheme: Scheme,
         stream: Option<&'a RandomStream>,
+        leaves: Option<&'a Leaves>,
     }
 
     impl<'a> Signer<'a> {
-        fn new(keys: &'a Keypair, scheme: Scheme, stream: Option<&'a RandomStream>) -> Self {
+        fn new(keys: &'a Keypair, scheme: Scheme, ctx: Ctx<'a>) -> Self {
             Self {
                 keys,
                 scheme,
-                stream,
+                stream: ctx.stream,
+                leaves: ctx.leaves,
             }
         }
+    }
+
+    /// What a command's signatures draw on: the injected random stream
+    /// (`--random`), and the SHRINCS leaf file (`--leaves`).
+    #[derive(Clone, Copy)]
+    struct Ctx<'a> {
+        stream: Option<&'a RandomStream>,
+        leaves: Option<&'a Leaves>,
     }
 
     impl SigningKey for Signer<'_> {
@@ -1913,6 +1954,11 @@ mod scheme_mode {
         }
 
         fn sign_signing_data(&self, data: &[u8]) -> std::result::Result<Vec<u8>, CoreError> {
+            if let Some(leaves) = self.leaves {
+                if let Some(signature) = leaves.sign(self.keys, data)? {
+                    return Ok(signature);
+                }
+            }
             match self.stream {
                 Some(stream) if self.keys.key_type() == self.scheme.key_type() => {
                     let random = zeroize::Zeroizing::new(stream.take()?);
@@ -2030,7 +2076,7 @@ mod scheme_mode {
         tx: &Value,
         spec: &str,
         scheme: Scheme,
-        stream: Option<&RandomStream>,
+        ctx: Ctx<'_>,
     ) -> Result<([u8; 20], Value, Option<Vec<u8>>)> {
         let parts: Vec<&str> = spec.split(':').collect();
         let (seed, key_type, mode) = match parts.as_slice() {
@@ -2043,7 +2089,7 @@ mod scheme_mode {
         let keys = typed_keys(seed, key_type)?;
         let account = keys.classic_address();
         let entry = match mode {
-            "key" => sign_for_multisigning(tx, &account, &Signer::new(&keys, scheme, stream))?,
+            "key" => sign_for_multisigning(tx, &account, &Signer::new(&keys, scheme, ctx))?,
             "ref" => sign_for_multisigning(tx, &account, &AccountReference::new(keys.clone())?)?,
             other => return Err(format!("signer mode is key or ref, got {other}").into()),
         };
@@ -2119,9 +2165,14 @@ mod scheme_mode {
     /// The `mldsa65-*` and `slhdsa-*` commands.
     pub(super) fn run(cmd: &str, args: &[String]) -> Result<Value> {
         let scheme = Scheme::of(cmd)?;
-        let (args, stream) = take_stream(scheme, args)?;
+        let (args, leaves) = take_leaves(scheme, args)?;
+        let (args, stream) = take_stream(scheme, &args)?;
         let args = args.as_slice();
         let stream = stream.as_ref();
+        let ctx = Ctx {
+            stream,
+            leaves: leaves.as_ref(),
+        };
         let verb = cmd.split_once('-').map_or("", |(_, verb)| verb);
         let out = match verb {
             "keygen" => keys_json(scheme, &Seed::generate_with_type(scheme.key_type())),
@@ -2134,7 +2185,7 @@ mod scheme_mode {
                 let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
                 in_numbering(&tx, || {
                     signed(
-                        &sign_transaction(&tx, &Signer::new(&keys, scheme, stream))?,
+                        &sign_transaction(&tx, &Signer::new(&keys, scheme, ctx))?,
                         &[],
                     )
                 })
@@ -2146,7 +2197,7 @@ mod scheme_mode {
                     let entry = sign_for_multisigning(
                         &tx,
                         &keys.classic_address(),
-                        &Signer::new(&keys, scheme, stream),
+                        &Signer::new(&keys, scheme, ctx),
                     )?;
                     Ok(json!({ "Signer": entry }))
                 })
@@ -2163,7 +2214,7 @@ mod scheme_mode {
                         .get(3..)
                         .unwrap_or_default()
                         .iter()
-                        .map(|spec| multisigner(&tx, spec, scheme, stream))
+                        .map(|spec| multisigner(&tx, spec, scheme, ctx))
                         .collect::<Result<Vec<_>>>()?;
                     entries.sort_by_key(|(id, _, _)| *id);
                     let own: Vec<Vec<u8>> = entries
@@ -2195,14 +2246,14 @@ mod scheme_mode {
                         signers.push(batch::sign_batch_as(
                             &tx,
                             account,
-                            &Signer::new(&keys, scheme, stream),
+                            &Signer::new(&keys, scheme, ctx),
                         )?);
                         own.extend(own_key(&keys, false));
                     }
                     if !signers.is_empty() {
                         batch::add_batch_signers(&mut tx, signers)?;
                     }
-                    let outer_signed = sign_transaction(&tx, &Signer::new(&outer, scheme, stream))?;
+                    let outer_signed = sign_transaction(&tx, &Signer::new(&outer, scheme, ctx))?;
                     let inner: Vec<Value> = batch::inner_transactions(&outer_signed)?
                         .into_iter()
                         .map(|t| -> Result<Value> {
@@ -2233,11 +2284,8 @@ mod scheme_mode {
                 let keys = scheme_keys(scheme, &arg(args, 2, "seed")?)?;
                 let channel = arg(args, 3, "channel id")?;
                 let drops: u64 = arg(args, 4, "drops")?.parse()?;
-                let signature = sign_payment_channel_claim(
-                    &channel,
-                    drops,
-                    &Signer::new(&keys, scheme, stream),
-                )?;
+                let signature =
+                    sign_payment_channel_claim(&channel, drops, &Signer::new(&keys, scheme, ctx))?;
                 let public_key = hex::encode_upper(keys.public_key());
                 Ok(json!({
                     "verify": verify_payment_channel_claim(&channel, drops, &signature, &public_key)?,
@@ -2282,6 +2330,12 @@ mod scheme_mode {
                 let tx = decode_any(&blob)?;
                 in_numbering(&tx.clone(), || forged(scheme, tx, &kind))
             }
+            #[cfg(feature = "shrincs-leaf-file")]
+            "leaves-init" if scheme == Scheme::Shrincs => leaves::init(args),
+            #[cfg(feature = "shrincs-leaf-file")]
+            "leaves-show" if scheme == Scheme::Shrincs => leaves::show(args),
+            #[cfg(feature = "shrincs")]
+            "scan" if scheme == Scheme::Shrincs => super::shrincs_scan::run(args),
             #[cfg(feature = "shrincs")]
             "vl" if scheme == Scheme::Shrincs => {
                 let given = args.get(2).ok_or("missing argument: vl.json path")?;
@@ -2294,7 +2348,11 @@ mod scheme_mode {
             }
             _ => {
                 let p = scheme.prefix();
-                let vl = if p == "shrincs" { " | shrincs-vl" } else { "" };
+                let vl = if p == "shrincs" {
+                    " | shrincs-vl | shrincs-scan | shrincs-leaves-init | shrincs-leaves-show"
+                } else {
+                    ""
+                };
                 Err(format!(
                     "unknown command {cmd}: {p}-keygen | {p}-derive | {p}-sign | {p}-msign | \
                      {p}-multisign | {p}-batch | {p}-claim | {p}-verify | {p}-forge{vl}"
@@ -2302,10 +2360,424 @@ mod scheme_mode {
                 .into())
             }
         }?;
-        Ok(match stream {
+        let out = match stream {
             Some(stream) => merged(out, &stream.report()),
             None => out,
+        };
+        Ok(match &leaves {
+            Some(leaves) => merged(out, &json!({ "leaves": leaves.report()? })),
+            None => out,
         })
+    }
+
+    /// `args` without `--leaves <file>` and `--crash-after-reserve`, and the
+    /// leaf file they open (SHRINCS only, the `shrincs-leaf-file` feature).
+    fn take_leaves(scheme: Scheme, args: &[String]) -> Result<(Vec<String>, Option<Leaves>)> {
+        let (mut rest, mut path, mut crash) = (Vec::new(), None, false);
+        let mut it = args.iter().cloned();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--leaves" => path = Some(it.next().ok_or("--leaves takes a leaf file")?),
+                "--crash-after-reserve" => crash = true,
+                _ => rest.push(a),
+            }
+        }
+        if path.is_none() && !crash {
+            return Ok((rest, None));
+        }
+        #[cfg(feature = "shrincs-leaf-file")]
+        {
+            if scheme != Scheme::Shrincs {
+                return Err("--leaves is for the shrincs-* commands".into());
+            }
+            let path = path.ok_or("--crash-after-reserve needs --leaves <file>")?;
+            Ok((rest, Some(Leaves::open(&path, crash)?)))
+        }
+        #[cfg(not(feature = "shrincs-leaf-file"))]
+        {
+            let _ = scheme;
+            Err("--leaves needs --features shrincs-leaf-file".into())
+        }
+    }
+
+    /// No leaf file without the `shrincs-leaf-file` feature.
+    #[cfg(not(feature = "shrincs-leaf-file"))]
+    enum Leaves {}
+
+    #[cfg(not(feature = "shrincs-leaf-file"))]
+    impl Leaves {
+        fn sign(&self, _: &Keypair, _: &[u8]) -> std::result::Result<Option<Vec<u8>>, CoreError> {
+            match *self {}
+        }
+
+        fn report(&self) -> Result<Value> {
+            match *self {}
+        }
+    }
+
+    #[cfg(feature = "shrincs-leaf-file")]
+    use leaves::Leaves;
+
+    /// `--leaves <file>`: the SHRINCS key whose count the file holds signs
+    /// statefully (`StatefulSigner` over the `LeafFile`), every other key as
+    /// before; `shrincs-leaves-init` and `shrincs-leaves-show`.
+    #[cfg(feature = "shrincs-leaf-file")]
+    mod leaves {
+        use super::super::{arg, Result};
+        use super::{path_json, scheme_keys, Scheme};
+        use serde_json::{json, Value};
+        use std::cell::{Cell, RefCell};
+        use xrpl_core::address::encode_account_id;
+        use xrpl_core::crypto::shrincs::{stateful_counter, LeafCounter, LeafFile, StatefulSigner};
+        use xrpl_core::crypto::signing::public_key_to_account_id;
+        use xrpl_core::crypto::{Keypair, SigningKey};
+        use xrpl_core::CoreError;
+
+        pub(super) struct Leaves {
+            path: String,
+            file: LeafFile,
+            crash_after_reserve: bool,
+            budget: Cell<Option<u64>>,
+            used: RefCell<Vec<Value>>,
+        }
+
+        /// The leaf file, except that with `--crash-after-reserve` the
+        /// process ends (exit status 9, no output) as soon as a counter value
+        /// is on disk, before anything is signed: the crash a drill makes.
+        impl LeafCounter for Leaves {
+            fn public_key(&self) -> &[u8] {
+                LeafCounter::public_key(&self.file)
+            }
+
+            fn reserve(&self, budget: u64) -> std::result::Result<Option<u64>, CoreError> {
+                let reserved = self.file.reserve(budget)?;
+                if let (true, Some(counter)) = (self.crash_after_reserve, reserved) {
+                    eprintln!(
+                        "--crash-after-reserve: counter {counter} is on disk, nothing signed; \
+                         exiting 9"
+                    );
+                    std::process::exit(9);
+                }
+                Ok(reserved)
+            }
+
+            fn next(&self) -> std::result::Result<u64, CoreError> {
+                self.file.next()
+            }
+        }
+
+        fn address(public_key: &[u8]) -> String {
+            encode_account_id(&public_key_to_account_id(public_key))
+        }
+
+        impl Leaves {
+            /// Open the file (and hold it) for the key it names.
+            pub(super) fn open(path: &str, crash_after_reserve: bool) -> Result<Self> {
+                let state = LeafFile::inspect(path)?;
+                Ok(Self {
+                    path: path.to_owned(),
+                    file: LeafFile::open(path, &state.public_key)?,
+                    crash_after_reserve,
+                    budget: Cell::new(None),
+                    used: RefCell::new(Vec::new()),
+                })
+            }
+
+            /// A stateful signature over `data` when `keys` is the file's key;
+            /// `None` for any other key.
+            pub(super) fn sign(
+                &self,
+                keys: &Keypair,
+                data: &[u8],
+            ) -> std::result::Result<Option<Vec<u8>>, CoreError> {
+                if keys.public_key() != LeafCounter::public_key(&self.file) {
+                    return Ok(None);
+                }
+                let signer = StatefulSigner::new(keys.clone(), self)?;
+                self.budget.set(Some(signer.budget()));
+                let signature = signer.sign_signing_data(data)?;
+                let structure = keys
+                    .private_key()
+                    .get(64..66)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .unwrap_or_default();
+                self.used.borrow_mut().push(json!({
+                    "counter": stateful_counter(structure, &signature),
+                    "signature_len": signature.len(),
+                    "path": path_json(&signature).get("path").cloned(),
+                }));
+                Ok(Some(signature))
+            }
+
+            /// What the command's signatures took from the file.
+            pub(super) fn report(&self) -> Result<Value> {
+                let used = self.used.borrow();
+                if used.is_empty() {
+                    return Err(format!(
+                        "--leaves {}: no signature of this command was made by the key it \
+                         counts for ({})",
+                        self.path,
+                        address(LeafCounter::public_key(&self.file))
+                    )
+                    .into());
+                }
+                let next = self.file.next()?;
+                let budget = self.budget.get().unwrap_or(0);
+                Ok(json!({
+                    "file": self.path,
+                    "public_key": hex::encode_upper(LeafCounter::public_key(&self.file)),
+                    "address": address(LeafCounter::public_key(&self.file)),
+                    "used": *used,
+                    "next": next,
+                    "budget": budget,
+                    "remaining": budget.saturating_sub(next),
+                }))
+            }
+        }
+
+        /// `shrincs-leaves-init <seed> <file> [<next>]`: start the count of a
+        /// seed's account key (0, or `next` for a key whose earlier counters
+        /// the ledger shows used; see `shrincs-scan`).
+        pub(super) fn init(args: &[String]) -> Result<Value> {
+            let keys = scheme_keys(Scheme::Shrincs, &arg(args, 2, "seed")?)?;
+            let path = arg(args, 3, "leaf file")?;
+            let next: u64 = match args.get(4) {
+                Some(n) => n.parse()?,
+                None => 0,
+            };
+            let file = LeafFile::create_at(&path, keys.public_key(), next)?;
+            let budget = StatefulSigner::new(keys.clone(), &file)?.budget();
+            Ok(json!({
+                "file": path,
+                "public_key": hex::encode_upper(keys.public_key()),
+                "address": keys.classic_address(),
+                "next": next,
+                "budget": budget,
+                "remaining": budget.saturating_sub(next),
+            }))
+        }
+
+        /// `shrincs-leaves-show <file>`: what the file says, and whether a
+        /// signer holds it now.
+        pub(super) fn show(args: &[String]) -> Result<Value> {
+            let path = arg(args, 2, "leaf file")?;
+            let state = LeafFile::inspect(&path)?;
+            let held = match LeafFile::open(&path, &state.public_key) {
+                Ok(file) => {
+                    drop(file);
+                    false
+                }
+                Err(e) if e.to_string().contains("another signer holds it") => true,
+                Err(e) => return Err(e.into()),
+            };
+            Ok(json!({
+                "file": path,
+                "public_key": hex::encode_upper(&state.public_key),
+                "address": address(&state.public_key),
+                "next": state.next,
+                "remaining_if_account_key": 32u64.saturating_sub(state.next),
+                "held_by_a_signer": held,
+            }))
+        }
+    }
+}
+
+/// `shrincs-scan <public key hex> <transactions> [<structure hex>]`: every
+/// signature a SHRINCS key made in a set of ledger transactions (an
+/// account's history, as `account_tx` returns it), with the counter each
+/// stateful one used. `<transactions>` is JSON text, `@<path>` or a path:
+/// one `account_tx` answer, a list of them (its pages), or a list of
+/// transactions, each with `tx_blob` (binary mode), `tx_json` (API v2) or
+/// `tx` (API v1). It finds the key's signature as the account's
+/// (`TxnSignature`), as a multi-signer (`Signers`), as a `Batch` signer
+/// (`BatchSigners`, and their `Signers`) and on a payment channel claim
+/// (`Signature`, with `PublicKey`). `duplicates` lists a counter seen in
+/// two transactions: a leaf used twice, which must never be. `next_safe` is
+/// one past the highest counter: where a new count may start.
+#[cfg(feature = "shrincs")]
+mod shrincs_scan {
+    use super::drill::decode_any;
+    use super::{arg, Result};
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+    use xrpl_core::codec::encode_transaction_json;
+    use xrpl_core::crypto::shrincs::{self, stateful_counter, SignaturePath};
+    use xrpl_core::hashes::transaction_id;
+
+    /// Every transaction entry in `doc`, however it is wrapped.
+    fn entries(doc: &Value, out: &mut Vec<Value>) {
+        match doc {
+            Value::Array(items) => items.iter().for_each(|i| entries(i, out)),
+            Value::Object(map) => {
+                if let Some(result) = map.get("result") {
+                    entries(result, out);
+                } else if let Some(Value::Array(txs)) = map.get("transactions") {
+                    out.extend(txs.iter().cloned());
+                } else {
+                    out.push(doc.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The transaction of an entry, and its hash.
+    fn transaction(entry: &Value) -> Result<Option<(Value, String)>> {
+        let tx = if let Some(blob) = entry.get("tx_blob").and_then(Value::as_str) {
+            decode_any(&hex::decode(blob)?)?
+        } else if let Some(tx) = entry.get("tx_json").or_else(|| entry.get("tx")) {
+            tx.clone()
+        } else if entry.get("TransactionType").is_some() {
+            entry.clone()
+        } else {
+            return Ok(None);
+        };
+        let hash = match entry
+            .get("hash")
+            .or_else(|| tx.get("hash"))
+            .and_then(Value::as_str)
+        {
+            Some(h) => h.to_uppercase(),
+            None => {
+                let mut bare = tx.clone();
+                if let Some(obj) = bare.as_object_mut() {
+                    obj.remove("hash");
+                }
+                transaction_id(&encode_transaction_json(&bare)?).to_string()
+            }
+        };
+        Ok(Some((tx, hash)))
+    }
+
+    fn hex_of(v: &Value, field: &str) -> Option<String> {
+        v.get(field).and_then(Value::as_str).map(str::to_uppercase)
+    }
+
+    /// The key's signatures in `tx`: (where, signature).
+    fn signatures(tx: &Value, key: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut take = |at: String, holder: &Value, key_field: &str, sig_field: &str| {
+            if hex_of(holder, key_field).as_deref() == Some(key) {
+                if let Some(sig) = hex_of(holder, sig_field).and_then(|s| hex::decode(s).ok()) {
+                    out.push((at, sig));
+                }
+            }
+        };
+        take("TxnSignature".into(), tx, "SigningPubKey", "TxnSignature");
+        let signers = |v: &Value| -> Vec<Value> {
+            v.get("Signers")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|s| s.get("Signer").cloned()).collect())
+                .unwrap_or_default()
+        };
+        for (i, s) in signers(tx).iter().enumerate() {
+            take(format!("Signers[{i}]"), s, "SigningPubKey", "TxnSignature");
+        }
+        let batch: Vec<Value> = tx
+            .get("BatchSigners")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.get("BatchSigner").cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (i, b) in batch.iter().enumerate() {
+            take(
+                format!("BatchSigners[{i}]"),
+                b,
+                "SigningPubKey",
+                "TxnSignature",
+            );
+            for (j, s) in signers(b).iter().enumerate() {
+                take(
+                    format!("BatchSigners[{i}].Signers[{j}]"),
+                    s,
+                    "SigningPubKey",
+                    "TxnSignature",
+                );
+            }
+        }
+        if tx.get("TransactionType").and_then(Value::as_str) == Some("PaymentChannelClaim") {
+            take("Signature".into(), tx, "PublicKey", "Signature");
+        }
+        out
+    }
+
+    pub(super) fn run(args: &[String]) -> Result<Value> {
+        let key = arg(args, 2, "public key hex")?.trim().to_uppercase();
+        if !shrincs::is_public_key(&hex::decode(&key)?) {
+            return Err("not a SHRINCS public key (49 bytes, F7 first)".into());
+        }
+        let given = args
+            .get(3)
+            .ok_or("missing argument: transactions (JSON, @path or path)")?;
+        let text = if given.trim_start().starts_with(['{', '[']) {
+            given.clone()
+        } else {
+            std::fs::read_to_string(given.trim_start_matches('@'))?
+        };
+        let structure: [u8; 2] = match args.get(4) {
+            Some(s) => <[u8; 2]>::try_from(hex::decode(s)?.as_slice())
+                .map_err(|_| "a structure is two bytes in hex, such as 001F")?,
+            None => [0x00, 0x1F],
+        };
+        let mut all = Vec::new();
+        entries(&serde_json::from_str(&text)?, &mut all);
+        let (mut seen, mut rows) = (BTreeSet::new(), Vec::new());
+        let mut by_counter: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let (mut stateful, mut stateless) = (0u64, 0u64);
+        for entry in &all {
+            let Some((tx, hash)) = transaction(entry)? else {
+                continue;
+            };
+            if !seen.insert(hash.clone()) {
+                continue;
+            }
+            for (at, signature) in signatures(&tx, &key) {
+                let counter = stateful_counter(structure, &signature);
+                let path = match shrincs::signature_path(&signature) {
+                    Some(SignaturePath::Stateless) => "stateless",
+                    Some(SignaturePath::Stateful { .. }) => "stateful",
+                    _ => "not a SHRINCS signature",
+                };
+                match (path, counter) {
+                    ("stateless", _) => stateless += 1,
+                    (_, Some(c)) => {
+                        stateful += 1;
+                        by_counter.entry(c).or_default().push(hash.clone());
+                    }
+                    _ => {}
+                }
+                rows.push(json!({
+                    "hash": hash,
+                    "transaction_type": tx.get("TransactionType"),
+                    "ledger_index": entry.get("ledger_index").or_else(|| tx.get("ledger_index")),
+                    "where": at,
+                    "path": path,
+                    "counter": counter,
+                    "signature_len": signature.len(),
+                }));
+            }
+        }
+        let duplicates: Vec<Value> = by_counter
+            .iter()
+            .filter(|(_, hashes)| hashes.len() > 1)
+            .map(|(c, hashes)| json!({"counter": c, "hashes": hashes}))
+            .collect();
+        let highest = by_counter.keys().next_back().copied();
+        Ok(json!({
+            "public_key": key,
+            "structure": hex::encode_upper(structure),
+            "transactions_read": seen.len(),
+            "signatures": rows,
+            "stateful": stateful,
+            "stateless": stateless,
+            "counters_used": by_counter.keys().collect::<Vec<_>>(),
+            "duplicates": duplicates,
+            "highest": highest,
+            "next_safe": highest.map_or(0, |h| h + 1),
+        }))
     }
 }
 
@@ -3370,6 +3842,187 @@ mod tests {
             assert_eq!(v["manifest_master_is_the_listed_key"], json!(true));
             assert_eq!(v["manifest"]["verify_manifest"], json!(true));
         }
+    }
+
+    /// `--leaves`, `shrincs-leaves-init`, `shrincs-leaves-show` and
+    /// `shrincs-scan`: each signing command takes the next leaf of the file's
+    /// key and says which; the scan finds every counter, once.
+    #[cfg(feature = "shrincs-leaf-file")]
+    #[test]
+    fn shrincs_leaf_file_commands() {
+        use xrpl_core::crypto::shrincs::LeafFile;
+        let dir = std::env::temp_dir().join(format!("pq-referee-leaves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.leaves").display().to_string();
+        let keys = ok(&["shrincs-keygen"]);
+        let (seed, address) = (text(&keys, "seed"), text(&keys, "address"));
+        let init = ok(&["shrincs-leaves-init", &seed, &file]);
+        assert_eq!(
+            (init["next"].clone(), init["budget"].clone()),
+            (json!(0), json!(32))
+        );
+        assert_eq!(init["address"], json!(address));
+        assert!(call(&["shrincs-leaves-init", &seed, &file]).is_err());
+        let show = ok(&["shrincs-leaves-show", &file]);
+        assert_eq!(show["next"], 0);
+        assert_eq!(show["held_by_a_signer"], json!(false));
+
+        let pay = json!({"TransactionType": "Payment", "Account": address,
+            "Destination": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Amount": "1",
+            "Fee": "12", "Sequence": 1, "NetworkID": 24100})
+        .to_string();
+        let one = ok(&["shrincs-sign", "--leaves", &file, &seed, &pay]);
+        assert_eq!(one["verify"], json!(true));
+        assert_eq!(one["signature_len"], 548);
+        assert_eq!(
+            one["leaves"]["used"],
+            json!([{"counter": 0, "signature_len": 548, "path": "stateful"}])
+        );
+        assert_eq!(
+            (
+                one["leaves"]["next"].clone(),
+                one["leaves"]["remaining"].clone()
+            ),
+            (json!(1), json!(31))
+        );
+        let two = ok(&["shrincs-sign", &seed, &pay, "--leaves", &file]);
+        assert_eq!(two["signature_len"], 564);
+        assert_ne!(two["hash"], one["hash"]);
+        let stateless = ok(&["shrincs-sign", &seed, &pay]);
+        assert_eq!(stateless["signature_len"], 5777);
+
+        let set = json!({"TransactionType": "AccountSet",
+            "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Fee": "36", "Sequence": 2,
+            "NetworkID": 24100})
+        .to_string();
+        let multi = ok(&[
+            "shrincs-multisign",
+            "--leaves",
+            &file,
+            &set,
+            &format!("{seed}:shrincs"),
+            "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r:ed25519",
+        ]);
+        assert_eq!(multi["verify"], json!(true));
+        assert_eq!(multi["leaves"]["used"][0]["counter"], 2);
+
+        let channel = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+        let claim = ok(&[
+            "shrincs-claim",
+            "--leaves",
+            &file,
+            &seed,
+            channel,
+            "1000000",
+        ]);
+        assert_eq!(claim["verify"], json!(true));
+        assert_eq!(claim["signature_len"], 596);
+        assert_eq!(claim["leaves"]["used"][0]["counter"], 3);
+
+        let inner = |from: &str, to: &str, seq: u32| {
+            json!({"RawTransaction": {"TransactionType": "Payment", "Account": from,
+                "Destination": to, "Amount": "1000", "Sequence": seq, "Fee": "0",
+                "Flags": 0x4000_0000u32, "SigningPubKey": "", "NetworkID": 24100}})
+        };
+        let batch_json = json!({"TransactionType": "Batch", "Account": address, "Fee": "100",
+            "Sequence": 6, "Flags": 0x0001_0000, "NetworkID": 24100,
+            "RawTransactions": [inner(&address, "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", 7),
+                inner(&address, "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", 8)]});
+        let batch = ok(&[
+            "shrincs-batch",
+            "--leaves",
+            &file,
+            &seed,
+            "shrincs",
+            &batch_json.to_string(),
+        ]);
+        assert_eq!(batch["verify"], json!(true));
+        assert_eq!(batch["leaves"]["used"][0]["counter"], 4);
+
+        // Held by a signer: show says so, a signing command is refused.
+        let held = LeafFile::open(&file, &hex::decode(text(&keys, "public_key")).unwrap()).unwrap();
+        assert_eq!(
+            ok(&["shrincs-leaves-show", &file])["held_by_a_signer"],
+            json!(true)
+        );
+        assert!(call(&["shrincs-sign", "--leaves", &file, &seed, &pay]).is_err());
+        drop(held);
+        // A command that never signs with the file's key, a missing file, the
+        // flags on another key type, a crash flag with no file: refused.
+        assert!(call(&[
+            "shrincs-claim",
+            "--leaves",
+            &file,
+            "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r",
+            channel,
+            "1"
+        ])
+        .is_err());
+        let other = text(&ok(&["shrincs-keygen"]), "seed");
+        assert!(call(&["shrincs-sign", "--leaves", &file, &other, &pay]).is_err());
+        assert!(call(&[
+            "shrincs-sign",
+            "--leaves",
+            &dir.join("none").display().to_string(),
+            &seed,
+            &pay
+        ])
+        .is_err());
+        assert!(call(&["shrincs-sign", "--crash-after-reserve", &seed, &pay]).is_err());
+        #[cfg(feature = "slhdsa")]
+        assert!(call(&["slhdsa-keygen", "--leaves", &file]).is_err());
+        assert_eq!(ok(&["shrincs-leaves-show", &file])["next"], 5);
+
+        // The scan: an account_tx answer in binary mode and one in JSON, the
+        // same transaction twice, a claim carrying its signature.
+        let entry =
+            |v: &Value| json!({"tx_blob": v["tx_blob"], "hash": v["hash"], "validated": true});
+        let claim_tx = json!({"tx_json": {"TransactionType": "PaymentChannelClaim",
+            "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", "Channel": channel,
+            "Balance": "1000000", "Amount": "1000000", "Signature": claim["signature"],
+            "PublicKey": claim["public_key"], "Fee": "12", "Sequence": 9},
+            "hash": "11".repeat(32)});
+        let pages = json!([
+            {"result": {"transactions": [entry(&one), entry(&two), entry(&stateless)]}},
+            {"result": {"transactions": [entry(&two), entry(&multi), entry(&batch), claim_tx]}},
+        ]);
+        let key = text(&keys, "public_key");
+        let scan = ok(&["shrincs-scan", &key, &pages.to_string()]);
+        assert_eq!(scan["counters_used"], json!([0, 1, 2, 3, 4]));
+        assert_eq!(scan["duplicates"], json!([]));
+        assert_eq!(
+            (scan["highest"].clone(), scan["next_safe"].clone()),
+            (json!(4), json!(5))
+        );
+        assert_eq!(
+            (scan["stateful"].clone(), scan["stateless"].clone()),
+            (json!(5), json!(1))
+        );
+        assert_eq!(scan["transactions_read"], 6);
+        let wheres: Vec<&str> = scan["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["where"].as_str().unwrap())
+            .collect();
+        // Signers go in account-ID order: the random key's place varies.
+        assert!(wheres[3].starts_with("Signers["), "{wheres:?}");
+        assert_eq!(
+            [wheres[0], wheres[1], wheres[2], wheres[4], wheres[5]],
+            [
+                "TxnSignature",
+                "TxnSignature",
+                "TxnSignature",
+                "TxnSignature",
+                "Signature"
+            ]
+        );
+        // The same leaf in two transactions is reported.
+        let mut copy = claim_tx.clone();
+        copy["hash"] = json!("22".repeat(32));
+        let twice = ok(&["shrincs-scan", &key, &json!([claim_tx, copy]).to_string()]);
+        assert_eq!(twice["duplicates"][0]["counter"], 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(all(feature = "mldsa65", feature = "slhdsa", feature = "shrincs")))]
