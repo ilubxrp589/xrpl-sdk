@@ -1751,7 +1751,7 @@ mod tests {
             let mut key = [0x11u8; 33];
             key[0] = first;
             let refused = verify_signing_data(&key, b"data", &[0x30; 70]).unwrap_err();
-            let text = refused.to_string();
+            let text = format!("{refused}");
             assert!(matches!(refused, CoreError::UnknownKeyType(_)), "{first:02X}: {text}");
             assert!(!text.contains("expected 33 bytes"), "{text}");
             if !(cfg!(feature = "pq") && first == 0xF2) {
