@@ -101,8 +101,10 @@ fn the_drafts_key_generation_rows() {
 /// Every row of the draft's `signatures_valid.csv` verifies (empty context,
 /// no added randomness, the message itself), its leaf is the one its counter
 /// names, and the stateless row is signed again byte for byte, as `xrpld`'s
-/// `Shrincs.cpp` does with `rs::shrincs::sign`. No stateful row is signed
-/// again: there is no stateful signing here.
+/// `Shrincs.cpp` does with `rs::shrincs::sign`. The stateful rows are
+/// signed again by the library's own known answers (`halcyon-xrpl-shrincs`,
+/// `tests/kat.rs`); the SDK's stateful signer meets `xrpld`'s stateful
+/// vector byte for byte in `shrincs_stateful.rs`.
 #[test]
 fn the_drafts_signature_rows() {
     let rows = csv("bipSignaturesCsv", SIGNATURES_CSV_SHA256);

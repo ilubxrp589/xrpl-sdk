@@ -607,7 +607,8 @@ impl Keypair {
     /// A shrincs key, with the `shrincs` feature, signs as a secp256k1 key
     /// does, SHA-512Half of the message, on SHRINCS's stateless path: 5,777
     /// bytes, deterministic, so two signatures over one message are the same
-    /// (`shrincs::sign`; there is no stateful signing).
+    /// (`shrincs::sign`; a `Keypair` never signs statefully, a
+    /// `shrincs::StatefulSigner` does).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};

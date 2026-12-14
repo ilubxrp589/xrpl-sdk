@@ -17,7 +17,7 @@
 //! | Public key | [`PUBLIC_KEY_LEN`] (49) | [`PUBLIC_KEY_HEADER`] `F7` ‖ `pk_seed` (16) ‖ `sl_root` (16) ‖ `sf_root` (16) (`shrincsPublicKey`, `shrincs_keys.cpp:87-110`; `publicKeyType`, `PublicKey.cpp:311-312`) |
 //! | Secret key | [`SECRET_KEY_LEN`] (82) | `sk_seed` ‖ `sk_prf` ‖ `pk_seed` ‖ `sl_root` ‖ structure (2, at byte 64) ‖ `sf_root`, no header (`SecretKey::kShrincsSize`) |
 //! | Signature, stateless | [`STATELESS_SIGNATURE_LEN`] (5,777) | `FF` ‖ SLH-DSA (n 16, d 5, h′ 9, a 13, k 10) over `sf_root` ‖ message; a `TxnSignature` of this length has the VL prefix `D6 D0` (5,780 bytes on the wire with its field header) |
-//! | Signature, stateful | [`MIN_SIGNATURE_LEN`] (548) to [`MAX_STATEFUL_SIGNATURE_LEN`] (4,619) | leaf height (< 255) ‖ `R` ‖ leaf index ‖ WOTS+C ‖ authentication path; only read here, never made |
+//! | Signature, stateful | [`MIN_SIGNATURE_LEN`] (548) to [`MAX_STATEFUL_SIGNATURE_LEN`] (4,619) | leaf height (< 255) ‖ `R` ‖ leaf index ‖ WOTS+C ‖ authentication path; made only by a [`StatefulSigner`] (548 to 1,031 bytes for an account key) |
 //!
 //! The account ID is RIPEMD-160 of SHA-256 of all 49 public key bytes, the
 //! `F7` included, as for any other key.
@@ -43,25 +43,63 @@
 //! (`loadValidatorToken`, `Manifest.cpp:447-454`). One seed gives a
 //! different key in each role.
 //!
-//! ## Signatures: stateless only
+//! ## Signatures: stateless by default
 //!
-//! A SHRINCS key has two ways to sign. The **stateful** one uses one leaf of
-//! the key's tree per signature, 548 bytes and up, and must never use a leaf
-//! twice: two signatures under one leaf let anyone who sees both forge
-//! more. Doing that safely needs a counter that is written to durable storage
-//! before each signature is released, is never restored from a backup, and
-//! is never shared between two processes or two copies of the seed. The
-//! **stateless** one is SLH-DSA under SHRINCS's parameters: always 5,777
-//! bytes, and safe to repeat.
+//! A SHRINCS key has two ways to sign. The **stateless** one is SLH-DSA
+//! under SHRINCS's parameters: always 5,777 bytes, and safe to repeat. The
+//! **stateful** one uses one leaf of the key's tree per signature, 548
+//! bytes and up, and must never use a leaf twice: two signatures under one
+//! leaf let anyone who sees both forge more.
 //!
-//! This module, like `xrpld` (which holds no counter, `shrincs.h:4-6`), signs
-//! **only** on the stateless path, with an empty context and no added
-//! randomness: the signature is deterministic, so signing a transaction twice
-//! gives the same signature and the same transaction ID. There is no
-//! stateful signing function, and none will be added without a durable
-//! counter store behind it. It **verifies** both paths, so a stateful
-//! signature `xrpld`, xrpl.js or the validator-keys tool made (AlphaNet's
-//! validator masters and list publisher sign that way) verifies here.
+//! [`Keypair`](super::Keypair), [`sign`] and [`sign_digest`] sign **only**
+//! on the stateless path, like `xrpld` (which holds no counter,
+//! `shrincs.h:4-6`), with an empty context and no added randomness: the
+//! signature is deterministic, so signing a transaction twice gives the
+//! same signature and the same transaction ID. Every path **verifies**
+//! both, so a stateful signature `xrpld`, xrpl.js or the validator-keys
+//! tool made (AlphaNet's validator masters and list publisher sign that
+//! way) verifies here.
+//!
+//! ## Stateful signatures: one leaf each, never twice
+//!
+//! A [`StatefulSigner`] signs on the stateful path, with the leaf counter
+//! it is given ([`LeafCounter`]; `LeafFile` with the `shrincs-leaf-file`
+//! feature), while the key's tree has leaves left; then statelessly. An
+//! account key (`00 1F`) has 32 leaves: counter `k` < 31 signs with
+//! 548 + 16·`k` bytes, one more from `k` = 8, two from 16, three from 24, up
+//! to 1,031 at counters 30 and 31; the 33rd signature on is stateless.
+//!
+//! | Counter | Leaf (index, height) | Signature |
+//! |---|---|---|
+//! | 0 | 1, 254 | 548 bytes |
+//! | 1 | 1, 253 | 564 bytes |
+//! | `k` < 31 | 1, 254 − `k` | 548 + 16`k` (+1 from `k` = 8, +2 from 16, +3 from 24) |
+//! | 31 | 0, 224 | 1,031 bytes |
+//! | 32 and on | none | 5,777 bytes, stateless |
+//!
+//! What the SDK does to keep a leaf from being used twice:
+//!
+//! * the counter reserves each value **durably before** the leaf signs, so
+//!   a crash loses a leaf and never reuses one (`LeafFile` flushes the new
+//!   count to disk, renames it into place and reads it back first);
+//! * one signer at a time (`LeafFile` holds a file lock while open; a
+//!   second open, here or in another process, is refused);
+//! * no guessing: a counter that cannot read or write its count with
+//!   certainty stops the signature, a count is never started on its own,
+//!   and a counter that hands the same value out twice, or one past the
+//!   key's leaves, is caught before anything is signed;
+//! * every stateful signature is checked to be the one its leaf names and
+//!   to verify before it is released.
+//!
+//! What no code can check, and must not be done: a copy or a restored
+//! backup of a count in use, or the same seed signing statefully on two
+//! machines or with two tools (xrpl.js's `Wallet` signs a key's first
+//! transaction at counter 0, in memory only). After a restore, [`stateful_counter`] reads the counters an
+//! account's past signatures used, and `LeafFile::create_at` starts a new
+//! count past the highest. When in doubt, sign statelessly.
+//!
+//! A validator's signing key (depth 0) has no stateful leaf, and a
+//! `StatefulSigner` refuses it.
 //!
 //! What is signed is the same as for a secp256k1 key: SHA-512Half of the
 //! signing data (a transaction, a multi-signature, a `Batch` signature, a
@@ -126,6 +164,9 @@
 
 use crate::CoreError;
 use sha2::{Digest, Sha512};
+
+mod leaves;
+pub use leaves::{stateful_counter, LeafCounter, StatefulSigner};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(not(feature = "std"))]
@@ -776,8 +817,8 @@ fn verify_raw(public_key: &[u8; 48], message: &[u8], signature: &[u8]) -> bool {
 
 /// Not part of the API: what the draft's test vectors need, and nothing
 /// XRPL does. Hidden from the documentation and outside the SemVer
-/// promise; it may change or go in any release. It has no stateful signing
-/// either.
+/// promise; it may change or go in any release. It has no stateful signing:
+/// that is [`StatefulSigner`]'s alone.
 #[doc(hidden)]
 pub mod test_vectors {
     use super::{CoreError, Zeroizing, SHRINCS_SEED_LEN};
