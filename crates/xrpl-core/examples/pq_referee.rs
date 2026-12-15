@@ -4234,4 +4234,422 @@ mod tests {
             assert_eq!(fs["verify"], json!(true));
         }
     }
+
+    /// The `lattice-*` commands (the `lattice` feature): each one proves with
+    /// the SDK's prover, builds and signs the transaction, and the blob it
+    /// prints decodes to a transaction xrpld's preflight takes, whose proof
+    /// verifies under the context and statement xrpld builds. The lattice
+    /// secrets come from 0600 files here (the drill gives them on standard
+    /// input), and no answer carries them.
+    #[cfg(all(feature = "lattice", unix))]
+    mod lattice {
+        use super::{call, ok, text};
+        use serde_json::{json, Value};
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use xrpl_core::address::decode_account_id;
+        use xrpl_core::codec::decode_transaction_binary;
+        use xrpl_core::codec::definitions::Definitions;
+        use xrpl_core::lattice::keys::{encrypt, SecretKey};
+        use xrpl_core::lattice::wire::{self, amount_message, Ciphertext, PublicKey};
+        use xrpl_core::lattice::{context, verify};
+        use xrpl_core::transaction::models::lattice::LatticeTx;
+
+        static FILES: AtomicU32 = AtomicU32::new(0);
+
+        /// A lattice secret in a 0600 file, removed when dropped. Test keys:
+        /// the seed is `[tag; 32]`.
+        struct Secret {
+            path: PathBuf,
+            hex: String,
+            key: SecretKey,
+        }
+
+        impl Drop for Secret {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        impl Secret {
+            fn new(tag: u8) -> Self {
+                let seed = [tag; 32];
+                let path = std::env::temp_dir().join(format!(
+                    "pq-referee-lattice-{}-{}.hex",
+                    std::process::id(),
+                    FILES.fetch_add(1, Ordering::Relaxed)
+                ));
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap();
+                f.write_all(hex::encode(seed).as_bytes()).unwrap();
+                Secret {
+                    path,
+                    hex: hex::encode(seed),
+                    key: SecretKey::from_seed(&seed),
+                }
+            }
+
+            fn file(&self) -> String {
+                self.path.to_string_lossy().into_owned()
+            }
+
+            fn pk(&self) -> PublicKey {
+                self.key.public_key()
+            }
+
+            fn pk_hex(&self) -> String {
+                hex::encode_upper(self.pk().encode())
+            }
+        }
+
+        /// A secp256k1 account: its seed and address.
+        fn account() -> (String, String) {
+            let seed = text(&ok(&["uov-keygen"]), "seed");
+            let address = text(&ok(&["keys-as", &seed, "secp256k1"]), "address");
+            (seed, address)
+        }
+
+        fn issuance(issuer: &str) -> String {
+            format!(
+                "{:08X}{}",
+                5,
+                hex::encode_upper(decode_account_id(issuer).unwrap())
+            )
+        }
+
+        fn iss_bytes(iss: &str) -> [u8; 24] {
+            hex::decode(iss).unwrap().try_into().unwrap()
+        }
+
+        fn id(address: &str) -> [u8; 20] {
+            decode_account_id(address).unwrap()
+        }
+
+        /// The zero balance plus one fresh encryption to `pk` of each amount.
+        fn balance(pk: &PublicKey, amounts: &[u32], salt: u8) -> Ciphertext {
+            let mut ct = wire::zero_balance();
+            for (i, &a) in amounts.iter().enumerate() {
+                let coins = [salt ^ u8::try_from(i).unwrap(); 32];
+                let enc = encrypt(&[pk], &amount_message(a), &coins).unwrap();
+                ct = wire::add(&ct, &wire::part_of(&enc, 0).unwrap());
+            }
+            ct
+        }
+
+        fn h(ct: &Ciphertext) -> String {
+            hex::encode_upper(ct.encode())
+        }
+
+        fn tx(kind: &str, account: &str, iss: &str, sequence: u32, more: &Value) -> String {
+            let mut t = json!({"TransactionType": kind, "Account": account,
+                "MPTokenIssuanceID": iss, "Sequence": sequence, "Flags": 0,
+                "NetworkID": 24100, "LastLedgerSequence": 99});
+            for (k, v) in more.as_object().unwrap() {
+                t[k] = v.clone();
+            }
+            t.to_string()
+        }
+
+        /// The blob decoded under AlphaNet's numbering, read strictly as a
+        /// lattice transaction and checked as xrpld's preflight checks it.
+        fn decoded(answer: &Value) -> Value {
+            let blob = hex::decode(text(answer, "tx_blob")).unwrap();
+            let v = Definitions::alphanet()
+                .scope(|| decode_transaction_binary(&blob))
+                .unwrap();
+            let typed = LatticeTx::from_value(v.clone()).unwrap();
+            typed.validate().unwrap();
+            assert_eq!(v, answer["tx_json"], "the blob is the JSON printed");
+            v
+        }
+
+        fn field(v: &Value, name: &str) -> Vec<u8> {
+            hex::decode(v[name].as_str().unwrap_or_else(|| panic!("no {name}"))).unwrap()
+        }
+
+        /// Nothing secret in an answer.
+        fn clean(answer: &Value, secrets: &[&Secret]) {
+            let all = answer.to_string().to_ascii_lowercase();
+            for s in secrets {
+                assert!(!all.contains(&s.hex), "an answer holds a lattice secret");
+            }
+        }
+
+        #[test]
+        fn lattice_keys_issuer_key_and_converts_verify() {
+            let (seed, issuer) = account();
+            let (hseed, holder) = account();
+            let iss = issuance(&issuer);
+            let si = Secret::new(1);
+            let sa = Secret::new(2);
+            // keygen: the public key of the secret, nothing else.
+            let k = ok(&["lattice-keygen", "--lattice-secret-file", &si.file()]);
+            assert_eq!(text(&k, "public_key"), si.pk_hex());
+            assert_eq!(k["public_key_len"], json!(8800));
+            clean(&k, &[&si]);
+            // IssuanceSet with the issuer's key and its register proof, 10 base fees.
+            let a = ok(&[
+                "lattice-issuer-key",
+                &seed,
+                "secp256k1",
+                &tx("MPTokenIssuanceSet", &issuer, &iss, 7, &json!({})),
+                "--lattice-secret-file",
+                &si.file(),
+            ]);
+            clean(&a, &[&si]);
+            let v = decoded(&a);
+            assert_eq!(v["Fee"], json!("100"));
+            assert_eq!(text(&v, "IssuerEncryptionKey"), si.pk_hex());
+            let ctx = context::issuance_set(&id(&issuer), &iss_bytes(&iss), 7);
+            assert!(verify::register(&field(&v, "ZKProof"), &ctx, &si.pk()));
+            assert_eq!(a["lattice"]["relation"], json!("register"));
+            assert_eq!(a["lattice"]["context"], json!(hex::encode_upper(ctx)));
+            assert_eq!(a["lattice"]["context_is_the_transactions"], json!(true));
+            assert!(a["lattice"]["prove_ms"].as_f64().unwrap() > 0.0);
+            // A Convert with the holder's key: the register proof under Convert's context.
+            let c = ok(&[
+                "lattice-convert",
+                &hseed,
+                "secp256k1",
+                &tx("ConfidentialMPTConvert", &holder, &iss, 3, &json!({"MPTAmount": "100"})),
+                "--with-key",
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            clean(&c, &[&sa]);
+            let v = decoded(&c);
+            assert_eq!(v["Fee"], json!("100"));
+            assert_eq!(text(&v, "HolderEncryptionKey"), sa.pk_hex());
+            let ctx = context::convert(&id(&holder), &iss_bytes(&iss), 3);
+            assert!(verify::register(&field(&v, "ZKProof"), &ctx, &sa.pk()));
+            // Under another context (here the next sequence's), the proof is that context's.
+            let other = context::convert(&id(&holder), &iss_bytes(&iss), 4);
+            let f = ok(&[
+                "lattice-convert",
+                &hseed,
+                "secp256k1",
+                &tx("ConfidentialMPTConvert", &holder, &iss, 3, &json!({"MPTAmount": "100"})),
+                "--with-key",
+                "--context",
+                &hex::encode_upper(other),
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            assert_eq!(f["lattice"]["context_is_the_transactions"], json!(false));
+            let v = decoded(&f);
+            assert!(verify::register(&field(&v, "ZKProof"), &other, &sa.pk()));
+            assert!(!verify::register(&field(&v, "ZKProof"), &ctx, &sa.pk()));
+            // A Convert without a key and a plain merge: no proof, no secret needed, 10 base fees.
+            for (kind, more) in [
+                ("ConfidentialMPTConvert", json!({"MPTAmount": "0"})),
+                ("ConfidentialMPTMergeInbox", json!({})),
+            ] {
+                let cmd = if kind.ends_with("Convert") { "lattice-convert" } else { "lattice-merge" };
+                let p = ok(&[cmd, &hseed, "secp256k1", &tx(kind, &holder, &iss, 9, &more)]);
+                let v = decoded(&p);
+                assert_eq!(v["Fee"], json!("100"));
+                assert!(v.get("ZKProof").is_none());
+            }
+        }
+
+        /// The ledger entries the proving commands read.
+        fn mptoken(account: &str, iss: &str, fields: &Value) -> String {
+            let mut e = json!({"LedgerEntryType": "MPToken", "Account": account,
+                "MPTokenIssuanceID": iss, "Flags": 0});
+            for (k, v) in fields.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            e.to_string()
+        }
+
+        #[test]
+        fn lattice_send_refresh_convert_back_and_clawback_verify() {
+            let (iseed, issuer) = account();
+            let (aseed, alice) = account();
+            let (_, bob) = account();
+            let iss = issuance(&issuer);
+            let (si, sa, sb) = (Secret::new(11), Secret::new(12), Secret::new(13));
+            // Alice: a balance of 100 + 50 (two adds), version 3, an inbox of 7.
+            let spending = balance(&sa.pk(), &[100, 50], 1);
+            let inbox = {
+                let enc = encrypt(&[&sa.pk()], &amount_message(7), &[9; 32]).unwrap();
+                wire::part_of(&enc, 0).unwrap()
+            };
+            let mirror = balance(&si.pk(), &[150], 2);
+            let a_entry = mptoken(&alice, &iss, &json!({
+                "HolderEncryptionKey": sa.pk_hex(), "ConfidentialBalanceSpending": h(&spending),
+                "ConfidentialBalanceInbox": h(&inbox), "IssuerEncryptedBalance": h(&mirror),
+                "ConfidentialBalanceVersion": 3, "ConfidentialAdds": 3}));
+            let b_entry = mptoken(&bob, &iss, &json!({"HolderEncryptionKey": sb.pk_hex()}));
+            let issuance_entry = json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": issuer,
+                "IssuerEncryptionKey": si.pk_hex()}).to_string();
+            let (ia, ib) = (iss_bytes(&iss), id(&bob));
+            // Send 30 to Bob: three parts, 35 base fees; the destination's part is 30 to Bob.
+            let s = ok(&[
+                "lattice-send",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                "30",
+                &a_entry,
+                &b_entry,
+                &issuance_entry,
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            clean(&s, &[&sa]);
+            let v = decoded(&s);
+            assert_eq!(v["Fee"], json!("350"));
+            let mut joined = field(&v, "SenderEncryptedAmount");
+            joined.extend(field(&v, "DestinationEncryptedAmount"));
+            joined.extend(field(&v, "IssuerEncryptedAmount"));
+            let enc = wire::decode_encryption(&joined, 3).unwrap();
+            let ctx = context::send(&id(&alice), &ia, 21, &ib, 3);
+            assert!(verify::send(
+                &field(&v, "ZKProof"),
+                &ctx,
+                &sa.pk(),
+                &sb.pk(),
+                &si.pk(),
+                &spending,
+                &enc
+            ));
+            let to_bob = sb.key.decrypt(&wire::part_of(&enc, 1).unwrap());
+            assert_eq!(to_bob.transfer_value(), 30);
+            // More than the balance: the prover refuses, and says so.
+            let over = call(&[
+                "lattice-send",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                "151",
+                &a_entry,
+                &b_entry,
+                &issuance_entry,
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            assert!(over.unwrap_err().to_string().contains("the prover refused"));
+            // ... and --unproved gives the parts of that amount alone, for a drill's forgery.
+            let u = ok(&[
+                "lattice-send",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                "10000",
+                &a_entry,
+                &b_entry,
+                &issuance_entry,
+                "--unproved",
+            ]);
+            assert!(u.get("tx_blob").is_none() && u.get("ZKProof").is_none());
+            let dest = wire::decode_poly(&field(&u, "DestinationEncryptedAmount")).unwrap();
+            let sender = wire::decode_ciphertext(&field(&u, "SenderEncryptedAmount")).unwrap();
+            let to_bob = sb.key.decrypt(&Ciphertext { u: sender.u, v: dest });
+            assert_eq!(to_bob.transfer_value(), 10_000);
+            // A refresh of spending + inbox (157), to Alice and the issuer, 35 base fees.
+            let r = ok(&[
+                "lattice-refresh",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTMergeInbox", &alice, &iss, 22, &json!({})),
+                &a_entry,
+                &issuance_entry,
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            clean(&r, &[&sa]);
+            let v = decoded(&r);
+            assert_eq!(v["Fee"], json!("350"));
+            let mut joined = field(&v, "HolderEncryptedAmount");
+            joined.extend(field(&v, "IssuerEncryptedAmount"));
+            let enc = wire::decode_encryption(&joined, 2).unwrap();
+            let ctx = context::merge_inbox(&id(&alice), &ia, 22, 3);
+            let total = wire::add(&spending, &inbox);
+            assert!(verify::refresh(
+                &field(&v, "ZKProof"),
+                &ctx,
+                &sa.pk(),
+                &si.pk(),
+                &total,
+                &enc
+            ));
+            assert_eq!(sa.key.decrypt(&wire::part_of(&enc, 0).unwrap()).balance_value(), 157);
+            // ConvertBack 20 of the spending (150), 35 base fees.
+            let b = ok(&[
+                "lattice-convert-back",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTConvertBack", &alice, &iss, 23, &json!({"MPTAmount": "20"})),
+                &a_entry,
+                "--lattice-secret-file",
+                &sa.file(),
+            ]);
+            clean(&b, &[&sa]);
+            let v = decoded(&b);
+            assert_eq!(v["Fee"], json!("350"));
+            let ctx = context::convert_back(&id(&alice), &ia, 23, 3);
+            assert!(verify::convert_back(&field(&v, "ZKProof"), &ctx, &sa.pk(), &spending, 20));
+            assert!(call(&[
+                "lattice-convert-back",
+                &aseed,
+                "secp256k1",
+                &tx("ConfidentialMPTConvertBack", &alice, &iss, 23, &json!({"MPTAmount": "151"})),
+                &a_entry,
+                "--lattice-secret-file",
+                &sa.file(),
+            ])
+            .is_err());
+            // The issuer's Clawback of Alice's mirror (150): MPTAmount is the message's value,
+            // ZKProof the proof and the 64 message bytes.
+            let c = ok(&[
+                "lattice-clawback",
+                &iseed,
+                "secp256k1",
+                &tx("ConfidentialMPTClawback", &issuer, &iss, 8, &json!({"Holder": alice})),
+                &a_entry,
+                "--lattice-secret-file",
+                &si.file(),
+            ]);
+            clean(&c, &[&si]);
+            let v = decoded(&c);
+            assert_eq!(v["Fee"], json!("350"));
+            assert_eq!(v["MPTAmount"], json!("150"));
+            let zk = field(&v, "ZKProof");
+            let (proof, message) = zk.split_at(zk.len() - 64);
+            let message = wire::decode_message(message).unwrap();
+            let ctx = context::clawback(&id(&issuer), &ia, 8, &id(&alice));
+            assert!(verify::clawback(proof, &ctx, &si.pk(), &mirror, &message));
+        }
+
+        #[test]
+        fn lattice_secrets_stay_in_private_files_or_on_standard_input() {
+            let dir = std::env::temp_dir();
+            let fresh = dir.join(format!("pq-referee-lattice-new-{}.hex", std::process::id()));
+            let _ = std::fs::remove_file(&fresh);
+            let k = ok(&[
+                "lattice-keygen",
+                "--new-secret-file",
+                &fresh.to_string_lossy(),
+            ]);
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a new secret file is 0600");
+            let written = std::fs::read_to_string(&fresh).unwrap();
+            assert!(!k.to_string().to_ascii_lowercase().contains(written.trim()));
+            let again = ok(&["lattice-keygen", "--lattice-secret-file", &fresh.to_string_lossy()]);
+            assert_eq!(again["public_key"], k["public_key"]);
+            // An existing file is never overwritten; a file others can read is refused.
+            assert!(call(&["lattice-keygen", "--new-secret-file", &fresh.to_string_lossy()]).is_err());
+            std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let open = call(&["lattice-keygen", "--lattice-secret-file", &fresh.to_string_lossy()]);
+            assert!(open.unwrap_err().to_string().contains("0600"));
+            std::fs::remove_file(&fresh).unwrap();
+        }
+    }
 }
