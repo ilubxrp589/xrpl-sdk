@@ -199,6 +199,12 @@ const CONFIDENTIAL_TYPES: [&str; 7] = [
 /// [`CoreError::InvalidHex`] for a `Fulfillment` or `Bytecode` that is not
 /// hex.
 pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, CoreError> {
+    cost_with(tx, signers, false)
+}
+
+/// [`transaction_cost`] under `ConfidentialTransferLattice` (`lattice`) or
+/// not.
+fn cost_with(tx: &Value, signers: usize, lattice: bool) -> Result<TransactionCost, CoreError> {
     let invalid = |m: &str| CoreError::ValidationError(m.to_string());
     let kind = tx
         .get("TransactionType")
@@ -245,7 +251,14 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
                 cost = cost.with_gas(u64::from(gas));
             }
         }
-        k if CONFIDENTIAL_TYPES.contains(&k) => add(&mut cost, 9),
+        k if CONFIDENTIAL_TYPES.contains(&k) => {
+            add(&mut cost, confidential_multiplier(k, tx, lattice));
+        }
+        // Under the lattice amendment, an issuer key's register proof costs
+        // what a first Convert's does.
+        "MPTokenIssuanceSet" if lattice && tx.get("ZKProof").is_some() => {
+            add(&mut cost, CONFIDENTIAL_FEE_MULTIPLIER);
+        }
         "LoanSet" => {
             if let Some(signature) = tx.get("CounterpartySignature") {
                 let n = match signature.get("Signers").and_then(Value::as_array) {
@@ -265,7 +278,7 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
                 .ok_or_else(|| invalid("a Batch has RawTransactions"))?;
             for wrapped in raw {
                 let inner = wrapped.get("RawTransaction").unwrap_or(wrapped);
-                let inner_cost = transaction_cost(inner, 0)?;
+                let inner_cost = cost_with(inner, 0, lattice)?;
                 add(&mut cost, inner_cost.base_fees);
                 cost.owner_reserves = cost
                     .owner_reserves
@@ -297,6 +310,121 @@ pub fn transaction_cost(tx: &Value, signers: usize) -> Result<TransactionCost, C
         _ => {}
     }
     Ok(cost)
+}
+
+/// The name of XRPLF's lattice amendment, whose ID
+/// ([`amendment_id`](crate::hashes::amendment_id)) [`FeeRules`] looks for.
+#[cfg(feature = "lattice")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+pub const CONFIDENTIAL_TRANSFER_LATTICE: &str = "ConfidentialTransferLattice";
+
+/// The base fees beyond one that a lattice proof of the send, convertback,
+/// clawback and refresh relations costs (`kLatticeFeeMultiplier`, xrpld
+/// `5f17c29`).
+#[cfg(feature = "lattice")]
+const LATTICE_FEE_MULTIPLIER: u64 = 34;
+
+/// The base fees beyond one of the other confidential transactions
+/// (`kConfidentialFeeMultiplier`).
+const CONFIDENTIAL_FEE_MULTIPLIER: u64 = 9;
+
+/// The fee rules of a network that the transaction's JSON does not show:
+/// whether XRPLF's `ConfidentialTransferLattice` amendment is enabled (the
+/// `lattice` feature). AlphaNet enables it; a private network of AlphaNet's
+/// build may not, so the profile alone does not say.
+///
+/// Under the amendment (`calculateBaseFee` of each transactor at xrpld
+/// `5f17c29`), with signers counted as ever:
+///
+/// | Transaction | Off | On |
+/// |---|---|---|
+/// | `ConfidentialMPTSend`, `ConfidentialMPTConvertBack`, `ConfidentialMPTClawback` | 1 + 9 | 1 + 34 |
+/// | `ConfidentialMPTMergeInbox` with `ZKProof` (a refresh) | 1 + 9 | 1 + 34 |
+/// | `ConfidentialMPTMergeInbox` without, `ConfidentialMPTConvert`, `…HolderKeyUpdate`, `…MirrorUpdate` | 1 + 9 | 1 + 9 |
+/// | `MPTokenIssuanceSet` with `ZKProof` (an issuer key) | 1 | 1 + 9 |
+///
+/// ```
+/// use serde_json::json;
+/// use xrpl_core::hashes::amendment_id;
+/// use xrpl_core::transaction::cost::{transaction_cost_with_rules, FeeRules, CONFIDENTIAL_TRANSFER_LATTICE};
+///
+/// // From the ledger's Amendments entry (Client::confidential_fee_rules in xrpl-client).
+/// let on = FeeRules::from_enabled_amendments(&[amendment_id(CONFIDENTIAL_TRANSFER_LATTICE)]);
+/// let send = json!({"TransactionType": "ConfidentialMPTSend", "Account": "rA"});
+/// assert_eq!(transaction_cost_with_rules(&send, 0, on)?.base_fees, 35);
+/// assert_eq!(transaction_cost_with_rules(&send, 0, FeeRules::default())?.base_fees, 10);
+/// # Ok::<(), xrpl_core::CoreError>(())
+/// ```
+#[cfg(feature = "lattice")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FeeRules {
+    /// Whether `ConfidentialTransferLattice` is enabled.
+    pub confidential_transfer_lattice: bool,
+}
+
+#[cfg(feature = "lattice")]
+impl FeeRules {
+    /// The rules of a network whose enabled amendments are `enabled` (the
+    /// `Amendments` list of its Amendments ledger entry).
+    pub fn from_enabled_amendments<'a>(
+        enabled: impl IntoIterator<Item = &'a crate::types::Hash256>,
+    ) -> Self {
+        let lattice = crate::hashes::amendment_id(CONFIDENTIAL_TRANSFER_LATTICE);
+        FeeRules {
+            confidential_transfer_lattice: enabled.into_iter().any(|id| *id == lattice),
+        }
+    }
+
+    /// Whether `tx`'s cost depends on the rules: a Send, ConvertBack,
+    /// Clawback, a MergeInbox or IssuanceSet with `ZKProof`, or a Batch
+    /// holding one. For any other transaction, any rules give
+    /// [`transaction_cost`]'s answer, and there is nothing to look up.
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use xrpl_core::transaction::cost::FeeRules;
+    ///
+    /// assert!(FeeRules::matter_for(&json!({"TransactionType": "ConfidentialMPTSend"})));
+    /// assert!(!FeeRules::matter_for(&json!({"TransactionType": "ConfidentialMPTConvert"})));
+    /// assert!(!FeeRules::matter_for(&json!({"TransactionType": "Payment"})));
+    /// ```
+    #[must_use]
+    pub fn matter_for(tx: &Value) -> bool {
+        let with_proof = tx.get("ZKProof").is_some();
+        match tx.get("TransactionType").and_then(Value::as_str) {
+            Some(
+                "ConfidentialMPTSend" | "ConfidentialMPTConvertBack" | "ConfidentialMPTClawback",
+            ) => true,
+            Some("ConfidentialMPTMergeInbox" | "MPTokenIssuanceSet") => with_proof,
+            Some("Batch") => tx
+                .get("RawTransactions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|w| Self::matter_for(w.get("RawTransaction").unwrap_or(w))),
+            _ => false,
+        }
+    }
+}
+
+/// The base cost of `tx` (JSON) under `rules`: [`transaction_cost`], with
+/// the confidential transactions priced as a network with (or without)
+/// `ConfidentialTransferLattice` prices them ([`FeeRules`]). With the
+/// amendment off it is `transaction_cost`'s answer.
+///
+/// # Errors
+///
+/// As [`transaction_cost`].
+#[cfg(feature = "lattice")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+pub fn transaction_cost_with_rules(
+    tx: &Value,
+    signers: usize,
+    rules: FeeRules,
+) -> Result<TransactionCost, CoreError> {
+    cost_with(tx, signers, rules.confidential_transfer_lattice)
 }
 
 /// ⌊`base_fee` × `key_form_len` / 10⌋, saturating: what a publishing
@@ -375,6 +503,26 @@ pub fn transaction_fee_drops(
         Some((profile, len)) => drops.saturating_add(profile.publication_fee_drops(base_fee, len)),
         None => drops,
     })
+}
+
+/// The base fees beyond one of the confidential type `kind`: 9, or under
+/// the lattice amendment 34 for the relations with a heavy proof.
+fn confidential_multiplier(kind: &str, tx: &Value, lattice: bool) -> u64 {
+    #[cfg(feature = "lattice")]
+    {
+        let heavy = match kind {
+            "ConfidentialMPTSend" | "ConfidentialMPTConvertBack" | "ConfidentialMPTClawback" => {
+                true
+            }
+            "ConfidentialMPTMergeInbox" => tx.get("ZKProof").is_some(),
+            _ => false,
+        };
+        if lattice && heavy {
+            return LATTICE_FEE_MULTIPLIER;
+        }
+    }
+    let _ = (kind, tx, lattice);
+    CONFIDENTIAL_FEE_MULTIPLIER
 }
 
 fn count(n: usize) -> u64 {

@@ -1752,6 +1752,74 @@ pub trait Client: Transport {
         }
     }
 
+    /// The fee rules of the confidential transactions on the server's
+    /// network (the `lattice` feature): whether XRPLF's
+    /// `ConfidentialTransferLattice` amendment is enabled in the validated
+    /// ledger. [`autofill`](Client::autofill) asks this for a transaction
+    /// whose cost depends on it
+    /// ([`FeeRules::matter_for`](xrpl_core::transaction::cost::FeeRules::matter_for)).
+    ///
+    /// It reads the ledger's `Amendments` entry, as
+    /// [`counterparty_signing_rules`](Client::counterparty_signing_rules)
+    /// does (not `feature`, which Clio refuses for an amendment newer than
+    /// its release). A network with no enabled amendment has no such entry:
+    /// the amendment is off.
+    ///
+    /// ```no_run
+    /// # async fn run(client: impl xrpl_client::Client) -> Result<(), xrpl_client::ClientError> {
+    /// // AlphaNet (2026-12-14): on.
+    /// let rules = client.confidential_fee_rules().await?;
+    /// assert!(rules.confidential_transfer_lattice);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::raw_request`], and
+    /// [`ClientError::UnexpectedResponse`] for an answer with no `node`, or
+    /// an `Amendments` list that is not an array of strings.
+    #[cfg(feature = "lattice")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+    fn confidential_fee_rules(
+        &self,
+    ) -> impl Future<Output = Result<xrpl_core::transaction::cost::FeeRules, ClientError>> + MaybeSend
+    {
+        use xrpl_core::transaction::cost::FeeRules;
+        async move {
+            let params = json!({
+                "index": xrpl_core::hashes::keylet::amendments().to_string(),
+                "ledger_index": "validated",
+            });
+            let reply = match self.raw_request("ledger_entry", params).await {
+                Ok(reply) => reply,
+                Err(ClientError::RpcError { code, .. }) if code == "entryNotFound" => {
+                    return Ok(FeeRules::default())
+                }
+                Err(e) => return Err(e),
+            };
+            let node = reply.get("node").ok_or_else(|| {
+                ClientError::UnexpectedResponse("ledger_entry returned no node".into())
+            })?;
+            let enabled = match node.get("Amendments") {
+                None => Vec::new(),
+                Some(list) => list
+                    .as_array()
+                    .and_then(|ids| {
+                        ids.iter()
+                            .map(|id| id.as_str().and_then(|s| s.parse().ok()))
+                            .collect::<Option<Vec<xrpl_core::types::Hash256>>>()
+                    })
+                    .ok_or_else(|| {
+                        ClientError::UnexpectedResponse(
+                            "the Amendments entry's list is not an array of IDs".into(),
+                        )
+                    })?,
+            };
+            Ok(FeeRules::from_enabled_amendments(&enabled))
+        }
+    }
+
     /// Get server information.
     ///
     /// ```no_run
@@ -2004,6 +2072,20 @@ pub trait Client: Transport {
                 )?)
             } else {
                 None
+            };
+            // Under XRPLF's lattice amendment some confidential transactions
+            // cost more: ask the network's rules when the cost depends on them.
+            #[cfg(feature = "lattice")]
+            let cost = match cost {
+                Some(_) if xrpl_core::transaction::cost::FeeRules::matter_for(tx) => {
+                    let rules = self.confidential_fee_rules().await?;
+                    Some(xrpl_core::transaction::cost::transaction_cost_with_rules(
+                        tx,
+                        usize::try_from(signers).unwrap_or(usize::MAX),
+                        rules,
+                    )?)
+                }
+                other => other,
             };
             let counterparty_signs =
                 need_fee && kind == Some("LoanSet") && tx.get("CounterpartySignature").is_none();
@@ -3180,6 +3262,82 @@ mod tests {
     }
 
     /// The counterparty's signing rules come from the validated ledger's
+    /// Under `ConfidentialTransferLattice` a Send, ConvertBack, Clawback
+    /// and a MergeInbox with a proof cost 35 base fees, an IssuanceSet with a
+    /// proof 10: autofill reads the Amendments entry for those, and only
+    /// those, and prices them as the network will.
+    #[cfg(feature = "lattice")]
+    #[tokio::test]
+    async fn autofill_prices_lattice_transactions_by_the_amendment() {
+        use xrpl_core::hashes::amendment_id;
+        let lattice = amendment_id("ConfidentialTransferLattice").to_string();
+        let other = amendment_id("MultiSign").to_string();
+        let entry =
+            |ids: Value| json!({"node": {"LedgerEntryType": "Amendments", "Amendments": ids}});
+        let fee = || json!({"drops": {"base_fee": "10", "median_fee": "10", "minimum_fee": "10", "open_ledger_fee": "10"}});
+        let tx = |kind: &str| json!({"TransactionType": kind, "Account": "rA", "Sequence": 5, "LastLedgerSequence": 9, "NetworkID": 1});
+        let with_proof = |kind: &str| {
+            let mut t = tx(kind);
+            t["ZKProof"] = json!("00");
+            t
+        };
+        let fee_of = |amendments: Option<Value>, mut t: Value| async move {
+            let mut m = Mock::default().reply("fee", fee());
+            if let Some(reply) = amendments {
+                m = m.reply("ledger_entry", reply);
+            }
+            m.autofill(&mut t).await.unwrap();
+            let looked_up = m.calls().iter().any(|(method, _)| method == "ledger_entry");
+            (t["Fee"].as_str().unwrap().to_string(), looked_up)
+        };
+        let on = || Some(entry(json!([other, lattice])));
+        let off = || Some(entry(json!([other])));
+        let none = || Some(json!({"status": "error", "error": "entryNotFound"}));
+        for kind in [
+            "ConfidentialMPTSend",
+            "ConfidentialMPTConvertBack",
+            "ConfidentialMPTClawback",
+        ] {
+            assert_eq!(fee_of(on(), tx(kind)).await, ("350".into(), true), "{kind}");
+            assert_eq!(
+                fee_of(off(), tx(kind)).await,
+                ("100".into(), true),
+                "{kind}"
+            );
+            assert_eq!(
+                fee_of(none(), tx(kind)).await,
+                ("100".into(), true),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            fee_of(on(), with_proof("ConfidentialMPTMergeInbox")).await,
+            ("350".into(), true)
+        );
+        assert_eq!(
+            fee_of(on(), with_proof("MPTokenIssuanceSet")).await,
+            ("100".into(), true)
+        );
+        assert_eq!(
+            fee_of(off(), with_proof("MPTokenIssuanceSet")).await,
+            ("10".into(), true)
+        );
+        // The same under either rule: no lookup.
+        assert_eq!(
+            fee_of(None, tx("ConfidentialMPTMergeInbox")).await,
+            ("100".into(), false)
+        );
+        assert_eq!(
+            fee_of(None, with_proof("ConfidentialMPTConvert")).await,
+            ("100".into(), false)
+        );
+        assert_eq!(
+            fee_of(None, tx("MPTokenIssuanceSet")).await,
+            ("10".into(), false)
+        );
+        assert_eq!(fee_of(None, tx("Payment")).await, ("10".into(), false));
+    }
+
     /// Amendments entry: fixCleanup3_4_0 listed, not listed, or no entry.
     #[tokio::test]
     async fn counterparty_signing_rules_read_the_amendments_entry() {
@@ -3639,8 +3797,16 @@ mod tests {
             !calls.contains(&"server_state".to_string()),
             "no reserve needed"
         );
+        // With the `lattice` feature a Send's price depends on the
+        // network's rules: here the network has no Amendments entry (off).
+        let send_mock = mock("12");
+        #[cfg(feature = "lattice")]
+        let send_mock = send_mock.reply(
+            "ledger_entry",
+            json!({"status": "error", "error": "entryNotFound"}),
+        );
         assert_eq!(
-            fee_of(mock("12"), tx("ConfidentialMPTSend"), 1).await.0,
+            fee_of(send_mock, tx("ConfidentialMPTSend"), 1).await.0,
             (12 * 11).to_string()
         );
         // An owner reserve above the cap is refused like any fee.

@@ -57,6 +57,11 @@ shrincs = ["pq", "xrpl-core/shrincs", "xrpl-client/shrincs"]
 # SHRINCS stateful signatures counted in a file (halcyon-xrpl-core's
 # `shrincs-leaf-file`).
 shrincs-leaf-file = ["shrincs", "xrpl-core/shrincs-leaf-file", "xrpl-client/shrincs-leaf-file"]
+# Lattice confidential MPT payments: XRPLF's `ConfidentialTransferLattice`
+# amendment (AlphaNet). halcyon-xrpl-core's `lattice` (the lattice forms of
+# the confidential transactions, their checks and fees, keys and encryption)
+# and halcyon-xrpl-client's (autofill prices them as the network does).
+lattice = ["xrpl-core/lattice", "xrpl-client/lattice"]
 
 [lints]
 workspace = true

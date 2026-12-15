@@ -514,6 +514,32 @@ impl<C: Client> BlockingClient<C> {
         self.call(|c| c.counterparty_signing_rules())
     }
 
+    /// [`Client::confidential_fee_rules`] (the `lattice` feature): whether
+    /// this server's network enables XRPLF's `ConfidentialTransferLattice`
+    /// amendment, which prices the confidential transactions.
+    ///
+    /// ```no_run
+    /// # fn run() -> Result<(), xrpl_client::ClientError> {
+    /// use xrpl_client::blocking::BlockingClient;
+    ///
+    /// let client = BlockingClient::new("https://alphanet.rpc.xrplf.org")?;
+    /// assert!(client.confidential_fee_rules()?.confidential_transfer_lattice);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InsideAsyncRuntime`] when called inside a Tokio runtime;
+    /// otherwise the errors of [`Client::confidential_fee_rules`].
+    #[cfg(feature = "lattice")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+    pub fn confidential_fee_rules(
+        &self,
+    ) -> Result<xrpl_core::transaction::cost::FeeRules, ClientError> {
+        self.call(|c| c.confidential_fee_rules())
+    }
+
     /// [`Client::tx`].
     ///
     /// ```no_run
