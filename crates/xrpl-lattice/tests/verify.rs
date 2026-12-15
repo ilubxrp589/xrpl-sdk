@@ -881,3 +881,519 @@ fn alphanet_proofs_verify_and_their_changes_are_refused() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The C: a test-only build of Lether's verifiers and provers behind a small
+// stdin driver, named by `LATTICE_VERIFY_ORACLE`. Its protocol
+// (little-endian):
+//   'G' rel seed:u64 variant:u8 -> ok:u8 [ctx:32 statement len:u32 proof]
+//   'V' rel ctx:32 statement len:u32 proof -> verdict:u8
+//   'T' rel iters:u32 ctx:32 statement len:u32 proof -> ns:u64 verdict:u8
+//   'Q' -> exit
+// rel: 1 send, 2 refresh, 3 convertback, 4 clawback, 5 register. The
+// statement is the polynomials of Lether's wrapper, each coefficient a u64
+// in [0, q): send key(25) keys(75) c(28) parts(3) dec(28 + 1); refresh
+// key(25) keys(50) c(28) parts(2) dec(28 + 1); convertback and clawback
+// key(25) dec(28 + 1) msg(1); register key(25). Variants of 'G': 0 random,
+// 1 amount 0, 2 amount 1, 3 the largest values (2^32 - 1), 4 counters near
+// t (22 or 23 adds), 5 a zero balance and amount 0.
+
+const ORACLE_RELATIONS: [(u8, Relation); 5] = [
+    (1, Relation::Send),
+    (2, Relation::Refresh),
+    (3, Relation::ConvertBack),
+    (4, Relation::Clawback),
+    (5, Relation::Register),
+];
+
+fn oracle_polys(id: u8) -> usize {
+    match id {
+        1 => 25 + 75 + 28 + 3 + 28 + 1,
+        2 => 25 + 50 + 28 + 2 + 28 + 1,
+        3 | 4 => 25 + 28 + 1 + 1,
+        _ => 25,
+    }
+}
+
+/// One statement, context and proof in the oracle's layout.
+#[derive(Clone)]
+struct OracleCase {
+    id: u8,
+    ctx: [u8; 32],
+    polys: Vec<Poly>,
+    proof: Vec<u8>,
+}
+
+impl OracleCase {
+    fn key(&self, at: usize) -> PublicKey {
+        PublicKey {
+            b: core::array::from_fn(|i| self.polys[at + i]),
+        }
+    }
+    fn ciphertext(&self, at: usize) -> Ciphertext {
+        Ciphertext {
+            u: core::array::from_fn(|i| self.polys[at + i]),
+            v: self.polys[at + KEY_RANK],
+        }
+    }
+    fn encryption(&self, at: usize, parts: usize) -> Encryption {
+        Encryption {
+            c: core::array::from_fn(|i| self.polys[at + i]),
+            parts: self.polys[at + KEY_RANK..at + KEY_RANK + parts].to_vec(),
+        }
+    }
+    /// The amount of a convertback's message (its bits, in coefficients
+    /// 0..32).
+    fn amount(&self) -> u32 {
+        let m = &self.polys[54];
+        assert!(m[32..].iter().all(|&c| c == 0) && m.iter().all(|&c| c < 2));
+        (0..32).fold(0u32, |a, j| a | (u32::try_from(m[j]).unwrap() << j))
+    }
+    fn set_amount(&mut self, amount: u32) {
+        self.polys[54] = core::array::from_fn(|j| {
+            if j < 32 {
+                u64::from((amount >> j) & 1)
+            } else {
+                0
+            }
+        });
+    }
+    /// The Rust verdict, with the inputs xrpld's wrapper would get.
+    fn rust(&self, v: &Verifier) -> bool {
+        let (p, c) = (&self.proof, &self.ctx);
+        match self.id {
+            1 => {
+                assert!(self.polys[..25] == self.polys[25..50], "key = keys[0]");
+                v.send(
+                    p,
+                    c,
+                    &self.key(25),
+                    &self.key(50),
+                    &self.key(75),
+                    &self.ciphertext(131),
+                    &self.encryption(100, SEND_PARTS),
+                )
+            }
+            2 => {
+                assert!(self.polys[..25] == self.polys[25..50], "key = keys[0]");
+                v.refresh(
+                    p,
+                    c,
+                    &self.key(25),
+                    &self.key(50),
+                    &self.ciphertext(105),
+                    &self.encryption(75, REFRESH_PARTS),
+                )
+            }
+            3 => v.convert_back(p, c, &self.key(0), &self.ciphertext(25), self.amount()),
+            4 => v.clawback(p, c, &self.key(0), &self.ciphertext(25), &self.polys[54]),
+            _ => v.register(p, c, &self.key(0)),
+        }
+    }
+    fn statement_bytes(&self) -> Vec<u8> {
+        self.polys
+            .iter()
+            .flatten()
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
+    }
+}
+
+struct Oracle {
+    child: std::process::Child,
+}
+
+impl Oracle {
+    fn start() -> Option<Self> {
+        let path = std::env::var_os("LATTICE_VERIFY_ORACLE")?;
+        let child = std::process::Command::new(path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the oracle");
+        Some(Self { child })
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+    fn read(&mut self, n: usize) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = vec![0u8; n];
+        self.child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut out)
+            .unwrap();
+        out
+    }
+    fn generate(&mut self, id: u8, seed: u64, variant: u8) -> Option<OracleCase> {
+        let mut msg = vec![b'G', id];
+        msg.extend_from_slice(&seed.to_le_bytes());
+        msg.push(variant);
+        self.write(&msg);
+        if self.read(1)[0] == 0 {
+            return None;
+        }
+        let ctx: [u8; 32] = self.read(32).try_into().unwrap();
+        let raw = self.read(oracle_polys(id) * DEGREE * 8);
+        let polys = raw
+            .chunks_exact(DEGREE * 8)
+            .map(|p| {
+                core::array::from_fn(|i| {
+                    u64::from_le_bytes(p[i * 8..i * 8 + 8].try_into().unwrap())
+                })
+            })
+            .collect();
+        let len = u32::from_le_bytes(self.read(4).try_into().unwrap()) as usize;
+        let proof = self.read(len);
+        Some(OracleCase {
+            id,
+            ctx,
+            polys,
+            proof,
+        })
+    }
+    fn case_bytes(case: &OracleCase) -> Vec<u8> {
+        let mut msg = case.ctx.to_vec();
+        msg.extend(case.statement_bytes());
+        msg.extend_from_slice(&u32::try_from(case.proof.len()).unwrap().to_le_bytes());
+        msg.extend_from_slice(&case.proof);
+        msg
+    }
+    fn verify(&mut self, case: &OracleCase) -> bool {
+        let mut msg = vec![b'V', case.id];
+        msg.extend(Self::case_bytes(case));
+        self.write(&msg);
+        self.read(1)[0] == 1
+    }
+    /// Nanoseconds per verification over `iters`, and the verdict.
+    fn time(&mut self, case: &OracleCase, iters: u32) -> (f64, bool) {
+        let mut msg = vec![b'T', case.id];
+        msg.extend_from_slice(&iters.to_le_bytes());
+        msg.extend(Self::case_bytes(case));
+        self.write(&msg);
+        let ns = u64::from_le_bytes(self.read(8).try_into().unwrap());
+        (ns as f64 / f64::from(iters), self.read(1)[0] == 1)
+    }
+}
+
+impl Drop for Oracle {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = stdin.write_all(b"Q");
+            let _ = stdin.flush();
+        }
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// splitmix64.
+fn next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn below(state: &mut u64, n: usize) -> usize {
+    usize::try_from(next(state) % u64::try_from(n).unwrap()).unwrap()
+}
+
+/// Add `by` to a random coefficient of one of `polys`, modulo q.
+fn bump_in(case: &mut OracleCase, polys: core::ops::Range<usize>, by: u64, rng: &mut u64) {
+    let at = polys.start + below(rng, polys.len());
+    let i = below(rng, DEGREE);
+    bump(&mut case.polys[at][i], by);
+}
+
+/// The mutated cases of one honest case: the proof's bytes, the context and
+/// the statement.
+fn oracle_mutations(
+    case: &OracleCase,
+    other: Option<&OracleCase>,
+    rng: &mut u64,
+) -> Vec<(&'static str, OracleCase)> {
+    let mut out: Vec<(&'static str, OracleCase)> = Vec::new();
+    let with_proof = |p: Vec<u8>| OracleCase {
+        proof: p,
+        ..case.clone()
+    };
+    let len = case.proof.len();
+    for k in 0..16 {
+        let mut p = case.proof.clone();
+        p[k * (len - 1) / 15] ^= 0x10;
+        out.push(("a byte flipped (spread)", with_proof(p)));
+    }
+    for _ in 0..8 {
+        let mut p = case.proof.clone();
+        let at = below(rng, len);
+        p[at] ^= 1 << below(rng, 8);
+        out.push(("a bit flipped (random)", with_proof(p)));
+    }
+    for bit in [0x01u8, 0x80] {
+        let mut p = case.proof.clone();
+        p[len - 1] ^= bit;
+        out.push(("the last byte changed", with_proof(p)));
+    }
+    out.push(("one byte short", with_proof(case.proof[..len - 1].to_vec())));
+    out.push(("half the proof", with_proof(case.proof[..len / 2].to_vec())));
+    out.push(("empty", with_proof(Vec::new())));
+    for extra in [0x00u8, 0x01, 0x55] {
+        let mut p = case.proof.clone();
+        p.push(extra);
+        out.push(("one byte more", with_proof(p)));
+    }
+    {
+        let mut p = case.proof.clone();
+        p.resize(MAX_PROOF_BYTES + 1, 0x55);
+        out.push(("over the maximum", with_proof(p)));
+    }
+    {
+        let mut p = case.proof.clone();
+        let a = below(rng, len / 64 - 1) * 32;
+        let b = a + 32 + below(rng, (len - a - 64) / 32) * 32;
+        let (x, y) = (p[a..a + 32].to_vec(), p[b..b + 32].to_vec());
+        p[a..a + 32].copy_from_slice(&y);
+        p[b..b + 32].copy_from_slice(&x);
+        out.push(("two 32-byte blocks swapped", with_proof(p)));
+    }
+    if let Some(o) = other {
+        out.push(("another statement's proof", with_proof(o.proof.clone())));
+    }
+    for (byte, bit) in [(0usize, 0x01u8), (31, 0x80)] {
+        let mut c = case.clone();
+        c.ctx[byte] ^= bit;
+        out.push(("a wrong context", c));
+    }
+    let mut stmt = |name: &'static str, f: &dyn Fn(&mut OracleCase, &mut u64)| {
+        let mut c = case.clone();
+        f(&mut c, rng);
+        out.push((name, c));
+    };
+    match case.id {
+        1 | 2 => {
+            let parts = if case.id == 1 { 3 } else { 2 };
+            let (keys, cs, ps, dec) = (
+                25,
+                25 + 25 * parts,
+                25 + 25 * parts + 28,
+                25 + 25 * parts + 28 + parts,
+            );
+            stmt("the prover's key", &|c, r| {
+                bump_in(c, keys..keys + 25, 1, r);
+                let k: Vec<Poly> = c.polys[keys..keys + 25].to_vec();
+                c.polys[..25].copy_from_slice(&k);
+            });
+            stmt("another key", &|c, r| bump_in(c, keys + 25..cs, 1, r));
+            stmt("c", &|c, r| bump_in(c, cs..ps, 1, r));
+            stmt("c by Δ", &|c, r| bump_in(c, cs..ps, DELTA, r));
+            for part in 0..parts {
+                stmt("a part", &|c, r| bump_in(c, ps + part..ps + part + 1, 1, r));
+            }
+            stmt("a part by Δ", &|c, r| bump_in(c, ps..ps + 1, DELTA, r));
+            stmt("the last two parts swapped", &|c, _| {
+                c.polys.swap(ps + parts - 2, ps + parts - 1)
+            });
+            stmt("the last two keys swapped", &|c, _| {
+                for i in 0..25 {
+                    c.polys
+                        .swap(keys + 25 * (parts - 2) + i, keys + 25 * (parts - 1) + i);
+                }
+                let k: Vec<Poly> = c.polys[keys..keys + 25].to_vec();
+                c.polys[..25].copy_from_slice(&k);
+            });
+            stmt("the balance's u", &|c, r| bump_in(c, dec..dec + 28, 1, r));
+            stmt("the balance's v", &|c, r| {
+                bump_in(c, dec + 28..dec + 29, 1, r)
+            });
+            stmt("the balance's v by Δ", &|c, r| {
+                bump_in(c, dec + 28..dec + 29, DELTA, r)
+            });
+            stmt("the balance's v by -1", &|c, r| {
+                bump_in(c, dec + 28..dec + 29, Q - 1, r)
+            });
+        }
+        3 | 4 => {
+            stmt("the key", &|c, r| bump_in(c, 0..25, 1, r));
+            stmt("the key by Δ", &|c, r| bump_in(c, 0..25, DELTA, r));
+            stmt("the balance's u", &|c, r| bump_in(c, 25..53, 1, r));
+            stmt("the balance's v", &|c, r| bump_in(c, 53..54, 1, r));
+            stmt("the balance's v by Δ", &|c, r| {
+                bump_in(c, 53..54, DELTA, r)
+            });
+            stmt("the balance's v by -Δ", &|c, r| {
+                bump_in(c, 53..54, Q - DELTA, r)
+            });
+            if case.id == 3 {
+                let a = case.amount();
+                for (name, b) in [
+                    ("amount + 1", a.wrapping_add(1)),
+                    ("amount - 1", a.wrapping_sub(1)),
+                    ("amount, top bit", a ^ 0x8000_0000),
+                ] {
+                    stmt(name, &|c, _| c.set_amount(b));
+                }
+            } else {
+                stmt("the message + 1", &|c, r| bump_in(c, 54..55, 1, r));
+                stmt("the message - 1", &|c, r| bump_in(c, 54..55, Q - 1, r));
+                stmt("the message, its first coefficient + 1", &|c, _| {
+                    bump(&mut c.polys[54][0], 1)
+                });
+            }
+        }
+        _ => {
+            stmt("the key", &|c, r| bump_in(c, 0..25, 1, r));
+            stmt("the key by -1", &|c, r| bump_in(c, 0..25, Q - 1, r));
+            stmt("the key by Δ", &|c, r| bump_in(c, 0..25, DELTA, r));
+            stmt("a key coefficient 0", &|c, r| {
+                let (a, i) = (below(r, 25), below(r, DEGREE));
+                c.polys[a][i] = 0;
+            });
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Tally {
+    seeds: u32,
+    honest: u32,
+    mutated: u32,
+    agree: u32,
+    c_accepts: u32,
+    rust_accepts: u32,
+    reencoded: u32,
+    decoded: u32,
+}
+
+#[test]
+fn the_c_agrees() {
+    let Some(mut c) = Oracle::start() else {
+        println!("LATTICE_VERIFY_ORACLE is not set: the C differential is skipped");
+        return;
+    };
+    let cases: u32 = std::env::var("LATTICE_VERIFY_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50);
+    // A run can be split: one relation (its oracle id), from a seed.
+    let only: Option<u8> = std::env::var("LATTICE_VERIFY_RELATION")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let from: u64 = std::env::var("LATTICE_VERIFY_FROM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let v = Verifier::new();
+    let mut disagreements = Vec::new();
+    for (id, relation) in ORACLE_RELATIONS {
+        if only.is_some_and(|o| o != id) {
+            continue;
+        }
+        let mut t = Tally::default();
+        let mut rng = 0x4C33_u64 ^ u64::from(id) ^ (from << 8);
+        let mut prev: Option<OracleCase> = None;
+        let mut seed = from;
+        while t.honest < cases {
+            let variant = u8::try_from(seed % 6).unwrap();
+            seed += 1;
+            t.seeds += 1;
+            let Some(case) = c.generate(id, seed, variant) else {
+                continue;
+            };
+            t.honest += 1;
+            assert!(
+                c.verify(&case),
+                "{relation:?} seed {seed}: the C's own proof"
+            );
+            assert!(
+                case.rust(&v),
+                "{relation:?} seed {seed} variant {variant}: an honest proof"
+            );
+            let decoded = Proof::decode(relation, &case.proof).unwrap();
+            assert_eq!(
+                decoded.encode(),
+                case.proof,
+                "{relation:?} seed {seed}: the codec"
+            );
+            for (what, m) in oracle_mutations(&case, prev.as_ref(), &mut rng) {
+                t.mutated += 1;
+                let (cv, rv) = (c.verify(&m), m.rust(&v));
+                t.c_accepts += u32::from(cv);
+                t.rust_accepts += u32::from(rv);
+                if cv == rv {
+                    t.agree += 1;
+                } else {
+                    disagreements.push(format!(
+                        "{relation:?} seed {seed} variant {variant}: {what}: C {cv}, Rust {rv}"
+                    ));
+                }
+                if let Some(p) = Proof::decode(relation, &m.proof) {
+                    t.decoded += 1;
+                    t.reencoded += u32::from(p.encode() == m.proof);
+                }
+            }
+            prev = Some(case);
+        }
+        println!(
+            "the C and Rust, {relation:?} (seeds from {from}): {} honest proofs (from {} seeds) \
+             verify in both; \
+             {} mutated cases, {} same verdict, accepted by C {} / Rust {}; \
+             {} mutated proofs decode, {} encode back to the same bytes",
+            t.honest,
+            t.seeds,
+            t.mutated,
+            t.agree,
+            t.c_accepts,
+            t.rust_accepts,
+            t.decoded,
+            t.reencoded
+        );
+        assert_eq!(
+            t.decoded, t.reencoded,
+            "{relation:?}: a proof that decodes encodes back"
+        );
+    }
+    assert!(disagreements.is_empty(), "{disagreements:#?}");
+}
+
+#[test]
+#[ignore = "timing: run in release with LATTICE_VERIFY_ORACLE"]
+fn timing() {
+    let Some(mut c) = Oracle::start() else {
+        println!("LATTICE_VERIFY_ORACLE is not set: the timing is skipped");
+        return;
+    };
+    let iters: u32 = std::env::var("LATTICE_VERIFY_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let v = Verifier::new();
+    for (id, relation) in ORACLE_RELATIONS {
+        let case = (1..).find_map(|seed| c.generate(id, seed, 0)).unwrap();
+        let start = std::time::Instant::now();
+        assert!(case.rust(&v));
+        let first = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..iters {
+            assert!(case.rust(&v));
+        }
+        let rust = start.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+        let (ns, ok) = c.time(&case, iters);
+        assert!(ok);
+        println!(
+            "timing {relation:?} ({} proof bytes, {iters} runs): Rust {rust:.2} ms, C {:.2} ms \
+             (Rust's first, with its tables: {:.2} ms)",
+            case.proof.len(),
+            ns / 1e6,
+            first.as_secs_f64() * 1e3
+        );
+    }
+}

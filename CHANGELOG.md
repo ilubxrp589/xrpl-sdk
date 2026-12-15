@@ -24,8 +24,23 @@ may break the API, and says so under "Changed (breaking)").
     Checked against xrpld's own wire tests (ported) and its 11 vectors, LE's
     Sage demo data (a public key from its s and e, an encryption from its
     randomness: byte for byte) and the C itself (random keys and
-    encryptions, when built). Proof verification and proving are not here
-    yet.
+    encryptions, when built). Proving is not here yet.
+  - `halcyon-xrpl-lattice::verify`: the five proofs (send, refresh,
+    convertback, clawback, register), verified in Rust with the verdict
+    xrpld gives: LaZer's `lnp-tbox` verifier and Lether's statements in
+    exact arithmetic modulo q, from the statement exactly as xrpld's
+    wrapper builds it. `Verifier` keeps each relation's tables (about 6 MB
+    for Send); the free functions share one with the new `std` feature, and
+    build the tables per call without it. `Proof::decode` / `encode` read
+    and write the proof's byte form, and decoding then encoding gives the
+    same bytes. A verification takes about 45 ms for a Send and 19 ms for a
+    register on the build machine (the C: 96 and 21). It was checked
+    against:
+    - xrpld's own verify tests (ported) on its vectors;
+    - the five proofs AlphaNet's ledger accepted in the drill, with 64
+      flipped bytes of each refused;
+    - the C itself, when built: honest proofs of random statements, and the
+      same verdict as the C for every changed proof and statement.
   - `transaction::models::lattice`: the lattice forms of
     `MPTokenIssuanceSet`, `ConfidentialMPTConvert`, `…MergeInbox`,
     `…ConvertBack`, `…Send` and `…Clawback` (`LatticeTx`, strict
@@ -42,7 +57,8 @@ may break the API, and says so under "Changed (breaking)").
     transactions re-serialize to their hashes, the 7 confidential ones
     parse and pass, their fees are the rules', the 16 ciphertext updates
     of their metadata are the crate's arithmetic, and its 3 register
-    contexts match.
+    contexts match. Its 5 proofs verify under the crate's contexts,
+    which confirms the send and convert-back contexts too.
 
 - **Post-quantum keys (experimental): the `pq` feature.** Off by default;
   without it nothing changes. It follows XRPLF's `xrplf/quantum` branch of
