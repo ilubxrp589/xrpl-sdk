@@ -203,6 +203,15 @@ pub mod error;
 pub mod flags;
 #[cfg(feature = "std")]
 pub mod hashes;
+/// The lattice layer of XRPLF's `ConfidentialTransferLattice` amendment
+/// (the `lattice` feature): the crate `halcyon-xrpl-lattice`, its byte
+/// forms and ciphertext arithmetic ([`lattice::wire`]), proof context
+/// hashes ([`lattice::context`]), keys, encryption and decryption
+/// ([`lattice::keys`]). The transactions that carry them are
+/// [`transaction::models::lattice`].
+#[cfg(feature = "lattice")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+pub use xrpl_lattice as lattice;
 #[cfg(feature = "std")]
 pub mod ledger;
 #[cfg(feature = "std")]

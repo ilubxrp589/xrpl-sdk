@@ -8,6 +8,7 @@ members = [
     "crates/xrpl-falcon",
     "crates/xrpl-uov",
     "crates/xrpl-shrincs",
+    "crates/xrpl-lattice",
 ]
 exclude = ["fuzz", "uov-oracle"]
 
@@ -61,4 +62,11 @@ unicode-normalization = { version = "0.1", default-features = false }
 opt-level = 3
 
 [profile.dev.package."sha2@0.10.9"]
+opt-level = 3
+
+# The lattice crate multiplies polynomials of 64 coefficients in i128, some
+# three million products a key or an encryption; its tests make hundreds of
+# them. Optimized in test and debug builds too, as SHRINCS is; nothing it
+# computes changes.
+[profile.dev.package.halcyon-xrpl-lattice]
 opt-level = 3

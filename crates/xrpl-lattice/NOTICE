@@ -1,0 +1,62 @@
+Halcyon XRPL SDK
+Copyright 2026 James Turner (https://github.com/ilubxrp589/xrpl-sdk)
+
+This product includes software developed by James Turner
+(https://github.com/ilubxrp589/xrpl-sdk).
+
+Under section 4(d) of the Apache License, Version 2.0, this NOTICE must be
+included with any redistribution of this software or of any work derived from
+it: in a NOTICE file distributed with the work, in its documentation, or in a
+display the work generates. Works that use, copy or modify this software are
+asked to credit James Turner, with a link to the repository above, in their
+README, documentation, credits or About section.
+
+-------------------------------------------------------------------------------
+What this crate builds on
+-------------------------------------------------------------------------------
+
+This crate is a Rust rewrite, written for the SDK, of parts of the lattice
+layer of XRPLF's ConfidentialTransferLattice amendment:
+
+  Lether: Hongxiao Wang, Muhammed F. Esgin, Ron Steinfeld and Siu-Ming Yiu,
+  "Lether: Practical Post-Quantum Account-Based Private Blockchain
+  Payments", ACM CCS 2026 (IACR ePrint 2026/76).
+
+  LaZer, IBM Research's lattice zero-knowledge library, on which Lether's C
+  is built.
+
+  XRPLF/lether (https://github.com/XRPLF/lether), branch c2-xrpld, commit
+  e8733926a686d872d838ee87d60523a6b98e09e5 (2026-12-09): XRPLF's port of
+  the Lether artifact for xrpld. MIT licence, "Copyright (c) 2022-2024 IBM":
+  the full notice is in LICENSE-MIT and applies to the parts listed below.
+
+  XRPLF/rippled (xrpld), commit 5f17c293ab9a84bf7057388e1e1af7321a7593e3
+  (AlphaNet's build 3.5.0-alphanet.3+5f17c29), ISC licence: the byte forms,
+  ciphertext arithmetic, context hashes and preflight rules this crate
+  follows, and its test vectors.
+
+From XRPLF/lether (MIT, Copyright (c) 2022-2024 IBM; see LICENSE-MIT):
+
+src/pp.rs
+  The public matrix A (lether_pp_A of xrpld/lether-pp.c), extracted as it
+  is by tools/extract_le.py.
+
+src/keys.rs, src/params.rs, src/ring.rs
+  Rewritten in Rust from xrpld/lether-common.c, lether.h and
+  lether-internal.h (lether_public_key, lether_encrypt, lether_centre,
+  round_div, the parameters): no line of C is copied.
+
+tests/vectors/lether_demo_q43.json
+  Values of demos/register-q43/data.h and demos/convert-q43/data.h (LE's
+  Sage-generated demo data: public test witnesses, not keys of any
+  account), extracted by tools/extract_le.py.
+
+From XRPLF/rippled 5f17c29 (ISC):
+
+tests/vectors/xrpld_5f17c29_lattice.json
+  The test vectors of src/tests/libxrpl/protocol/LatticeConfidentialVectors1.cpp,
+  LatticeConfidentialVectors2.cpp and
+  src/test/app/ConfidentialTransferLatticeVectors.cpp (themselves written by
+  XRPLF/lether's xrpld/gen-vectors.py), extracted by tools/extract_x.py.
+
+UPSTREAM.md says what each part follows and how it is checked.
