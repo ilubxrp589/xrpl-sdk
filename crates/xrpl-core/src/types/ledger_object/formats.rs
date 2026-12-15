@@ -1604,6 +1604,17 @@ pub struct MPToken {
         skip_serializing_if = "Option::is_none"
     )]
     pub confidential_balance_version: Option<u32>,
+    /// `ConfidentialAdds` (UInt8 245, AlphaNet's `ConfidentialTransferLattice`;
+    /// the `lattice` feature): how many fresh ciphertexts the holder's
+    /// balances have taken since their last refresh, at most t = 23. Optional.
+    #[cfg(feature = "lattice")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+    #[serde(
+        rename = "ConfidentialAdds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confidential_adds: Option<u8>,
     /// `IssuerEncryptedBalance`: bytes, hex. Optional.
     #[serde(
         rename = "IssuerEncryptedBalance",

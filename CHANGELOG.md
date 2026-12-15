@@ -8,6 +8,42 @@ may break the API, and says so under "Changed (breaking)").
 ## [Unreleased]
 
 ### Added
+- **Lattice confidential MPT payments, the wire layer (experimental): the
+  `lattice` feature** of `halcyon-xrpl-core`, `-client` and `-sdk`. Off by
+  default; without it nothing changes. It follows XRPLF's
+  `ConfidentialTransferLattice` amendment (`xrpld` `5f17c29`, the build
+  AlphaNet runs, and XRPLF/lether `e873392`), which is in no release.
+  - A new crate, `halcyon-xrpl-lattice` (`no_std`, no unsafe, no C;
+    Apache-2.0 AND MIT, IBM's notice kept): the byte forms (`wire`: 44-bit
+    packed polynomials, keys of 8,800 bytes, ciphertexts of 10,208, every
+    coefficient below q), the ciphertext arithmetic xrpld's transactors
+    apply (`add`, `subtract`, `part_of`, `zero_balance`, `zero_transfer`,
+    `trivial`, `amount_message`, `message_value`), the five proof context
+    hashes (`context`), and keys, encryption and decryption (`keys`), in
+    constant time where they touch a secret, secrets wiped on drop.
+    Checked against xrpld's own wire tests (ported) and its 11 vectors, LE's
+    Sage demo data (a public key from its s and e, an encryption from its
+    randomness: byte for byte) and the C itself (random keys and
+    encryptions, when built). Proof verification and proving are not here
+    yet.
+  - `transaction::models::lattice`: the lattice forms of
+    `MPTokenIssuanceSet`, `ConfidentialMPTConvert`, `…MergeInbox`,
+    `…ConvertBack`, `…Send` and `…Clawback` (`LatticeTx`, strict
+    `from_value`), and `validate`, which refuses what xrpld's preflight
+    refuses, with its `tem` code (`TemCode`). `…MirrorUpdate` and
+    `…HolderKeyUpdate` are refused as `temDISABLED`.
+  - `transaction::cost::FeeRules` and `transaction_cost_with_rules`: under
+    the amendment a Send, ConvertBack, Clawback and a refresh cost 35 base
+    fees, an IssuanceSet with a proof 10. `Client::confidential_fee_rules`
+    reads the Amendments entry, and autofill uses it for those
+    transactions only.
+  - `MPToken::confidential_adds` (`ConfidentialAdds`, UInt8 245).
+  - Checked against XRPLF's lattice drill on AlphaNet (2026-12-11): its 13
+    transactions re-serialize to their hashes, the 7 confidential ones
+    parse and pass, their fees are the rules', the 16 ciphertext updates
+    of their metadata are the crate's arithmetic, and its 3 register
+    contexts match.
+
 - **Post-quantum keys (experimental): the `pq` feature.** Off by default;
   without it nothing changes. It follows XRPLF's `xrplf/quantum` branch of
   `rippled` (commit `ee54310ad4`), which is in no release, and the XRP
@@ -348,6 +384,11 @@ may break the API, and says so under "Changed (breaking)").
     once any crate in its build turns on `shrincs`.
 
 ### Changed
+- **`Definitions::alphanet()` is AlphaNet's 2026-12-14 answer**
+  (`42FEACC3…AEA7`, `xrpld` `5f17c29`) in every build: the same numbers,
+  with the field `ConfidentialAdds` and the lattice optionality of the
+  confidential transactions (their EC fields optional). It was the
+  2026-12-08 answer (`3E5A4A09…8E2B`), which AlphaNet no longer serves.
 - The `async` signing functions (`sign_transaction_async`,
   `sign_for_multisigning_async`, `add_pq_key_signature_async`,
   `sign_as_sponsor_async`, `sign_as_counterparty_async`,

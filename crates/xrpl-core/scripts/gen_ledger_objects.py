@@ -310,6 +310,19 @@ def flags_doc(n, flags_ty, flags):
     consts = [(const_name(k)[4:], v) for k, v in sorted(flags.items(), key=lambda kv: kv[1])]
     pick = consts[:1] if n in SINGLE_FLAG else consts[:2]
     return ex.flags_example(flags_ty, "types::ledger_object", pick)
+# Fields of networks with their own numbering, behind the crate feature that
+# speaks for them: (entry, the field they follow) -> lines of the field.
+FEATURE_FIELDS = {
+    ("MPToken", "ConfidentialBalanceVersion"): [
+        "/// `ConfidentialAdds` (UInt8 245, AlphaNet's `ConfidentialTransferLattice`;",
+        "/// the `lattice` feature): how many fresh ciphertexts the holder's",
+        "/// balances have taken since their last refresh, at most t = 23. Optional.",
+        "#[cfg(feature = \"lattice\")]",
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"lattice\")))]",
+        "#[serde(rename = \"ConfidentialAdds\", default, skip_serializing_if = \"Option::is_none\")]",
+        "pub confidential_adds: Option<u8>,",
+    ],
+}
 names = sorted(k for k in fmts if k != "common")
 used = sorted({rust_ty(f["name"]).replace("Vec<", "").rstrip(">") for n in names for f in fmts[n]} | {"AccountId", "Hash256"})
 crate_types = [t for t in used if t[0].isupper() and t != "Value" and t != "String"]
@@ -360,6 +373,7 @@ for n in names:
         else:
             out.append(f"    #[serde(rename = \"{f['name']}\", default, skip_serializing_if = \"Option::is_none\")]")
             out.append(f"    pub {snake(f['name'])}: Option<{t}>,")
+        out += ["    " + line for line in FEATURE_FIELDS.get((n, f["name"]), [])]
     out.append("}")
     out.append("")
 out.append("/// Every ledger entry type rippled 3.5.0 defines, by `LedgerEntryType`.")

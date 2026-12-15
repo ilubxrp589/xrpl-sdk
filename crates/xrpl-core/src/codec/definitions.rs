@@ -27,10 +27,13 @@
 //!   manifests). Mainnet, Testnet and Devnet use these numbers for every item
 //!   they have.
 //! - [`Definitions::alphanet`]: AlphaNet's own `server_definitions` answer,
-//!   read from `https://alphanet.rpc.xrplf.org` on 2026-12-08 at 15:39:54Z
-//!   and stored as it came (hash `3E5A4A09…8E2B`, the hash AlphaNet's status
-//!   feed reports). AlphaNet runs `xrplf/alphanet-uov-falcon` @`8b755aec22`
-//!   inside its composed build `3.5.0-alphanet.3+3d9b1ab`; `NetworkID` 24100.
+//!   read from `https://alphanet.rpc.xrplf.org` on 2026-12-14 at 23:24:47Z
+//!   and stored as it came (hash `42FEACC3…AEA7`). AlphaNet runs XRPLF's
+//!   `xrpld` `5f17c29` (`3.5.0-alphanet.3+5f17c29`), with the
+//!   `ConfidentialTransferLattice` amendment; `NetworkID` 24100. (Until
+//!   2026-12-14 these were its 2026-12-08 answer, `3E5A4A09…8E2B`, of
+//!   `3d9b1ab`: the same numbers, without `ConfidentialAdds` and with the
+//!   EC optionality of the confidential transactions.)
 //! - [`Definitions::uov_develop`]: XRPLF's develop-track UOV branch,
 //!   `xrplf/uov` @`666fc1d9d2`: the develop numbers with that branch's names
 //!   (`PublicKeySet`, `PublishedKey`, `KeyForm`, …). It is derived here from
@@ -144,6 +147,9 @@ const UINT64_BASE_TEN: &[&str] = &[
 /// `LiquidityGross` 250 (`:545`), `LiquidityNet` 249 (`:546`), `Shares` 248
 /// (`:549`) and `Strike` 247 (`:729`). Its `xrpld` writes a UInt64 in base 10
 /// by that flag (`STInteger.cpp:212`) and reads one so (`STParsedJSON.cpp:483`).
+/// Re-checked at `5f17c29` (the build of the bundled `42FEACC3…` answer,
+/// 2026-12-14): the same six (`sfields.macro:157-165`, `:502`); the lattice
+/// amendment adds no UInt64.
 const ALPHANET_UINT64_BASE_TEN: &[&str] = &[
     "MaximumAmount",
     "OutstandingAmount",
@@ -203,14 +209,22 @@ fn uint64_base_ten_for(profile: Option<Profile>) -> &'static [&'static str] {
 pub const DEFINITIONS_JSON: &str = include_str!("definitions.json");
 
 /// AlphaNet's `server_definitions` result as the server sent it, read-only
-/// from `https://alphanet.rpc.xrplf.org` on 2026-12-08 at 15:39:54Z (the
+/// from `https://alphanet.rpc.xrplf.org` on 2026-12-14 at 23:24:47Z (the
 /// `status` member left out, every other byte kept: keys sorted, compact).
-/// Its `hash` is `3E5A4A09365B9F7D3E2DC5186A946FF891F9E2566F2B308C769229EA1D8D8E2B`,
-/// the `definitions_hash` AlphaNet's status feed reported that day, and it
-/// is the SHA-512Half of the rest of the object as `xrpld` writes it
-/// (`ServerDefinitions.cpp:359-363` at `xrplf/alphanet-uov-falcon`
-/// `8b755aec22`), which [`Definitions::alphanet`] checks. These are
-/// [`Definitions::alphanet`].
+/// Its `hash` is `42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7`
+/// (byte for byte the answer XRPLF's AlphaNet gave at 22:40:32Z that day,
+/// running `xrpld` `5f17c29`), and it is the SHA-512Half of the rest of the
+/// object as `xrpld` writes it (`ServerDefinitions.cpp:359-363` at
+/// `xrplf/alphanet-uov-falcon` `8b755aec22`, unchanged since), which
+/// [`Definitions::alphanet`] checks. These are [`Definitions::alphanet`].
+///
+/// Against the answer bundled before (`3E5A4A09…8E2B`, 2026-12-08), it adds
+/// the field `ConfidentialAdds` (UInt8 245, on `MPToken`), and the lattice
+/// optionality of the confidential transactions: `ConfidentialMPTConvert`'s
+/// EC fields, `ConfidentialMPTConvertBack`'s and `ConfidentialMPTSend`'s
+/// commitments optional, three optional fields on
+/// `ConfidentialMPTMergeInbox` and `ZKProof` on `MPTokenIssuanceSet`. Every
+/// number is unchanged.
 ///
 /// ```
 /// use xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_JSON;
@@ -225,7 +239,7 @@ pub const ALPHANET_DEFINITIONS_JSON: &str = include_str!("definitions_alphanet.j
 
 /// The `hash` of [`ALPHANET_DEFINITIONS_JSON`].
 pub const ALPHANET_DEFINITIONS_HASH: &str =
-    "3E5A4A09365B9F7D3E2DC5186A946FF891F9E2566F2B308C769229EA1D8D8E2B";
+    "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7";
 
 /// AlphaNet's network ID (its status feed and `server_info`, 2026-12-08):
 /// above 1024, so every transaction there carries it in `NetworkID`.

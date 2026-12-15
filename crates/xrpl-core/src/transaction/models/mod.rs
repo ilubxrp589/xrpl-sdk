@@ -43,6 +43,9 @@
 //! lenient: what does not fit stays available as [`Tx::Other`].
 
 mod formats;
+#[cfg(feature = "lattice")]
+#[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
+pub mod lattice;
 mod post_quantum;
 mod validate;
 
