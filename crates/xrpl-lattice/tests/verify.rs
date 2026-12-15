@@ -34,6 +34,9 @@ use xrpl_lattice::wire::{self, Ciphertext, Encryption, Poly, PublicKey};
 /// A named change to a case.
 type Change<T> = (&'static str, Box<dyn Fn(&mut T)>);
 
+/// A proof check against one statement: proof, context.
+type Check = Box<dyn Fn(&[u8], &[u8; 32]) -> bool>;
+
 const VECTORS: &str = include_str!("vectors/xrpld_5f17c29_lattice.json");
 const VECTORS_SHA256: &str = "f1675dd9438a7b4b1fff5067b8e674cf0a7cca495d00d9552baabe1cc0f1472d";
 
@@ -580,4 +583,301 @@ fn the_free_functions_agree_with_a_verifier() {
         c.amount
     ));
     let _ = DEGREE;
+}
+
+// ---------------------------------------------------------------------------
+// AlphaNet: the proofs its ledger accepted in the drill of 2026-12-11.
+
+const DRILL: &str = include_str!("vectors/alphanet_drill_2026_12_11.json");
+const DRILL_SHA256: &str = "aeb7a06f659130464702e7c0a3252070df2af169a9c7dde2bbf37de14355d689";
+
+fn drill() -> Vec<Value> {
+    assert_eq!(hex::encode(Sha256::digest(DRILL.as_bytes())), DRILL_SHA256);
+    let all: Value = serde_json::from_str(DRILL).unwrap();
+    all["vectors"].as_array().unwrap().clone()
+}
+
+fn field(v: &Value, name: &str) -> Vec<u8> {
+    hex::decode(v[name].as_str().unwrap_or_else(|| panic!("no {name}"))).unwrap()
+}
+
+fn number(v: &Value, name: &str) -> u32 {
+    u32::try_from(v[name].as_u64().unwrap_or_else(|| panic!("no {name}"))).unwrap()
+}
+
+fn key_of(v: &Value, name: &str) -> PublicKey {
+    wire::decode_public_key(&field(v, name)).unwrap()
+}
+
+/// One drill proof with its statement as xrpld rebuilt it, and a check that
+/// takes a proof and a context.
+struct DrillCase {
+    step: String,
+    relation: Relation,
+    proof: Vec<u8>,
+    context: [u8; 32],
+    /// The contexts the transaction would have had with another version,
+    /// account or destination: each must fail.
+    near_contexts: Vec<(&'static str, [u8; 32])>,
+    check: Check,
+    /// The same proof against a changed statement: each must fail.
+    changed: Vec<(&'static str, Check)>,
+}
+
+fn drill_cases() -> Vec<DrillCase> {
+    use xrpl_lattice::context;
+    let all = drill();
+    let keys: Vec<PublicKey> = all
+        .iter()
+        .filter(|v| v["relation"] == "register")
+        .map(|v| key_of(v, "key"))
+        .collect();
+    let mut out = Vec::new();
+    for v in &all {
+        let account: [u8; 20] = field(v, "account").try_into().unwrap();
+        let issuance: [u8; 24] = field(v, "issuance").try_into().unwrap();
+        let sequence = number(v, "sequence");
+        let proof = field(v, "proof");
+        let step = v["step"].as_str().unwrap().to_owned();
+        let case = match v["relation"].as_str().unwrap() {
+            "register" => {
+                let key = key_of(v, "key");
+                let issuer_set = v["transaction_type"] == "MPTokenIssuanceSet";
+                let ctx = |seq| {
+                    if issuer_set {
+                        context::issuance_set(&account, &issuance, seq)
+                    } else {
+                        context::convert(&account, &issuance, seq)
+                    }
+                };
+                let other = keys.iter().find(|k| **k != key).unwrap().clone();
+                DrillCase {
+                    step,
+                    relation: Relation::Register,
+                    proof,
+                    context: ctx(sequence),
+                    near_contexts: vec![
+                        ("the next sequence", ctx(sequence + 1)),
+                        (
+                            "the other register context",
+                            if issuer_set {
+                                context::convert(&account, &issuance, sequence)
+                            } else {
+                                context::issuance_set(&account, &issuance, sequence)
+                            },
+                        ),
+                    ],
+                    check: {
+                        let key = key.clone();
+                        Box::new(move |p, c| xrpl_lattice::verify::register(p, c, &key))
+                    },
+                    changed: vec![(
+                        "another account's key",
+                        Box::new(move |p, c| xrpl_lattice::verify::register(p, c, &other)),
+                    )],
+                }
+            }
+            "send" => {
+                let destination: [u8; 20] = field(v, "destination").try_into().unwrap();
+                let version = number(v, "version");
+                let sender = key_of(v, "sender_key");
+                let dest = key_of(v, "destination_key");
+                let issuer = key_of(v, "issuer_key");
+                let spending = wire::decode_ciphertext(&field(v, "spending")).unwrap();
+                let enc = wire::decode_encryption(&field(v, "encryption"), SEND_PARTS).unwrap();
+                let check = {
+                    let (s, d, i, sp, e) = (
+                        sender.clone(),
+                        dest.clone(),
+                        issuer.clone(),
+                        spending.clone(),
+                        enc.clone(),
+                    );
+                    Box::new(move |p: &[u8], c: &[u8; 32]| {
+                        xrpl_lattice::verify::send(p, c, &s, &d, &i, &sp, &e)
+                    }) as Check
+                };
+                let mut bumped = spending.clone();
+                bump(&mut bumped.v[0], 1);
+                let mut swapped = enc.clone();
+                swapped.parts.swap(1, 2);
+                let changed: Vec<(&'static str, Check)> = vec![
+                    ("destination and issuer keys swapped", {
+                        let (s, d, i, sp, e) = (
+                            sender.clone(),
+                            dest.clone(),
+                            issuer.clone(),
+                            spending.clone(),
+                            enc.clone(),
+                        );
+                        Box::new(move |p, c| xrpl_lattice::verify::send(p, c, &s, &i, &d, &sp, &e))
+                    }),
+                    ("the spending after the send, not before", {
+                        let (s, d, i, e) =
+                            (sender.clone(), dest.clone(), issuer.clone(), enc.clone());
+                        Box::new(move |p, c| {
+                            xrpl_lattice::verify::send(p, c, &s, &d, &i, &bumped, &e)
+                        })
+                    }),
+                    ("destination and issuer parts swapped", {
+                        let (s, d, i, sp) = (
+                            sender.clone(),
+                            dest.clone(),
+                            issuer.clone(),
+                            spending.clone(),
+                        );
+                        Box::new(move |p, c| {
+                            xrpl_lattice::verify::send(p, c, &s, &d, &i, &sp, &swapped)
+                        })
+                    }),
+                ];
+                DrillCase {
+                    step,
+                    relation: Relation::Send,
+                    proof,
+                    context: context::send(&account, &issuance, sequence, &destination, version),
+                    near_contexts: vec![
+                        (
+                            "version + 1",
+                            context::send(&account, &issuance, sequence, &destination, version + 1),
+                        ),
+                        (
+                            "version 0",
+                            context::send(&account, &issuance, sequence, &destination, 0),
+                        ),
+                        (
+                            "account and destination swapped",
+                            context::send(&destination, &issuance, sequence, &account, version),
+                        ),
+                    ],
+                    check,
+                    changed,
+                }
+            }
+            "convertback" => {
+                let version = number(v, "version");
+                let amount = number(v, "amount");
+                let holder = key_of(v, "key");
+                let spending = wire::decode_ciphertext(&field(v, "spending")).unwrap();
+                let check = {
+                    let (h, sp) = (holder.clone(), spending.clone());
+                    Box::new(move |p: &[u8], c: &[u8; 32]| {
+                        xrpl_lattice::verify::convert_back(p, c, &h, &sp, amount)
+                    }) as Check
+                };
+                let changed: Vec<(&'static str, Check)> = vec![
+                    ("amount + 1", {
+                        let (h, sp) = (holder.clone(), spending.clone());
+                        Box::new(move |p, c| {
+                            xrpl_lattice::verify::convert_back(p, c, &h, &sp, amount + 1)
+                        })
+                    }),
+                    ("amount 0", {
+                        let (h, sp) = (holder.clone(), spending.clone());
+                        Box::new(move |p, c| xrpl_lattice::verify::convert_back(p, c, &h, &sp, 0))
+                    }),
+                    ("another key", {
+                        let other = keys.iter().find(|k| **k != holder).unwrap().clone();
+                        let sp = spending.clone();
+                        Box::new(move |p, c| {
+                            xrpl_lattice::verify::convert_back(p, c, &other, &sp, amount)
+                        })
+                    }),
+                ];
+                DrillCase {
+                    step,
+                    relation: Relation::ConvertBack,
+                    proof,
+                    context: context::convert_back(&account, &issuance, sequence, version),
+                    near_contexts: vec![
+                        (
+                            "version + 1",
+                            context::convert_back(&account, &issuance, sequence, version + 1),
+                        ),
+                        (
+                            "version 0",
+                            context::convert_back(&account, &issuance, sequence, 0),
+                        ),
+                        (
+                            "the next sequence",
+                            context::convert_back(&account, &issuance, sequence + 1, version),
+                        ),
+                    ],
+                    check,
+                    changed,
+                }
+            }
+            other => panic!("unexpected relation {other}"),
+        };
+        out.push(case);
+    }
+    out
+}
+
+/// Where the drill tests flip a byte: the first and last bytes and 62
+/// places spread evenly between them.
+fn drill_flips(len: usize) -> Vec<usize> {
+    let mut at: Vec<usize> = (0..64).map(|k| k * (len - 1) / 63).collect();
+    at.dedup();
+    at
+}
+
+#[test]
+fn alphanet_proofs_verify_and_their_changes_are_refused() {
+    let cases = drill_cases();
+    let count = |r| cases.iter().filter(|c| c.relation == r).count();
+    assert_eq!(
+        (
+            count(Relation::Register),
+            count(Relation::Send),
+            count(Relation::ConvertBack)
+        ),
+        (3, 1, 1)
+    );
+    for case in &cases {
+        let step = &case.step;
+        assert!(
+            (case.check)(&case.proof, &case.context),
+            "{step}: the proof"
+        );
+        // It decodes and encodes to the same bytes.
+        let decoded = Proof::decode(case.relation, &case.proof).unwrap();
+        assert_eq!(decoded.encode(), case.proof, "{step}: the codec");
+        let mut wrong = case.context;
+        wrong[0] ^= 0x01;
+        assert!(
+            !(case.check)(&case.proof, &wrong),
+            "{step}: a wrong context"
+        );
+        for (what, ctx) in &case.near_contexts {
+            assert!(!(case.check)(&case.proof, ctx), "{step}: {what}");
+        }
+        for (what, check) in &case.changed {
+            assert!(!check(&case.proof, &case.context), "{step}: {what}");
+        }
+        let flips = drill_flips(case.proof.len());
+        for &at in &flips {
+            let mut p = case.proof.clone();
+            p[at] ^= 0x10;
+            assert!(
+                !(case.check)(&p, &case.context),
+                "{step}: byte {at} flipped"
+            );
+        }
+        let mut short = case.proof.clone();
+        short.pop();
+        assert!(!(case.check)(&short, &case.context), "{step}: a byte short");
+        let mut long = case.proof.clone();
+        long.push(0);
+        assert!(!(case.check)(&long, &case.context), "{step}: a byte more");
+        println!(
+            "alphanet {step} ({:?}, {} bytes): verified; refused: {} flips, a wrong context, \
+             {} near contexts, {} changed statements, truncated, extended",
+            case.relation,
+            case.proof.len(),
+            flips.len(),
+            case.near_contexts.len(),
+            case.changed.len()
+        );
+    }
 }
