@@ -23,12 +23,12 @@
 //! # }
 //! ```
 
-mod arith;
-mod codec;
-mod rel;
-mod store;
-mod tbox;
-mod xof;
+pub(crate) mod arith;
+pub(crate) mod codec;
+pub(crate) mod rel;
+pub(crate) mod store;
+pub(crate) mod tbox;
+pub(crate) mod xof;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -49,18 +49,18 @@ use crate::params::{DELTA, HALF, KEY_RANK, MAX_ADDS, Q, RANDOMNESS_RANK};
 use crate::wire::{amount_message, Ciphertext, Encryption, Poly, PublicKey};
 
 /// The statement of one proof, as the C's `lether_statement` holds it.
-struct Inputs<'a> {
-    ctx: &'a [u8; 32],
+pub(crate) struct Inputs<'a> {
+    pub(crate) ctx: &'a [u8; 32],
     /// The prover's key.
-    key: &'a PublicKey,
+    pub(crate) key: &'a PublicKey,
     /// The key of each part (Send, refresh).
-    keys: &'a [&'a PublicKey],
+    pub(crate) keys: &'a [&'a PublicKey],
     /// The encryption (Send, refresh).
-    enc: Option<&'a Encryption>,
+    pub(crate) enc: Option<&'a Encryption>,
     /// The ciphertext the proof decrypts (all but register).
-    dec: Option<&'a Ciphertext>,
+    pub(crate) dec: Option<&'a Ciphertext>,
     /// The message (ConvertBack, Clawback).
-    msg: Option<&'a Poly>,
+    pub(crate) msg: Option<&'a Poly>,
 }
 
 fn reduce(p: &Poly) -> P {
@@ -81,7 +81,7 @@ fn delta_times(m: &Poly) -> P {
 }
 
 /// The statement of a relation (`rel_set_statement`), modulo q.
-fn statement(rel: &Rel, inp: &Inputs<'_>) -> Statement {
+pub(crate) fn statement(rel: &Rel, inp: &Inputs<'_>) -> Statement {
     let ncols = rel.ncols();
     let mut ds_var: Vec<Vec<P>> = Vec::new();
     let mut rows: Vec<P> = vec![ZERO; rel.nprime];
@@ -220,7 +220,7 @@ fn statement(rel: &Rel, inp: &Inputs<'_>) -> Statement {
 
 /// The transcript's hash of the public parameters and the statement
 /// (`__lnp_hash_statement_arp`, `__lnp_hash_pp_and_statement`).
-fn statement_hash(rel: &Rel, store: &Store, st: &Statement, ctx: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn statement_hash(rel: &Rel, store: &Store, st: &Statement, ctx: &[u8; 32]) -> [u8; 32] {
     let mut h = absorb(&[&[0u8; 32]]);
     if rel.nprime > 0 {
         let mut w = Writer::new();
@@ -250,17 +250,21 @@ fn statement_hash(rel: &Rel, store: &Store, st: &Statement, ctx: &[u8; 32]) -> [
     shake(h)
 }
 
+/// `abdlop_hashcomm`: the transcript after tA1 (and no tB: the tbox's l
+/// is 0).
+pub(crate) fn commitment_hash(rel: &Rel, hash: &[u8; 32], t_a1: &[P]) -> [u8; 32] {
+    let mut w = Writer::new();
+    w.polys(t_a1, LOG2Q - rel.d);
+    shake(absorb(&[hash, &w.end()]))
+}
+
 /// The proof of `inp` under `rel`, with its store.
-fn run(rel: &Rel, store: &Store, inp: &Inputs<'_>, proof: &[u8]) -> bool {
+pub(crate) fn run(rel: &Rel, store: &Store, inp: &Inputs<'_>, proof: &[u8]) -> bool {
     let Some(pr) = Proof::decode(rel.relation, proof) else {
         return false;
     };
     let st = statement(rel, inp);
-    let hash = statement_hash(rel, store, &st, inp.ctx);
-    // `abdlop_hashcomm`: tA1 (and no tB: the tbox's l is 0).
-    let mut w = Writer::new();
-    w.polys(&pr.t_a1, LOG2Q - rel.d);
-    let hash = shake(absorb(&[&hash, &w.end()]));
+    let hash = commitment_hash(rel, &statement_hash(rel, store, &st, inp.ctx), &pr.t_a1);
     let z = Reduced::new(&pr);
     tbox::verify(rel, store, &st, &pr, hash, &z)
 }
@@ -325,7 +329,7 @@ impl Verifier {
         Self { stores }
     }
 
-    fn store(&self, relation: Relation) -> Option<&Store> {
+    pub(crate) fn store(&self, relation: Relation) -> Option<&Store> {
         let cell = self.stores.get(index(relation))?;
         #[cfg(feature = "std")]
         let store = cell.get_or_init(|| Store::new(relation.rel()));
@@ -412,7 +416,7 @@ impl Verifier {
 
 /// The verifier of the free functions: one for the process with `std`;
 /// without it, none (each call builds its relation's tables).
-fn shared() -> Option<&'static Verifier> {
+pub(crate) fn shared() -> Option<&'static Verifier> {
     #[cfg(feature = "std")]
     {
         static SHARED: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();

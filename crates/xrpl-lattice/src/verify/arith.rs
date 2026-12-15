@@ -14,6 +14,10 @@
 //! terms are bounded so that it does (the bound with the least room: 78
 //! products of values below q, |X| < 2⁹⁸·³ < 0.31 P). Both sides then
 //! compute the same value modulo q.
+//!
+//! The prover multiplies secrets with the same code, so nothing here
+//! branches, indexes or divides on a value: the Montgomery and CRT steps
+//! use masks, and the CRT's product by p0⁻¹ is a Montgomery product.
 
 use crate::params::{DEGREE, Q};
 use crate::ring;
@@ -211,11 +215,7 @@ impl Prime {
         // (t + m p) / 2⁶⁴ < 2p < 2⁶⁴.
         #[allow(clippy::cast_possible_truncation)]
         let u = ((t + u128::from(m) * u128::from(self.p)) >> 64) as u64;
-        if u >= self.p {
-            u - self.p
-        } else {
-            u
-        }
+        reduce_once(u, self.p)
     }
 
     #[inline]
@@ -225,34 +225,24 @@ impl Prime {
 
     #[inline]
     fn add(&self, a: u64, b: u64) -> u64 {
-        let s = a + b;
-        if s >= self.p {
-            s - self.p
-        } else {
-            s
-        }
+        reduce_once(a + b, self.p)
     }
 
     #[inline]
     fn sub(&self, a: u64, b: u64) -> u64 {
-        if a >= b {
-            a - b
-        } else {
-            a + self.p - b
-        }
+        // a, b < p < 2⁵⁰: the difference wraps (top bit set) exactly when
+        // a < b.
+        let d = a.wrapping_sub(b);
+        d.wrapping_add(self.p & 0u64.wrapping_sub(d >> 63))
     }
 
     /// A centred value (|c| < p) in [0, p).
     #[inline]
     fn lift(&self, c: i64) -> u64 {
-        // |c| < 2⁴² < p.
+        // |c| < 2⁴² < p: the two's complement bits, plus p when negative.
         #[allow(clippy::cast_sign_loss)]
-        let r = if c < 0 {
-            self.p - c.unsigned_abs()
-        } else {
-            c as u64
-        };
-        r
+        let (bits, neg) = (c as u64, (c >> 63) as u64);
+        bits.wrapping_add(self.p & neg)
     }
 
     /// The forward transform (Cooley–Tukey), in place.
@@ -296,14 +286,25 @@ impl Prime {
     }
 }
 
+/// x − p when x ≥ p, else x, for x < 2p, p < 2⁶³, without a branch.
+#[inline]
+fn reduce_once(x: u64, p: u64) -> u64 {
+    let d = x.wrapping_sub(p);
+    // d wraps (top bit set) exactly when x < p.
+    d.wrapping_add(p & 0u64.wrapping_sub(d >> 63))
+}
+
 /// The tables of p0 and p1, built at compile time.
 static T0: Prime = Prime::new(P0);
 static T1: Prime = Prime::new(P1);
 /// p0⁻¹ mod p1.
 const P0_INV: u64 = pow_mod(P0 % P1, P1 - 2, P1);
+/// p0⁻¹ 2⁶⁴ mod p1: a Montgomery product with it multiplies by p0⁻¹.
+const P0_INV_MONT: u64 = mul_mod(P0_INV, mul_mod(1 << 32, 1 << 32, P1), P1);
 
-/// A polynomial in NTT form: its residues modulo p0 and p1.
-#[derive(Clone)]
+/// A polynomial in NTT form: its residues modulo p0 and p1. The prover's
+/// are secrets: wiped by its `Zeroizing` holders.
+#[derive(Clone, zeroize::Zeroize)]
 pub(crate) struct Nt {
     a: [u64; DEGREE],
     b: [u64; DEGREE],
@@ -350,17 +351,16 @@ impl Nt {
         T1.inverse(&mut b);
         let mut out = ZERO;
         for ((o, &x0), &x1) in out.iter_mut().zip(&a).zip(&b) {
-            // X = x0 + p0 ((x1 − x0) p0⁻¹ mod p1), in [0, p0 p1).
-            let d = T1.sub(x1, x0 % P1);
-            let h = mul_mod(d, P0_INV, P1);
+            // X = x0 + p0 ((x1 − x0) p0⁻¹ mod p1), in [0, p0 p1); x0 < p0
+            // < 2 p1.
+            let d = T1.sub(x1, reduce_once(x0, P1));
+            let h = T1.mul(d, P0_INV_MONT);
             let x = u128::from(x0) + u128::from(P0) * u128::from(h);
-            // Centred: in (−P/2, P/2], |X| < 2⁹⁸ by the bounds above.
+            // Centred: in (−P/2, P/2], |X| < 2⁹⁸ by the bounds above. X and
+            // P are below 2¹⁰⁰, so the casts keep every bit.
             #[allow(clippy::cast_possible_wrap)]
-            let signed = if x > PP_HALF {
-                x as i128 - PP as i128
-            } else {
-                x as i128
-            };
+            let (x, pp, half) = (x as i128, PP as i128, PP_HALF as i128);
+            let signed = x - (pp & ((half - x) >> 127));
             *o = rq(signed);
         }
         out
@@ -408,9 +408,22 @@ impl Acc {
     }
 }
 
+/// The prover sums secrets in an `Acc`: wiped on drop.
+impl Drop for Acc {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.nt.zeroize();
+        self.sum.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+    #![allow(
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation
+    )]
     use super::*;
 
     /// a b modulo q.
@@ -441,6 +454,19 @@ mod tests {
             assert_eq!(t.p.wrapping_mul(t.pinv), u64::MAX);
         }
         assert_eq!(mul_mod(P0 % P1, P0_INV, P1), 1);
+        assert_eq!(T1.mul(P0 % P1, P0_INV_MONT), 1);
+        for t in [&T0, &T1] {
+            for (a, b) in [(0, 0), (1, t.p - 1), (t.p - 1, t.p - 1), (5, 7)] {
+                assert_eq!(t.add(a, b), ((a as u128 + b as u128) % t.p as u128) as u64);
+                assert_eq!(
+                    t.sub(a, b),
+                    ((a as u128 + t.p as u128 - b as u128) % t.p as u128) as u64
+                );
+            }
+            for c in [0i64, 1, -1, (1 << 42) - 1, -(1 << 42) + 1] {
+                assert_eq!(t.lift(c), c.rem_euclid(t.p as i64) as u64);
+            }
+        }
     }
 
     #[test]

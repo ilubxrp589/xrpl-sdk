@@ -24,7 +24,7 @@ may break the API, and says so under "Changed (breaking)").
     Checked against xrpld's own wire tests (ported) and its 11 vectors, LE's
     Sage demo data (a public key from its s and e, an encryption from its
     randomness: byte for byte) and the C itself (random keys and
-    encryptions, when built). Proving is not here yet.
+    encryptions, when built).
   - `halcyon-xrpl-lattice::verify`: the five proofs (send, refresh,
     convertback, clawback, register), verified in Rust with the verdict
     xrpld gives: LaZer's `lnp-tbox` verifier and Lether's statements in
@@ -41,6 +41,30 @@ may break the API, and says so under "Changed (breaking)").
       flipped bytes of each refused;
     - the C itself, when built: honest proofs of random statements, and the
       same verdict as the C for every changed proof and statement.
+  - `halcyon-xrpl-lattice::prove`: the five proofs made in Rust
+    (`Prover`, or the free functions `prove::send` … `prove::register`),
+    with what the transaction carries beside each: a Send's encryption of
+    the amount to the sender (as −amount), the destination and the issuer
+    (`SendProof::sender`, `destination`, `issuer`), a refresh's new
+    encryption of the balance to the holder and the issuer, a Clawback's
+    message and its `ZKProof` (`ClawbackProof::zk_proof`). The statement is
+    the one xrpld's transactors rebuild, and it is checked before any
+    proving: an amount above the balance, a balance outside [0, 2³²), a
+    decrypted coefficient above 2t or noise past h is refused with an
+    `Error`. A proof takes 32 bytes of coins (with `std`, `prove::coins`
+    draws them from any `rand_core::CryptoRng`), hashed with the statement
+    and the witness into its seed; it runs in constant time on the
+    secrets, wipes them on drop, draws fresh signs every round, keeps
+    nothing between proofs and bounds every loop. Its bytes are not the
+    C's for the same coins (by design); its proofs are judged by the
+    verdict: 2,000 proofs of each relation, of random statements and the
+    edge ones (amounts 0, 1 and 2³² − 1, the whole balance, 22 and 23
+    adds, the zero balance), all verified by this crate's verifier and by
+    the C's, with the rejection rounds the scheme predicts. A Send takes
+    about 145 ms on the build machine, its own verification included (the
+    C's prover: 290 ms), a register about 80 ms (C: 66 ms). New dependency
+    of the crate, with `std` only: `rand_core` 0.10.1 (already in the lock,
+    no features).
   - `transaction::models::lattice`: the lattice forms of
     `MPTokenIssuanceSet`, `ConfidentialMPTConvert`, `…MergeInbox`,
     `…ConvertBack`, `…Send` and `…Clawback` (`LatticeTx`, strict

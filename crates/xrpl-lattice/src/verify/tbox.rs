@@ -33,9 +33,9 @@ const DM1: usize = DEGREE - 1;
 /// r1 sparse.
 #[derive(Clone)]
 pub(crate) struct Eq {
-    r2: BTreeMap<(usize, usize), P>,
-    r1: BTreeMap<usize, P>,
-    r0: P,
+    pub(crate) r2: BTreeMap<(usize, usize), P>,
+    pub(crate) r1: BTreeMap<usize, P>,
+    pub(crate) r0: P,
 }
 
 impl Eq {
@@ -120,6 +120,58 @@ impl Eq {
             *p = scale(k, p);
         }
         self.r0 = scale(k, &self.r0);
+    }
+
+    /// (R2 x)_r = Σ_c R2[r, c] x_c for each row r of R2 that has an
+    /// entry: R2 as stored (upper-triangular), as the quadratic form
+    /// Σ R2[r, c] x_r x_c reads it. The entries and indices are public;
+    /// x may be secret.
+    pub(crate) fn r2_times(&self, x: &[Nt]) -> BTreeMap<usize, P> {
+        let mut rows: BTreeMap<usize, Acc> = BTreeMap::new();
+        for (&(r, c), p) in &self.r2 {
+            if let Some(xc) = x.get(c) {
+                rows.entry(r).or_insert_with(Acc::new).add(&Nt::new(p), xc);
+            }
+        }
+        rows.into_iter().map(|(r, acc)| (r, acc.finish())).collect()
+    }
+
+    /// r1 · x.
+    pub(crate) fn r1_dot(&self, x: &[Nt]) -> P {
+        let mut acc = Acc::new();
+        for (&k, p) in &self.r1 {
+            if let Some(xk) = x.get(k) {
+                acc.add(&Nt::new(p), xk);
+            }
+        }
+        acc.finish()
+    }
+
+    /// The equation's value at x: Σ R2[r, c] x_r x_c + r1 · x + r0.
+    pub(crate) fn eval(&self, x: &[Nt]) -> P {
+        let mut acc = Acc::new();
+        for (r, p) in self.r2_times(x) {
+            if let Some(xr) = x.get(r) {
+                acc.add(xr, &Nt::new(&p));
+            }
+        }
+        add(&add(&acc.finish(), &self.r1_dot(x)), &self.r0)
+    }
+
+    /// self += μ other, μ a polynomial (`_schwartz_zippel_poly`'s sum).
+    pub(crate) fn add_mul(&mut self, mu: &Nt, other: &Self) {
+        let times = |p: &P| -> P {
+            let mut acc = Acc::new();
+            acc.add(mu, &Nt::new(p));
+            acc.finish()
+        };
+        for (&k, p) in &other.r2 {
+            add_assign(self.r2.entry(k).or_insert(ZERO), &times(p));
+        }
+        for (&k, p) in &other.r1 {
+            add_assign(self.r1.entry(k).or_insert(ZERO), &times(p));
+        }
+        add_assign(&mut self.r0, &times(&other.r0));
     }
 }
 
@@ -207,7 +259,7 @@ fn poly_at(v: &[u64], at: usize) -> P {
     out
 }
 
-fn l2(polys: &[S]) -> u128 {
+pub(crate) fn l2(polys: &[S]) -> u128 {
     flat_s(polys)
         .map(|z| u128::from(z.unsigned_abs()).pow(2))
         .sum()
@@ -446,7 +498,7 @@ fn beta_eqs(ibeta: usize) -> [Eq; 2] {
     [a, b]
 }
 
-fn enc_hash(hash: &[u8; 32], polys: &[&P]) -> [u8; 32] {
+pub(crate) fn enc_hash(hash: &[u8; 32], polys: &[&P]) -> [u8; 32] {
     let mut w = Writer::new();
     for p in polys {
         w.polys(core::slice::from_ref(*p), LOG2Q);
@@ -455,36 +507,10 @@ fn enc_hash(hash: &[u8; 32], polys: &[&P]) -> [u8; 32] {
     shake(absorb(&[hash, &bytes]))
 }
 
-/// `_lnp_tbox_verify` from the hash of the statement and the commitment.
-pub(crate) fn verify(
-    rel: &Rel,
-    store: &Store,
-    st: &Statement,
-    pr: &Proof,
-    hash: [u8; 32],
-    z: &Reduced,
-) -> bool {
-    let tb = &pr.t_b;
-    let at = |i: usize| tb.get(i).unwrap_or(&ZERO);
-    let ibeta = rel.ibeta();
-    let ibeta2 = rel.ibeta2();
-
-    // __lnp_tbox_check_z345
-    if rel.nprime == 0 && pr.z4.iter().any(|p| p.iter().any(|&x| x != 0)) {
-        return false;
-    }
-    if !rel.add_arp && pr.z5.iter().any(|p| p.iter().any(|&x| x != 0)) {
-        return false;
-    }
-    if rel.nex > 0 && l2(&z.z3) > rel.bz3sqr {
-        return false;
-    }
-    if rel.nprime > 0 && l2(&z.z4) > rel.bz4 {
-        return false;
-    }
-    if rel.add_arp && l2(&z.z5) > rel.bz5 {
-        return false;
-    }
+/// The transcript after tB's rows of the tbox (`hash0`): ty3, ty4, ty5,
+/// tβ, tβ2, in that order, after the commitment's hash.
+pub(crate) fn t_hash(rel: &Rel, t_b: &[P], hash: &[u8; 32]) -> [u8; 32] {
+    let at = |i: usize| t_b.get(i).unwrap_or(&ZERO);
     let mut ts: Vec<&P> = Vec::new();
     let mut loff = 0;
     if rel.nex > 0 {
@@ -502,19 +528,41 @@ pub(crate) fn verify(
     if rel.add_arp {
         ts.push(at(loff + NY + 1));
     }
-    let hash = enc_hash(&hash, &ts);
-    let hash0 = hash;
+    enc_hash(hash, &ts)
+}
 
-    // h: coefficients 0 and d/2 are zero.
-    for h in &pr.h {
-        if h.first() != Some(&0) || h.get(DEGREE / 2) != Some(&0) {
-            return false;
-        }
-    }
-    // tg
-    let tg: Vec<&P> = (rel.qe_l..rel.qe_l + LAMBDA / 2).map(at).collect();
-    let hash = enc_hash(&hash, &tg);
+/// The transcript after tg, tB's rows qe_l .. qe_l + λ/2.
+pub(crate) fn g_hash(rel: &Rel, t_b: &[P], hash0: &[u8; 32]) -> [u8; 32] {
+    let tg: Vec<&P> = (rel.qe_l..rel.qe_l + LAMBDA / 2)
+        .map(|i| t_b.get(i).unwrap_or(&ZERO))
+        .collect();
+    enc_hash(hash0, &tg)
+}
 
+/// The norms of z3, z4, z5 within their bounds (`__lnp_tbox_check_z345`).
+pub(crate) fn z_norms_ok(rel: &Rel, z3: &[S], z4: &[S], z5: &[S]) -> bool {
+    !(rel.nex > 0 && l2(z3) > rel.bz3sqr
+        || rel.nprime > 0 && l2(z4) > rel.bz4
+        || rel.add_arp && l2(z5) > rel.bz5)
+}
+
+/// The λ/2 Schwartz–Zippel equations, before h and g enter them: the
+/// accumulators of β, the binary columns, the balance range and the
+/// approximate range proofs, merged (`___schwartz_zippel_auto`). `hash` is
+/// the transcript after tg, `hash0` after tB's rows; z3, z4, z5 centred.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sz_eqs(
+    rel: &Rel,
+    store: &Store,
+    st: &Statement,
+    hash: &[u8; 32],
+    hash0: &[u8; 32],
+    z3: &[S],
+    z4: &[S],
+    z5: &[S],
+) -> Vec<Eq> {
+    let ibeta = rel.ibeta();
+    let ibeta2 = rel.ibeta2();
     let mut accs = Accs {
         one: [Eq::new(), Eq::new()],
         two: [Eq::new(), Eq::new()],
@@ -523,61 +571,72 @@ pub(crate) fn verify(
     let lam = u32::try_from(LAMBDA).unwrap_or(0);
     let nprime4 = rel.nprime4();
     if rel.nex > 0 {
-        sz_beta3(&mut accs, &hash, ibeta);
+        sz_beta3(&mut accs, hash, ibeta);
     }
     if nprime4 > 0 {
-        sz_beta4(&mut accs, &hash, lam * dm1, ibeta);
+        sz_beta4(&mut accs, hash, lam * dm1, ibeta);
     }
     if nprime4 > 0 && rel.add_arp {
-        sz_beta4(&mut accs, &hash, lam * 2 * dm1, ibeta2);
+        sz_beta4(&mut accs, hash, lam * 2 * dm1, ibeta2);
     }
     if rel.nbin > 0 {
-        sz_bin(rel, &mut accs, &hash, lam * (3 * dm1 + 1));
+        sz_bin(rel, &mut accs, hash, lam * (3 * dm1 + 1));
     }
     if rel.flags & NO_RANGE == 0 {
-        sz_range(rel, &mut accs, &hash, lam * (3 * dm1 + 2));
+        sz_range(rel, &mut accs, hash, lam * (3 * dm1 + 2));
     }
     let loff3 = if rel.nex > 0 { NY } else { 0 };
     if nprime4 > 0 {
         let arp = Arp {
             ods: &store.ods_fix,
             u: st.u.get(..nprime4).unwrap_or(&[]),
-            z: &z.z4,
+            z: z4,
             rdom: 256,
             ibeta,
             iy: (rel.m1 + loff3) * 2,
         };
-        sz_arp(rel, &mut accs, &hash0, lam * (3 * dm1 + 3), &arp);
+        sz_arp(rel, &mut accs, hash0, lam * (3 * dm1 + 3), &arp);
     }
     if nprime4 > 0 && rel.add_arp {
         let ods2 = ods_of(&st.ds_var);
         let arp = Arp {
             ods: &ods2,
             u: st.u.get(nprime4..).unwrap_or(&[]),
-            z: &z.z5,
+            z: z5,
             rdom: 512,
             ibeta: ibeta2,
             iy: (rel.m1 + loff3 + NY + 1) * 2,
         };
-        sz_arp(rel, &mut accs, &hash0, lam * (3 * dm1 + 3 + 256), &arp);
+        sz_arp(rel, &mut accs, hash0, lam * (3 * dm1 + 3 + 256), &arp);
     }
     if rel.nex > 0 {
-        sz_z3(rel, &mut accs, &hash0, lam * (3 * dm1 + 3 + 512), &z.z3);
+        sz_z3(rel, &mut accs, hash0, lam * (3 * dm1 + 3 + 512), z3);
     }
+    accs.one
+        .iter()
+        .zip(&accs.two)
+        .map(|(one, two)| auto(one, two))
+        .collect()
+}
 
-    // The quadratic equations.
-    let mut eqs: Vec<Eq> = Vec::new();
-    for (i, (one, two)) in accs.one.iter().zip(&accs.two).enumerate() {
-        let mut e = auto(one, two);
-        if let Some(h) = z.h.get(i) {
-            e.r0 = sub(&e.r0, h);
+/// h into the Schwartz–Zippel equations: r0_i −= h_i, and g_i (tB's row
+/// qe_l + i) enters with coefficient 1.
+pub(crate) fn bind_h(rel: &Rel, eqs: &mut [Eq], h: &[P]) {
+    for (i, e) in eqs.iter_mut().enumerate() {
+        if let Some(hi) = h.get(i) {
+            e.r0 = sub(&e.r0, hi);
         }
         e.r1.insert(2 * (rel.m1 + rel.qe_l + i), constant(1));
-        eqs.push(e);
     }
-    eqs.extend(beta_eqs(ibeta));
+}
+
+/// The other equations: β² = 1 (and β2² = 1), the verifiable decryption,
+/// the key equations.
+pub(crate) fn other_eqs(rel: &Rel, st: &Statement) -> Vec<Eq> {
+    let mut eqs: Vec<Eq> = Vec::new();
+    eqs.extend(beta_eqs(rel.ibeta()));
     if rel.add_arp {
-        eqs.extend(beta_eqs(ibeta2));
+        eqs.extend(beta_eqs(rel.ibeta2()));
     }
     if rel.has_dec() {
         let mut e = Eq::new();
@@ -604,6 +663,46 @@ pub(crate) fn verify(
             eqs.push(e);
         }
     }
+    eqs
+}
+
+/// μ_i of equation i of the quadratic proof (`_schwartz_zippel_poly`).
+pub(crate) fn mu(hash: &[u8; 32], i: usize) -> P {
+    let idx = u32::try_from(i + 1).unwrap_or(0);
+    upoly(Q, LOG2Q, hash, dom2(0, idx))
+}
+
+/// `_lnp_tbox_verify` from the hash of the statement and the commitment.
+pub(crate) fn verify(
+    rel: &Rel,
+    store: &Store,
+    st: &Statement,
+    pr: &Proof,
+    hash: [u8; 32],
+    z: &Reduced,
+) -> bool {
+    // __lnp_tbox_check_z345
+    if rel.nprime == 0 && pr.z4.iter().any(|p| p.iter().any(|&x| x != 0)) {
+        return false;
+    }
+    if !rel.add_arp && pr.z5.iter().any(|p| p.iter().any(|&x| x != 0)) {
+        return false;
+    }
+    if !z_norms_ok(rel, &z.z3, &z.z4, &z.z5) {
+        return false;
+    }
+    let hash0 = t_hash(rel, &pr.t_b, &hash);
+
+    // h: coefficients 0 and d/2 are zero.
+    for h in &pr.h {
+        if h.first() != Some(&0) || h.get(DEGREE / 2) != Some(&0) {
+            return false;
+        }
+    }
+    let hash = g_hash(rel, &pr.t_b, &hash0);
+    let mut eqs = sz_eqs(rel, store, st, &hash, &hash0, &z.z3, &z.z4, &z.z5);
+    bind_h(rel, &mut eqs, &z.h);
+    eqs.extend(other_eqs(rel, st));
     quad_verify(rel, store, pr, z, &hash, &eqs)
 }
 
@@ -676,7 +775,7 @@ impl Reduced {
 }
 
 /// w1 = UseHint(hint, r) (`dcompress_use_ghint`).
-fn use_hint(rel: &Rel, r: u64, y: i64) -> u64 {
+pub(crate) fn use_hint(rel: &Rel, r: u64, y: i64) -> u64 {
     // r in [0, q): r0 = r mod γ in (−γ/2, γ/2], r1 = (r − r0)/γ, or 0 at
     // q − 1.
     let gamma = rel.gamma;
@@ -777,9 +876,7 @@ fn quad_verify(
     let mut lin = ZERO; // Σ μ_i (c r0_i + r1_i z)
     let mut quad = ZERO; // Σ μ_i zᵀ R2_i z
     for (i, e) in eqs.iter().enumerate() {
-        let idx = u32::try_from(i + 1).unwrap_or(0);
-        let mu = upoly(Q, LOG2Q, hash, dom2(0, idx));
-        let mu_nt = Nt::new(&mu);
+        let mu_nt = Nt::new(&mu(hash, i));
         // c r0 + r1 z
         let mut acc = Acc::new();
         acc.add(&c_nt, &Nt::new(&e.r0));

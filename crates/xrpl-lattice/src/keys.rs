@@ -166,6 +166,16 @@ impl SecretKey {
         Some(SecretKey(secret))
     }
 
+    /// s (1,792 coefficients, each 0 or 1), for the prover's witness.
+    pub(crate) fn s(&self) -> &[i64] {
+        &self.0.s
+    }
+
+    /// e (1,600 coefficients, each 0 or 1), for the prover's witness.
+    pub(crate) fn e(&self) -> &[i64] {
+        &self.0.e
+    }
+
     /// The public key b = Aᵀs + e mod q (`lether_public_key`).
     #[must_use]
     pub fn public_key(&self) -> PublicKey {
@@ -319,6 +329,11 @@ impl Randomness {
         let eu = draw(S_LEN);
         let y = draw(parts.saturating_mul(DEGREE));
         Randomness { r, eu, y }
+    }
+
+    /// r (1,600 coefficients), for the prover's witness.
+    pub(crate) fn r(&self) -> &[i64] {
+        &self.r
     }
 
     /// The number of parts y is for.

@@ -34,6 +34,12 @@ impl Rng {
         self.0.apply_keystream(&mut out);
         out
     }
+
+    /// The next `out.len()` bytes of the stream, into `out`.
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        out.fill(0);
+        self.0.apply_keystream(out);
+    }
 }
 
 /// The domain of a vector's element i: dom in the high 32 bits, i in the

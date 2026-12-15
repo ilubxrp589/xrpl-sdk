@@ -19,9 +19,12 @@
 //!   `v_i = ⟨b_i, r⟩ + y_i + Δ m`, and decryption;
 //! - [`verify`]: the five proofs (send, refresh, convertback, clawback,
 //!   register), with the verdict `xrpld` gives: LaZer's `lnp-tbox`
-//!   verifier and Lether's statements, in exact arithmetic modulo q.
-//!
-//! Proving is not here yet.
+//!   verifier and Lether's statements, in exact arithmetic modulo q;
+//! - [`prove`]: the same five proofs made, with the transaction parts
+//!   beside them (a Send's and a refresh's encryptions, a Clawback's
+//!   message), after the statement is checked; constant time on the
+//!   secrets, its bytes not the C's (by design), its proofs accepted by
+//!   this verifier and by the C's.
 //!
 //! Every byte this crate writes is the byte `xrpld` writes: the byte forms
 //! and the arithmetic follow `src/libxrpl/protocol/LatticeConfidential.cpp`,
@@ -31,7 +34,7 @@
 //! demo data and against the C itself (the tests; `UPSTREAM.md`).
 //!
 //! The code that touches secrets (key generation, encryption randomness,
-//! decryption) runs in constant time: no branch, index or division depends
+//! decryption, proving) runs in constant time: no branch, index or division depends
 //! on a secret. Secret keys, randomness and decrypted messages are wiped on
 //! drop, and their `Debug` prints nothing secret.
 //!
@@ -67,6 +70,7 @@ pub mod context;
 pub mod keys;
 pub mod params;
 mod pp;
+pub mod prove;
 mod ring;
 pub mod verify;
 pub mod wire;
