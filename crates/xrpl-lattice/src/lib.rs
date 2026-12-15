@@ -16,10 +16,12 @@
 //! - [`context`]: the five context hashes a proof is bound to;
 //! - [`keys`]: secret keys (s, e binary), public keys b = Aᵀs + e with the
 //!   protocol's fixed A, encryption `c = A r + e_u`,
-//!   `v_i = ⟨b_i, r⟩ + y_i + Δ m`, and decryption.
+//!   `v_i = ⟨b_i, r⟩ + y_i + Δ m`, and decryption;
+//! - [`verify`]: the five proofs (send, refresh, convertback, clawback,
+//!   register), with the verdict `xrpld` gives: LaZer's `lnp-tbox`
+//!   verifier and Lether's statements, in exact arithmetic modulo q.
 //!
-//! Proof verification and proving (the five relations: send, refresh,
-//! convertback, clawback, register) are not here yet.
+//! Proving is not here yet.
 //!
 //! Every byte this crate writes is the byte `xrpld` writes: the byte forms
 //! and the arithmetic follow `src/libxrpl/protocol/LatticeConfidential.cpp`,
@@ -58,12 +60,15 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod context;
 pub mod keys;
 pub mod params;
 mod pp;
 mod ring;
+pub mod verify;
 pub mod wire;
 
 /// The XRPLF/lether commit this crate follows (`c2-xrpld`, 2026-12-09,

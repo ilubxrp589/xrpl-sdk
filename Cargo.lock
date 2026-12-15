@@ -824,6 +824,8 @@ dependencies = [
 name = "halcyon-xrpl-lattice"
 version = "0.9.2"
 dependencies = [
+ "aes",
+ "ctr",
  "hex",
  "serde_json",
  "sha2 0.10.9",

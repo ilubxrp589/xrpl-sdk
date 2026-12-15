@@ -3,7 +3,7 @@ name = "halcyon-xrpl-lattice"
 version = "0.9.2"
 edition = "2021"
 rust-version = "1.88"
-description = "The lattice confidential amounts of the XRP Ledger's ConfidentialTransferLattice amendment (XRPLF's Lether port), in Rust: the byte forms, ciphertext arithmetic, proof context hashes, keys, encryption and decryption, byte for byte as xrpld and XRPLF/lether compute them; no_std"
+description = "The lattice confidential amounts of the XRP Ledger's ConfidentialTransferLattice amendment (XRPLF's Lether port), in Rust: the byte forms, ciphertext arithmetic, proof context hashes, keys, encryption, decryption and proof verification, byte for byte and verdict for verdict as xrpld and XRPLF/lether compute them; no_std"
 # This crate's code is Apache-2.0 (LICENSE, NOTICE). It is a Rust rewrite of
 # parts of XRPLF/lether (the Lether port, built on IBM's LaZer), which is MIT,
 # "Copyright (c) 2022-2024 IBM": that notice is kept in full in LICENSE-MIT,
@@ -32,6 +32,16 @@ sha2 = { version = "=0.10.9", default-features = false }
 sha3 = { version = "=0.10.9", default-features = false }
 # Secret keys, randomness and decrypted messages are wiped on drop.
 zeroize = { version = "=1.9.2", default-features = false, features = ["derive", "alloc"] }
+# AES-256-CTR: LaZer's expansion of a seed (the proofs' challenges and the
+# commitment keys); the versions xrpl-uov already locks.
+aes = { version = "=0.8.4", default-features = false }
+ctr = { version = "=0.9.2", default-features = false }
+
+[features]
+# `std`: the verifier keeps each relation's tables in a process-wide
+# `OnceLock` (built on first use). Without it the crate stays no_std and a
+# `verify::Verifier` builds its tables up front.
+std = []
 
 [dev-dependencies]
 serde_json = { workspace = true }
