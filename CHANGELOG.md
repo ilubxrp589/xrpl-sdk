@@ -83,6 +83,33 @@ may break the API, and says so under "Changed (breaking)").
     of their metadata are the crate's arithmetic, and its 3 register
     contexts match. Its 5 proofs verify under the crate's contexts,
     which confirms the send and convert-back contexts too.
+  - With the core's `lattice` feature, the lattice crate's `std` is on
+    too: each relation's verifier and prover tables are built once per
+    process and shared, and `lattice::prove::coins` is available. No new
+    crate (rand_core 0.10.1 was already in the lock).
+  - `pq_referee`'s `lattice-*` drill commands (the example, `--features
+    pq,lattice`): `lattice-keygen`, `lattice-issuer-key`,
+    `lattice-convert` (with or without the holder's key), `lattice-merge`,
+    `lattice-refresh`, `lattice-send`, `lattice-convert-back` and
+    `lattice-clawback`. Each reads the ledger entries it is given (the
+    holder's, the destination's or the issuer's `MPToken`, the
+    `MPTokenIssuance`), builds the statement and the context as xrpld's
+    transactor does (the transaction's `Sequence`, or its
+    `TicketSequence`; the MPToken's `ConfidentialBalanceVersion`, 0 when
+    absent), proves with `lattice::prove`, fills the lattice fields and
+    the fee `FeeRules` asks, checks the transaction with
+    `LatticeTx::validate`, signs it with the account's key and prints the
+    blob, with the proof's relation, context, size, rounds and time.
+    The lattice secret key is a 32-byte seed read from standard input or
+    from a file only its owner may read (0600, checked); nothing secret
+    is printed, nor a Send's amount. A statement the prover cannot prove
+    is an error ("the prover refused: …"). For drills, `--context` proves
+    under another context and `lattice-send --unproved` gives the parts of
+    an amount alone. Tested end to end: each command's blob decodes to a
+    lattice transaction xrpld's preflight takes, at the rules' fee, and
+    its proof verifies under the context and statement xrpld builds;
+    refusals, the 0600 rule and the absence of secrets in every answer
+    are tested too. Signing lattice JSON needed no change.
 
 - **Post-quantum keys (experimental): the `pq` feature.** Off by default;
   without it nothing changes. It follows XRPLF's `xrplf/quantum` branch of

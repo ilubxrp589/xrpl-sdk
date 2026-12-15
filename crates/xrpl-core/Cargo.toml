@@ -69,8 +69,11 @@ shrincs-leaf-file = ["shrincs", "std", "dep:fs4"]
 # the fees under the amendment (`transaction::cost::FeeRules`), `MPToken`'s
 # `ConfidentialAdds`, and the lattice arithmetic, keys and encryption
 # (halcyon-xrpl-lattice, re-exported as `lattice`). Experimental and off by
-# default; pure Rust.
-lattice = ["std", "dep:xrpl-lattice"]
+# default; pure Rust. With this crate's `std`, the lattice crate's `std` too:
+# each relation's verifier and prover tables are built once per process and
+# shared, and `lattice::prove::coins` draws from any `CryptoRng` (rand_core
+# 0.10.1, already in the lock).
+lattice = ["std", "dep:xrpl-lattice", "xrpl-lattice/std"]
 
 [dependencies]
 serde = { workspace = true }

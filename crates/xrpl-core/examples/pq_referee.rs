@@ -273,6 +273,66 @@
 //!                                            public_key, address, next,
 //!                                            remaining_if_account_key, held_by_a_signer
 //! ```
+//!
+//! For XRPLF's `ConfidentialTransferLattice` (the `lattice` feature; `xrpld`
+//! `5f17c29`, AlphaNet), confidential MPT transactions with lattice proofs
+//! made by the SDK's own prover (`lattice::prove`). Each command reads the
+//! ledger entries it is given (`ledger_entry`'s `node`, or the whole
+//! answer), builds the statement and the context exactly as `xrpld`'s
+//! transactor does (the context takes the transaction's `Sequence`, or its
+//! `TicketSequence` when `Sequence` is 0, and the MPToken's
+//! `ConfidentialBalanceVersion`, 0 when absent), proves, fills the lattice
+//! fields and, when the transaction has no `Fee`, the fee the amendment asks
+//! (`cost::FeeRules`, at `--base-fee` drops, 10 by default), checks the
+//! result as `xrpld`'s preflight does (`LatticeTx::validate`), signs it with
+//! the account's key (`<seed> <key type>`, as `sign-as`) and prints it as
+//! `sign-as` does, with `lattice`: `relation`, `context`,
+//! `context_is_the_transactions`, `proof_len`, `tables_ms` (building the
+//! relation's tables, once per process), `prove_ms` (the proof alone, its
+//! own verification included), `rounds` (`tbox`, `quad`) and `fee_drops`.
+//! They run under AlphaNet's numbering, or the one the options choose.
+//!
+//! ```text
+//! ... -- lattice-keygen [--new-secret-file <path>]
+//!                                            the public key of the lattice secret (or of a
+//!                                            new one, written to a new 0600 file)
+//! ... -- lattice-issuer-key <seed> <key type> '<tx json>'
+//!                                            MPTokenIssuanceSet: IssuerEncryptionKey and its
+//!                                            register proof
+//! ... -- lattice-convert <seed> <key type> '<tx json>' [--with-key]
+//!                                            ConfidentialMPTConvert; with --with-key the
+//!                                            holder's key and its register proof
+//! ... -- lattice-merge <seed> <key type> '<tx json>'   a plain ConfidentialMPTMergeInbox
+//! ... -- lattice-refresh <seed> <key type> '<tx json>' '<MPToken>' '<MPTokenIssuance>'
+//!                                            a refresh: spending + inbox encrypted again to
+//!                                            the holder and the issuer, with its proof
+//! ... -- lattice-send <seed> <key type> '<tx json>' <amount> '<sender's MPToken>'
+//!                     '<destination's MPToken>' '<MPTokenIssuance>'
+//!                                            ConfidentialMPTSend: the amount encrypted to the
+//!                                            sender (as -amount), the destination and the
+//!                                            issuer, with its proof
+//! ... -- lattice-convert-back <seed> <key type> '<tx json>' '<MPToken>'
+//!                                            ConfidentialMPTConvertBack of its MPTAmount
+//! ... -- lattice-clawback <seed> <key type> '<tx json>' '<holder's MPToken>'
+//!                                            ConfidentialMPTClawback: MPTAmount is the value of
+//!                                            the message the holder's mirror decrypts to (left
+//!                                            out, it is filled in); ZKProof is the proof and
+//!                                            the message's 64 bytes
+//! ```
+//!
+//! The lattice secret key (the prover's: the issuer's for `lattice-issuer-key`
+//! and `lattice-clawback`, the holder's otherwise) is a 32-byte seed,
+//! `SecretKey::from_seed`: 64 hex digits on standard input, or in a file
+//! given by `--lattice-secret-file <path>` that only its owner may read
+//! (0600, checked). Nothing secret is printed, nor a Send's amount; the
+//! coins of each proof and encryption come from the operating system. A
+//! statement the prover cannot prove (an amount above the balance, a
+//! ciphertext the key does not decrypt) is an error that begins "the prover
+//! refused". For a drill's forgeries: `--context <64 hex>` proves under that
+//! context instead of the transaction's (the answer says
+//! `context_is_the_transactions: false`), and `lattice-send --unproved`
+//! prints only the three parts of the amount, with no proof, no signature
+//! and no secret needed (the parts of an amount the prover would refuse).
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -2966,6 +3026,691 @@ mod shrincs_vl {
     }
 }
 
+/// The `lattice-*` drill commands (the `lattice` feature): confidential MPT
+/// transactions under XRPLF's `ConfidentialTransferLattice` amendment, with
+/// proofs made by the SDK's own prover (`xrpl_lattice::prove`). Each reads
+/// the ledger state it is given, builds the statement and the context as
+/// `xrpld`'s transactor does, proves, fills the lattice fields and the fee
+/// the amendment asks ([`cost::FeeRules`]), checks the result as `xrpld`'s
+/// preflight does ([`LatticeTx::validate`]), signs it with the account's
+/// key and prints the blob.
+///
+/// **Secrets.** A lattice secret key is a 32-byte seed
+/// (`SecretKey::from_seed`), 64 hex digits read from standard input, or
+/// from a file given by `--lattice-secret-file`, which must be readable by
+/// its owner only (0600). Nothing secret is printed, nor the amount of a
+/// Send; the coins of every proof and encryption come from the operating
+/// system and are wiped.
+#[cfg(feature = "lattice")]
+mod lattice_mode {
+    use super::{arg, typed_keys, Result};
+    use serde_json::{json, Map, Value};
+    use std::io::Read;
+    use std::time::Instant;
+    use xrpl_core::address::decode_account_id;
+    use xrpl_core::codec::encode_transaction_json;
+    use xrpl_core::crypto::sign_transaction;
+    use xrpl_core::hashes::transaction_id;
+    use xrpl_core::lattice::keys::{encrypt, SecretKey};
+    use xrpl_core::lattice::params::{DEGREE, KEY_RANK, RANDOMNESS_RANK};
+    use xrpl_core::lattice::prove::{self, Rounds};
+    use xrpl_core::lattice::wire::{
+        self, amount_message, encode_poly, Ciphertext, Encryption, PublicKey,
+    };
+    use xrpl_core::lattice::{context, verify};
+    use xrpl_core::transaction::cost::{transaction_cost_with_rules, FeeRules};
+    use xrpl_core::transaction::models::lattice::LatticeTx;
+    use zeroize::Zeroizing;
+
+    /// The options of a `lattice-*` command line, and its positional arguments.
+    struct Options {
+        positional: Vec<String>,
+        secret_file: Option<String>,
+        new_secret_file: Option<String>,
+        context: Option<[u8; 32]>,
+        base_fee: u64,
+        with_key: bool,
+        unproved: bool,
+    }
+
+    fn options(args: &[String]) -> Result<Options> {
+        let mut o = Options {
+            positional: Vec::new(),
+            secret_file: None,
+            new_secret_file: None,
+            context: None,
+            base_fee: 10,
+            with_key: false,
+            unproved: false,
+        };
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--lattice-secret-file" => {
+                    o.secret_file = Some(
+                        it.next()
+                            .ok_or("--lattice-secret-file needs a path")?
+                            .clone(),
+                    )
+                }
+                "--new-secret-file" => {
+                    o.new_secret_file =
+                        Some(it.next().ok_or("--new-secret-file needs a path")?.clone())
+                }
+                "--context" => {
+                    let h = it.next().ok_or("--context needs 64 hex digits")?;
+                    o.context = Some(
+                        hex::decode(h)
+                            .ok()
+                            .and_then(|b| b.try_into().ok())
+                            .ok_or("--context is 32 bytes, 64 hex digits")?,
+                    );
+                }
+                "--base-fee" => {
+                    o.base_fee = it.next().ok_or("--base-fee needs drops")?.parse()?;
+                }
+                "--with-key" => o.with_key = true,
+                "--unproved" => o.unproved = true,
+                _ => o.positional.push(a.clone()),
+            }
+        }
+        Ok(o)
+    }
+
+    /// 64 hex digits (whitespace around them ignored) as a 32-byte seed. The
+    /// text is never quoted in an error.
+    fn seed_of(text: &str) -> Result<Zeroizing<[u8; 32]>> {
+        let t = text.trim();
+        let mut seed = Zeroizing::new([0u8; 32]);
+        if t.len() != 64 || hex::decode_to_slice(t, &mut seed[..]).is_err() {
+            return Err("a lattice secret is 64 hex digits (32 bytes)".into());
+        }
+        Ok(seed)
+    }
+
+    /// Refuse a secret file that anyone but its owner may read or write.
+    #[cfg(unix)]
+    fn private(path: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{path}: a lattice secret file must be 0600 (it is {:o})",
+                mode & 0o777
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn private(_path: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// The lattice secret key: from `--lattice-secret-file`, else from
+    /// standard input.
+    fn secret(o: &Options) -> Result<SecretKey> {
+        // Room for the 64 digits and a line end, so that reading never moves them.
+        let mut text = Zeroizing::new(String::with_capacity(256));
+        match &o.secret_file {
+            Some(path) => {
+                private(path)?;
+                std::fs::File::open(path)?.read_to_string(&mut text)?;
+            }
+            None => {
+                std::io::stdin().read_to_string(&mut text)?;
+            }
+        }
+        let seed = seed_of(&text)?;
+        Ok(SecretKey::from_seed(&seed))
+    }
+
+    /// 32 bytes from the operating system, for one proof or encryption.
+    fn coins() -> Zeroizing<[u8; 32]> {
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
+        Zeroizing::new(prove::coins(&mut rng))
+    }
+
+    /// The ledger entry an argument holds: the node itself, or an answer
+    /// that has it under `node` (`ledger_entry`) or `result.node`.
+    fn entry(text: &str, what: &str) -> Result<Value> {
+        let v: Value = serde_json::from_str(text)?;
+        let node = v
+            .get("result")
+            .and_then(|r| r.get("node"))
+            .or_else(|| v.get("node"))
+            .cloned()
+            .unwrap_or(v);
+        if !node.is_object() {
+            return Err(format!("{what}: not a ledger entry").into());
+        }
+        Ok(node)
+    }
+
+    fn hex_field(v: &Value, name: &str, what: &str) -> Result<Vec<u8>> {
+        let h = v
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{what} has no {name}"))?;
+        Ok(hex::decode(h).map_err(|_| format!("{what}: {name} is not hex"))?)
+    }
+
+    fn key_of(v: &Value, name: &str, what: &str) -> Result<PublicKey> {
+        Ok(wire::decode_public_key(&hex_field(v, name, what)?)
+            .ok_or_else(|| format!("{what}: {name} is not a lattice key"))?)
+    }
+
+    fn ciphertext_of(v: &Value, name: &str, what: &str) -> Result<Ciphertext> {
+        Ok(wire::decode_ciphertext(&hex_field(v, name, what)?)
+            .ok_or_else(|| format!("{what}: {name} is not a lattice ciphertext"))?)
+    }
+
+    fn u32_of(v: &Value, name: &str) -> Option<u32> {
+        v.get(name).and_then(|x| {
+            x.as_u64()
+                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+                .and_then(|n| u32::try_from(n).ok())
+        })
+    }
+
+    /// `ConfidentialBalanceVersion`, 0 when absent (as xrpld reads it).
+    fn version(mptoken: &Value) -> u32 {
+        u32_of(mptoken, "ConfidentialBalanceVersion").unwrap_or(0)
+    }
+
+    fn account(tx: &Value, name: &str) -> Result<[u8; 20]> {
+        let a = tx
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("the transaction has no {name}"))?;
+        Ok(decode_account_id(a)?)
+    }
+
+    fn issuance(tx: &Value) -> Result<[u8; 24]> {
+        let h = tx
+            .get("MPTokenIssuanceID")
+            .and_then(Value::as_str)
+            .ok_or("the transaction has no MPTokenIssuanceID")?;
+        Ok(hex::decode(h)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("MPTokenIssuanceID is 24 bytes")?)
+    }
+
+    /// The sequence the context takes (`getSeqProxy`): `Sequence` if not 0,
+    /// else `TicketSequence`.
+    fn sequence(tx: &Value) -> Result<u32> {
+        match (u32_of(tx, "Sequence"), u32_of(tx, "TicketSequence")) {
+            (Some(s), _) if s != 0 => Ok(s),
+            (_, Some(t)) => Ok(t),
+            _ => Err(
+                "the context takes the transaction's Sequence or TicketSequence: give one".into(),
+            ),
+        }
+    }
+
+    /// The entry belongs to `owner` and to the transaction's issuance.
+    fn same(entry: &Value, owner: &[u8; 20], iss: &[u8; 24], what: &str) -> Result<()> {
+        let account = entry
+            .get("Account")
+            .and_then(Value::as_str)
+            .map(decode_account_id)
+            .transpose()?;
+        let id = entry
+            .get("MPTokenIssuanceID")
+            .and_then(Value::as_str)
+            .map(|h| h.eq_ignore_ascii_case(&hex::encode(iss)));
+        if account.as_ref() != Some(owner) || id != Some(true) {
+            return Err(format!("{what} is not the MPToken of that account and issuance").into());
+        }
+        Ok(())
+    }
+
+    /// Build each relation's tables before timing the proof: a check that
+    /// cannot pass, made only so that the shared tables exist.
+    fn tables(relation: &str) -> f64 {
+        let t = Instant::now();
+        let key = PublicKey {
+            b: [[0; DEGREE]; RANDOMNESS_RANK],
+        };
+        let ct = wire::zero_transfer();
+        let ctx = [0u8; 32];
+        let _ = match relation {
+            "send" => verify::send(
+                &[],
+                &ctx,
+                &key,
+                &key,
+                &key,
+                &ct,
+                &Encryption {
+                    c: [[0; DEGREE]; KEY_RANK],
+                    parts: vec![[0; DEGREE]; 3],
+                },
+            ),
+            "refresh" => verify::refresh(
+                &[],
+                &ctx,
+                &key,
+                &key,
+                &ct,
+                &Encryption {
+                    c: [[0; DEGREE]; KEY_RANK],
+                    parts: vec![[0; DEGREE]; 2],
+                },
+            ),
+            "convertback" => verify::convert_back(&[], &ctx, &key, &ct, 0),
+            "clawback" => verify::clawback(&[], &ctx, &key, &ct, &[0; DEGREE]),
+            _ => verify::register(&[], &ctx, &key),
+        };
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// What a proof says of itself: its relation, context, size and time.
+    struct Made {
+        relation: &'static str,
+        context: [u8; 32],
+        ours: bool,
+        proof_len: usize,
+        tables_ms: f64,
+        prove_ms: f64,
+        rounds: Rounds,
+    }
+
+    /// Time `f` (the proof), after building `relation`'s tables. A
+    /// statement the prover cannot prove is an error that says so.
+    fn timed<T>(
+        relation: &'static str,
+        f: impl FnOnce() -> std::result::Result<T, prove::Error>,
+    ) -> Result<(T, f64, f64)> {
+        let tables_ms = tables(relation);
+        let t = Instant::now();
+        let out = f().map_err(|e| format!("the prover refused: {e}"))?;
+        Ok((out, tables_ms, t.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// The context to prove under: the transaction's, or `--context`.
+    fn chosen(o: &Options, own: [u8; 32]) -> ([u8; 32], bool) {
+        match o.context {
+            Some(c) => (c, c == own),
+            None => (own, true),
+        }
+    }
+
+    /// Fill the fee, check as preflight does, sign and answer.
+    fn finish(
+        o: &Options,
+        seed: &str,
+        key_type: &str,
+        mut tx: Value,
+        made: Option<Made>,
+        extra: Map<String, Value>,
+    ) -> Result<Value> {
+        let mut rules = FeeRules::default();
+        rules.confidential_transfer_lattice = true;
+        let fee = transaction_cost_with_rules(&tx, 0, rules)?.drops(o.base_fee, 0);
+        if tx.get("Fee").is_none() {
+            set(&mut tx, "Fee", json!(fee.to_string()));
+        }
+        LatticeTx::from_value(tx.clone())?.validate()?;
+        let keys = typed_keys(seed, key_type)?;
+        let signed = sign_transaction(&tx, &keys)?;
+        let blob = encode_transaction_json(&signed)?;
+        let mut lattice = Map::new();
+        lattice.insert("fee_drops".into(), json!(fee.to_string()));
+        if let Some(m) = made {
+            lattice.insert("relation".into(), json!(m.relation));
+            lattice.insert("context".into(), json!(hex::encode_upper(m.context)));
+            lattice.insert("context_is_the_transactions".into(), json!(m.ours));
+            lattice.insert("proof_len".into(), json!(m.proof_len));
+            lattice.insert("tables_ms".into(), json!(m.tables_ms));
+            lattice.insert("prove_ms".into(), json!(m.prove_ms));
+            lattice.insert(
+                "rounds".into(),
+                json!({"tbox": m.rounds.tbox, "quad": m.rounds.quad}),
+            );
+        } else {
+            lattice.insert("relation".into(), Value::Null);
+        }
+        lattice.extend(extra);
+        Ok(json!({
+            "tx_json": signed,
+            "tx_blob": hex::encode_upper(&blob),
+            "hash": transaction_id(&blob).to_string(),
+            "lattice": lattice,
+        }))
+    }
+
+    /// Put `value` in the transaction's field `name`.
+    fn set(tx: &mut Value, name: &str, value: Value) {
+        if let Some(obj) = tx.as_object_mut() {
+            obj.insert(name.into(), value);
+        }
+    }
+
+    fn tx_of(p: &[String], i: usize) -> Result<Value> {
+        let tx: Value = serde_json::from_str(&arg(p, i, "tx json")?)?;
+        if !tx.is_object() {
+            return Err("the transaction is a JSON object".into());
+        }
+        Ok(tx)
+    }
+
+    pub(super) fn run(cmd: &str, args: &[String]) -> Result<Value> {
+        let o = options(args.get(1..).unwrap_or_default())?;
+        let p = &o.positional;
+        // p[0] is the command itself.
+        match cmd {
+            "lattice-keygen" => {
+                let key = match &o.new_secret_file {
+                    Some(path) => {
+                        let seed = coins();
+                        let mut text = Zeroizing::new(hex::encode(&seed[..]));
+                        text.push('\n');
+                        write_private(path, text.as_bytes())?;
+                        SecretKey::from_seed(&seed)
+                    }
+                    None => secret(&o)?,
+                };
+                let pk = key.public_key().encode();
+                Ok(json!({
+                    "public_key": hex::encode_upper(&pk),
+                    "public_key_len": pk.len(),
+                    "public_key_sha256": super::sha256_hex(&pk),
+                }))
+            }
+            "lattice-issuer-key" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                let key = secret(&o)?;
+                let own = context::issuance_set(
+                    &account(&tx, "Account")?,
+                    &issuance(&tx)?,
+                    sequence(&tx)?,
+                );
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) =
+                    timed("register", || prove::register(&key, &ctx, &c))?;
+                set(
+                    &mut tx,
+                    "IssuerEncryptionKey",
+                    json!(hex::encode_upper(key.public_key().encode())),
+                );
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proved.proof)));
+                let made = Made {
+                    relation: "register",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                finish(&o, &seed, &kt, tx, Some(made), Map::new())
+            }
+            "lattice-convert" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                if !o.with_key {
+                    return finish(&o, &seed, &kt, tx, None, Map::new());
+                }
+                let key = secret(&o)?;
+                let own =
+                    context::convert(&account(&tx, "Account")?, &issuance(&tx)?, sequence(&tx)?);
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) =
+                    timed("register", || prove::register(&key, &ctx, &c))?;
+                set(
+                    &mut tx,
+                    "HolderEncryptionKey",
+                    json!(hex::encode_upper(key.public_key().encode())),
+                );
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proved.proof)));
+                let made = Made {
+                    relation: "register",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                finish(&o, &seed, &kt, tx, Some(made), Map::new())
+            }
+            "lattice-merge" => {
+                let (seed, kt, tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                finish(&o, &seed, &kt, tx, None, Map::new())
+            }
+            "lattice-refresh" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                let mine = entry(&arg(p, 4, "the holder's MPToken")?, "the holder's MPToken")?;
+                let iss_entry = entry(&arg(p, 5, "the MPTokenIssuance")?, "the MPTokenIssuance")?;
+                let (holder, iss) = (account(&tx, "Account")?, issuance(&tx)?);
+                same(&mine, &holder, &iss, "the holder's MPToken")?;
+                let issuer = key_of(&iss_entry, "IssuerEncryptionKey", "the MPTokenIssuance")?;
+                // The balance a refresh proves: spending + inbox.
+                let balance = wire::add(
+                    &ciphertext_of(&mine, "ConfidentialBalanceSpending", "the holder's MPToken")?,
+                    &ciphertext_of(&mine, "ConfidentialBalanceInbox", "the holder's MPToken")?,
+                );
+                let key = secret(&o)?;
+                let own = context::merge_inbox(&holder, &iss, sequence(&tx)?, version(&mine));
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) = timed("refresh", || {
+                    prove::refresh(&key, &balance, &issuer, &ctx, &c)
+                })?;
+                let enc = &proved.encryption;
+                let holder_part = wire::part_of(enc, 0).ok_or("a refresh has two parts")?;
+                let issuer_part = enc.parts.get(1).ok_or("a refresh has two parts")?;
+                set(
+                    &mut tx,
+                    "HolderEncryptedAmount",
+                    json!(hex::encode_upper(holder_part.encode())),
+                );
+                set(
+                    &mut tx,
+                    "IssuerEncryptedAmount",
+                    json!(hex::encode_upper(encode_poly(issuer_part))),
+                );
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proved.proof)));
+                let made = Made {
+                    relation: "refresh",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                finish(&o, &seed, &kt, tx, Some(made), Map::new())
+            }
+            "lattice-send" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                let amount: u32 = arg(p, 4, "amount")?
+                    .parse()
+                    .map_err(|_| "a Send's amount is 0 to 2^32 - 1")?;
+                let mine = entry(&arg(p, 5, "the sender's MPToken")?, "the sender's MPToken")?;
+                let theirs = entry(
+                    &arg(p, 6, "the destination's MPToken")?,
+                    "the destination's MPToken",
+                )?;
+                let iss_entry = entry(&arg(p, 7, "the MPTokenIssuance")?, "the MPTokenIssuance")?;
+                let (sender, iss) = (account(&tx, "Account")?, issuance(&tx)?);
+                let destination = account(&tx, "Destination")?;
+                same(&mine, &sender, &iss, "the sender's MPToken")?;
+                same(&theirs, &destination, &iss, "the destination's MPToken")?;
+                let sender_key = key_of(&mine, "HolderEncryptionKey", "the sender's MPToken")?;
+                let destination_key =
+                    key_of(&theirs, "HolderEncryptionKey", "the destination's MPToken")?;
+                let issuer = key_of(&iss_entry, "IssuerEncryptionKey", "the MPTokenIssuance")?;
+                if o.unproved {
+                    // The encryption alone, for a drill's forgery: the parts of an amount the
+                    // prover would refuse. The sender's part encrypts −amount, as a Send's does.
+                    let m = Zeroizing::new(amount_message(amount));
+                    let c = coins();
+                    let enc = encrypt(&[&sender_key, &destination_key, &issuer], &m, &c)
+                        .ok_or("the encryption failed")?;
+                    let mut own = wire::part_of(&enc, 0).ok_or("a Send has three parts")?;
+                    let t = wire::trivial(&m);
+                    own = wire::subtract(&wire::subtract(&own, &t), &t);
+                    let (d, i) = (
+                        enc.parts.get(1).ok_or("a Send has three parts")?,
+                        enc.parts.get(2).ok_or("a Send has three parts")?,
+                    );
+                    return Ok(json!({
+                        "SenderEncryptedAmount": hex::encode_upper(own.encode()),
+                        "DestinationEncryptedAmount": hex::encode_upper(encode_poly(d)),
+                        "IssuerEncryptedAmount": hex::encode_upper(encode_poly(i)),
+                        "unproved": true,
+                    }));
+                }
+                let spending =
+                    ciphertext_of(&mine, "ConfidentialBalanceSpending", "the sender's MPToken")?;
+                let key = secret(&o)?;
+                if key.public_key() != sender_key {
+                    return Err("the lattice secret is not the sender's key".into());
+                }
+                let own =
+                    context::send(&sender, &iss, sequence(&tx)?, &destination, version(&mine));
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) = timed("send", || {
+                    prove::send(&key, &spending, &destination_key, &issuer, amount, &ctx, &c)
+                })?;
+                let sender_part = proved.sender().ok_or("a Send has three parts")?;
+                let enc = &proved.encryption;
+                let (d, i) = (
+                    enc.parts.get(1).ok_or("a Send has three parts")?,
+                    enc.parts.get(2).ok_or("a Send has three parts")?,
+                );
+                set(
+                    &mut tx,
+                    "SenderEncryptedAmount",
+                    json!(hex::encode_upper(sender_part.encode())),
+                );
+                set(
+                    &mut tx,
+                    "DestinationEncryptedAmount",
+                    json!(hex::encode_upper(encode_poly(d))),
+                );
+                set(
+                    &mut tx,
+                    "IssuerEncryptedAmount",
+                    json!(hex::encode_upper(encode_poly(i))),
+                );
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proved.proof)));
+                let made = Made {
+                    relation: "send",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                finish(&o, &seed, &kt, tx, Some(made), Map::new())
+            }
+            "lattice-convert-back" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                let mine = entry(&arg(p, 4, "the holder's MPToken")?, "the holder's MPToken")?;
+                let (holder, iss) = (account(&tx, "Account")?, issuance(&tx)?);
+                same(&mine, &holder, &iss, "the holder's MPToken")?;
+                let amount = u32_of(&tx, "MPTAmount").ok_or("MPTAmount is 1 to 2^32 - 1")?;
+                let spending =
+                    ciphertext_of(&mine, "ConfidentialBalanceSpending", "the holder's MPToken")?;
+                let key = secret(&o)?;
+                let own = context::convert_back(&holder, &iss, sequence(&tx)?, version(&mine));
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) = timed("convertback", || {
+                    prove::convert_back(&key, &spending, amount, &ctx, &c)
+                })?;
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proved.proof)));
+                let made = Made {
+                    relation: "convertback",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                finish(&o, &seed, &kt, tx, Some(made), Map::new())
+            }
+            "lattice-clawback" => {
+                let (seed, kt, mut tx) = (arg(p, 1, "seed")?, arg(p, 2, "key type")?, tx_of(p, 3)?);
+                let theirs = entry(&arg(p, 4, "the holder's MPToken")?, "the holder's MPToken")?;
+                let (issuer, iss) = (account(&tx, "Account")?, issuance(&tx)?);
+                let holder = account(&tx, "Holder")?;
+                same(&theirs, &holder, &iss, "the holder's MPToken")?;
+                let mirror =
+                    ciphertext_of(&theirs, "IssuerEncryptedBalance", "the holder's MPToken")?;
+                let key = secret(&o)?;
+                let own = context::clawback(&issuer, &iss, sequence(&tx)?, &holder);
+                let (ctx, ours) = chosen(&o, own);
+                let c = coins();
+                let (proved, tables_ms, prove_ms) =
+                    timed("clawback", || prove::clawback(&key, &mirror, &ctx, &c))?;
+                // The amount is the mirror's message's value, public in the transaction.
+                let value = wire::message_value(&proved.message)
+                    .ok_or("the mirror's message has no value")?;
+                if tx.get("MPTAmount").is_none() {
+                    set(&mut tx, "MPTAmount", json!(value.to_string()));
+                } else if u32_of(&tx, "MPTAmount").map(i64::from) != Some(value) {
+                    return Err(format!(
+                        "MPTAmount is not the mirror's value ({value}): leave it out"
+                    )
+                    .into());
+                }
+                set(
+                    &mut tx,
+                    "ZKProof",
+                    json!(hex::encode_upper(proved.zk_proof())),
+                );
+                let made = Made {
+                    relation: "clawback",
+                    context: ctx,
+                    ours,
+                    proof_len: proved.proof.len(),
+                    tables_ms,
+                    prove_ms,
+                    rounds: proved.rounds,
+                };
+                let mut extra = Map::new();
+                extra.insert("message_value".into(), json!(value));
+                finish(&o, &seed, &kt, tx, Some(made), extra)
+            }
+            other => Err(format!(
+                "{other}: the lattice commands are lattice-keygen | lattice-issuer-key | \
+                 lattice-convert | lattice-merge | lattice-refresh | lattice-send | \
+                 lattice-convert-back | lattice-clawback"
+            )
+            .into()),
+        }
+    }
+
+    /// Write a new file readable by its owner only (0600 on Unix); an
+    /// existing file is never overwritten.
+    fn write_private(path: &str, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut f = open
+            .open(path)
+            .map_err(|e| format!("{path}: {e} (a new secret file is never written over one)"))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
 /// Where a command's transaction JSON is, for the commands that encode one.
 fn tx_json_arg(cmd: &str) -> Option<usize> {
     match cmd {
@@ -3019,6 +3764,17 @@ fn run_command(args: &[String]) -> Result<Value> {
              or shrincs"
         )
         .into());
+    }
+    if cmd.starts_with("lattice-") {
+        // ConfidentialTransferLattice is AlphaNet's: the numbering the options chose, else
+        // AlphaNet's own.
+        #[cfg(feature = "lattice")]
+        return match &chosen {
+            Some(defs) => defs.scope(|| lattice_mode::run(&cmd, args)),
+            None => Definitions::alphanet().scope(|| lattice_mode::run(&cmd, args)),
+        };
+        #[cfg(not(feature = "lattice"))]
+        return Err(format!("{cmd}: the lattice commands need --features lattice").into());
     }
     // AlphaNet's numbering chosen by the options: every other command runs under it.
     if let Some(defs) = &chosen {
@@ -4417,7 +5173,13 @@ mod tests {
                 "lattice-convert",
                 &hseed,
                 "secp256k1",
-                &tx("ConfidentialMPTConvert", &holder, &iss, 3, &json!({"MPTAmount": "100"})),
+                &tx(
+                    "ConfidentialMPTConvert",
+                    &holder,
+                    &iss,
+                    3,
+                    &json!({"MPTAmount": "100"}),
+                ),
                 "--with-key",
                 "--lattice-secret-file",
                 &sa.file(),
@@ -4434,7 +5196,13 @@ mod tests {
                 "lattice-convert",
                 &hseed,
                 "secp256k1",
-                &tx("ConfidentialMPTConvert", &holder, &iss, 3, &json!({"MPTAmount": "100"})),
+                &tx(
+                    "ConfidentialMPTConvert",
+                    &holder,
+                    &iss,
+                    3,
+                    &json!({"MPTAmount": "100"}),
+                ),
                 "--with-key",
                 "--context",
                 &hex::encode_upper(other),
@@ -4450,7 +5218,11 @@ mod tests {
                 ("ConfidentialMPTConvert", json!({"MPTAmount": "0"})),
                 ("ConfidentialMPTMergeInbox", json!({})),
             ] {
-                let cmd = if kind.ends_with("Convert") { "lattice-convert" } else { "lattice-merge" };
+                let cmd = if kind.ends_with("Convert") {
+                    "lattice-convert"
+                } else {
+                    "lattice-merge"
+                };
                 let p = ok(&[cmd, &hseed, "secp256k1", &tx(kind, &holder, &iss, 9, &more)]);
                 let v = decoded(&p);
                 assert_eq!(v["Fee"], json!("100"));
@@ -4482,20 +5254,31 @@ mod tests {
                 wire::part_of(&enc, 0).unwrap()
             };
             let mirror = balance(&si.pk(), &[150], 2);
-            let a_entry = mptoken(&alice, &iss, &json!({
+            let a_entry = mptoken(
+                &alice,
+                &iss,
+                &json!({
                 "HolderEncryptionKey": sa.pk_hex(), "ConfidentialBalanceSpending": h(&spending),
                 "ConfidentialBalanceInbox": h(&inbox), "IssuerEncryptedBalance": h(&mirror),
-                "ConfidentialBalanceVersion": 3, "ConfidentialAdds": 3}));
+                "ConfidentialBalanceVersion": 3, "ConfidentialAdds": 3}),
+            );
             let b_entry = mptoken(&bob, &iss, &json!({"HolderEncryptionKey": sb.pk_hex()}));
             let issuance_entry = json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": issuer,
-                "IssuerEncryptionKey": si.pk_hex()}).to_string();
+                "IssuerEncryptionKey": si.pk_hex()})
+            .to_string();
             let (ia, ib) = (iss_bytes(&iss), id(&bob));
             // Send 30 to Bob: three parts, 35 base fees; the destination's part is 30 to Bob.
             let s = ok(&[
                 "lattice-send",
                 &aseed,
                 "secp256k1",
-                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                &tx(
+                    "ConfidentialMPTSend",
+                    &alice,
+                    &iss,
+                    21,
+                    &json!({"Destination": bob}),
+                ),
                 "30",
                 &a_entry,
                 &b_entry,
@@ -4527,7 +5310,13 @@ mod tests {
                 "lattice-send",
                 &aseed,
                 "secp256k1",
-                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                &tx(
+                    "ConfidentialMPTSend",
+                    &alice,
+                    &iss,
+                    21,
+                    &json!({"Destination": bob}),
+                ),
                 "151",
                 &a_entry,
                 &b_entry,
@@ -4541,7 +5330,13 @@ mod tests {
                 "lattice-send",
                 &aseed,
                 "secp256k1",
-                &tx("ConfidentialMPTSend", &alice, &iss, 21, &json!({"Destination": bob})),
+                &tx(
+                    "ConfidentialMPTSend",
+                    &alice,
+                    &iss,
+                    21,
+                    &json!({"Destination": bob}),
+                ),
                 "10000",
                 &a_entry,
                 &b_entry,
@@ -4551,7 +5346,10 @@ mod tests {
             assert!(u.get("tx_blob").is_none() && u.get("ZKProof").is_none());
             let dest = wire::decode_poly(&field(&u, "DestinationEncryptedAmount")).unwrap();
             let sender = wire::decode_ciphertext(&field(&u, "SenderEncryptedAmount")).unwrap();
-            let to_bob = sb.key.decrypt(&Ciphertext { u: sender.u, v: dest });
+            let to_bob = sb.key.decrypt(&Ciphertext {
+                u: sender.u,
+                v: dest,
+            });
             assert_eq!(to_bob.transfer_value(), 10_000);
             // A refresh of spending + inbox (157), to Alice and the issuer, 35 base fees.
             let r = ok(&[
@@ -4580,13 +5378,24 @@ mod tests {
                 &total,
                 &enc
             ));
-            assert_eq!(sa.key.decrypt(&wire::part_of(&enc, 0).unwrap()).balance_value(), 157);
+            assert_eq!(
+                sa.key
+                    .decrypt(&wire::part_of(&enc, 0).unwrap())
+                    .balance_value(),
+                157
+            );
             // ConvertBack 20 of the spending (150), 35 base fees.
             let b = ok(&[
                 "lattice-convert-back",
                 &aseed,
                 "secp256k1",
-                &tx("ConfidentialMPTConvertBack", &alice, &iss, 23, &json!({"MPTAmount": "20"})),
+                &tx(
+                    "ConfidentialMPTConvertBack",
+                    &alice,
+                    &iss,
+                    23,
+                    &json!({"MPTAmount": "20"}),
+                ),
                 &a_entry,
                 "--lattice-secret-file",
                 &sa.file(),
@@ -4595,12 +5404,24 @@ mod tests {
             let v = decoded(&b);
             assert_eq!(v["Fee"], json!("350"));
             let ctx = context::convert_back(&id(&alice), &ia, 23, 3);
-            assert!(verify::convert_back(&field(&v, "ZKProof"), &ctx, &sa.pk(), &spending, 20));
+            assert!(verify::convert_back(
+                &field(&v, "ZKProof"),
+                &ctx,
+                &sa.pk(),
+                &spending,
+                20
+            ));
             assert!(call(&[
                 "lattice-convert-back",
                 &aseed,
                 "secp256k1",
-                &tx("ConfidentialMPTConvertBack", &alice, &iss, 23, &json!({"MPTAmount": "151"})),
+                &tx(
+                    "ConfidentialMPTConvertBack",
+                    &alice,
+                    &iss,
+                    23,
+                    &json!({"MPTAmount": "151"})
+                ),
                 &a_entry,
                 "--lattice-secret-file",
                 &sa.file(),
@@ -4612,7 +5433,13 @@ mod tests {
                 "lattice-clawback",
                 &iseed,
                 "secp256k1",
-                &tx("ConfidentialMPTClawback", &issuer, &iss, 8, &json!({"Holder": alice})),
+                &tx(
+                    "ConfidentialMPTClawback",
+                    &issuer,
+                    &iss,
+                    8,
+                    &json!({"Holder": alice}),
+                ),
                 &a_entry,
                 "--lattice-secret-file",
                 &si.file(),
@@ -4642,12 +5469,25 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "a new secret file is 0600");
             let written = std::fs::read_to_string(&fresh).unwrap();
             assert!(!k.to_string().to_ascii_lowercase().contains(written.trim()));
-            let again = ok(&["lattice-keygen", "--lattice-secret-file", &fresh.to_string_lossy()]);
+            let again = ok(&[
+                "lattice-keygen",
+                "--lattice-secret-file",
+                &fresh.to_string_lossy(),
+            ]);
             assert_eq!(again["public_key"], k["public_key"]);
             // An existing file is never overwritten; a file others can read is refused.
-            assert!(call(&["lattice-keygen", "--new-secret-file", &fresh.to_string_lossy()]).is_err());
+            assert!(call(&[
+                "lattice-keygen",
+                "--new-secret-file",
+                &fresh.to_string_lossy()
+            ])
+            .is_err());
             std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let open = call(&["lattice-keygen", "--lattice-secret-file", &fresh.to_string_lossy()]);
+            let open = call(&[
+                "lattice-keygen",
+                "--lattice-secret-file",
+                &fresh.to_string_lossy(),
+            ]);
             assert!(open.unwrap_err().to_string().contains("0600"));
             std::fs::remove_file(&fresh).unwrap();
         }
