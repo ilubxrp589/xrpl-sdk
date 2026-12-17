@@ -3937,6 +3937,17 @@ fn run_command(args: &[String]) -> Result<Value> {
         #[cfg(not(feature = "passkey"))]
         return Err(format!("{cmd}: the passkey commands need --features passkey").into());
     }
+    if cmd == "bulk-sign" {
+        // The seeds and transactions come on standard input; the signed blobs go out as lines.
+        let mut input = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        return match &chosen {
+            Some(defs) => defs.scope(|| bulk_sign(args, &input, &mut out)),
+            None => Definitions::alphanet().scope(|| bulk_sign(args, &input, &mut out)),
+        };
+    }
     // AlphaNet's numbering chosen by the options: every other command runs under it.
     if let Some(defs) = &chosen {
         return defs.scope(|| run_develop(&cmd, args));
@@ -4302,6 +4313,11 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
         )
         .into()),
     }
+}
+
+/// `bulk-sign`: not written yet.
+fn bulk_sign(_args: &[String], _input: &str, _out: &mut dyn std::io::Write) -> Result<Value> {
+    Err("bulk-sign is not written yet".into())
 }
 
 /// The passkey commands (the `passkey` feature), under the numbering in scope.
@@ -6320,6 +6336,187 @@ mod tests {
             let mut t = ms["tx_json"].clone();
             t["Signers"][0]["Signer"]["PasskeySignature"] = p;
             assert!(!verifies(&encoded(&t)));
+        }
+    }
+
+    /// `bulk-sign` (GAP D, the performance runs): many transactions signed in one process, each seed's keys made
+    /// once, on several threads; the seeds come on standard input, the signed blobs go out as lines.
+    mod bulk {
+        use super::{ok, text};
+        use serde_json::{json, Value};
+        use xrpl_core::codec::definitions::Definitions;
+
+        const NET: [&str; 4] = ["--profile", "alphanet", "--network-id", "24199"];
+
+        fn on_net(args: &[&str]) -> Value {
+            let all: Vec<&str> = NET.iter().chain(args.iter()).copied().collect();
+            ok(&all)
+        }
+
+        fn payment(from: &str, to: &str, seq: u32) -> Value {
+            json!({"TransactionType": "Payment", "Account": from, "Destination": to, "Amount": "1000000",
+                   "Fee": "1000", "Sequence": seq, "Flags": 0, "NetworkID": 24199})
+        }
+
+        /// A fresh family seed and its address as `key_type`.
+        fn account(key_type: &str) -> (String, String) {
+            let seed = text(&ok(&["uov-keygen"]), "seed");
+            let address = text(&ok(&["keys-as", &seed, key_type]), "address");
+            (seed, address)
+        }
+
+        /// What `bulk-sign <options...>` writes for `lines`, under AlphaNet's numbering: the blob lines and the
+        /// summary.
+        fn bulk(options: &[&str], lines: &[Value]) -> super::Result<(Vec<Value>, Value)> {
+            let args: Vec<String> = ["pq_referee", "bulk-sign"]
+                .iter()
+                .chain(options.iter())
+                .map(|a| (*a).to_owned())
+                .collect();
+            let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            let mut out = Vec::new();
+            let summary = Definitions::alphanet()
+                .scope(|| super::super::bulk_sign(&args, &input, &mut out))?;
+            let written = String::from_utf8(out)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<Vec<Value>, _>>()?;
+            Ok((written, summary))
+        }
+
+        fn signed(options: &[&str], lines: &[Value]) -> (Vec<Value>, Value) {
+            bulk(options, lines).unwrap_or_else(|e| panic!("bulk-sign {options:?}: {e}"))
+        }
+
+        #[test]
+        fn each_line_is_signed_as_sign_as_signs_it_in_order() {
+            let (a, a_addr) = account("secp256k1");
+            let (b, b_addr) = account("secp256k1");
+            let txs = [
+                payment(&a_addr, &b_addr, 5),
+                payment(&b_addr, &a_addr, 9),
+                payment(&a_addr, &b_addr, 6),
+            ];
+            let lines: Vec<Value> = [&a, &b, &a]
+                .iter()
+                .zip(&txs)
+                .map(|(seed, tx)| json!({"seed": seed, "tx": tx}))
+                .collect();
+            let (out, summary) = signed(&["secp256k1", "--threads", "2"], &lines);
+            assert_eq!(out.len(), 3);
+            for (i, (line, (seed, tx))) in out.iter().zip([&a, &b, &a].iter().zip(&txs)).enumerate()
+            {
+                assert_eq!(line["i"], json!(i));
+                // secp256k1 signs deterministically (RFC 6979): the same blob as sign-as, byte for byte.
+                let one = on_net(&["sign-as", seed, "secp256k1", &tx.to_string()]);
+                assert_eq!(line["tx_blob"], one["tx_blob"], "line {i}");
+                assert_eq!(line["hash"], one["hash"], "line {i}");
+                assert!(line.get("seed").is_none() && !line.to_string().contains(seed.as_str()));
+            }
+            assert_eq!(summary["signed"], json!(3));
+            assert_eq!(summary["keys"], json!(2));
+            assert_eq!(summary["threads"], json!(2));
+        }
+
+        #[test]
+        fn every_key_type_of_the_runs_signs_and_verifies() {
+            let types = ["secp256k1", "dilithium", "falcon", "shrincs"];
+            for kt in types.into_iter().filter(|kt| match *kt {
+                "falcon" => cfg!(feature = "falcon"),
+                "shrincs" => cfg!(feature = "shrincs"),
+                _ => true,
+            }) {
+                let (a, a_addr) = account(kt);
+                let (_, b_addr) = account("secp256k1");
+                let lines = [json!({"seed": a, "tx": payment(&a_addr, &b_addr, 3)})];
+                let (out, _) = signed(&[kt, "--verify"], &lines);
+                assert_eq!(out[0]["verify"], json!(true), "{kt}");
+                let v = on_net(&["verify", &text(&out[0], "tx_blob")]);
+                assert_eq!(v["verify"], json!(true), "{kt}: the referee's verify");
+                assert_eq!(v["tx_json"]["Account"], json!(a_addr), "{kt}");
+            }
+        }
+
+        #[test]
+        fn a_uov_account_signs_by_reference_and_publishes_its_key() {
+            let (u, u_addr) = account("uov");
+            let (_, b_addr) = account("secp256k1");
+            let publish = json!({"TransactionType": "PQKeySet", "Account": u_addr, "Fee": "46603", "Sequence": 4,
+                                 "Flags": 0, "NetworkID": 24199});
+            let lines = [
+                json!({"seed": u, "op": "uov-pqkeyset-a", "tx": publish}),
+                json!({"seed": u, "tx": payment(&u_addr, &b_addr, 5)}),
+            ];
+            let (out, summary) = signed(&["uov", "--verify", "--threads", "2"], &lines);
+            assert_eq!(summary["keys"], json!(1));
+            // The PQKeySet: the fields uov-pqkeyset-a writes, its own signature (UOV salts are random).
+            let one = on_net(&["uov-pqkeyset-a", &u, &publish.to_string()]);
+            let mut mine = on_net(&["verify", &text(&out[0], "tx_blob")])["tx_json"].clone();
+            let mut theirs = one["tx_json"].clone();
+            for t in [&mut mine, &mut theirs] {
+                if let Some(o) = t.as_object_mut() {
+                    o.remove("TxnSignature");
+                }
+            }
+            assert_eq!(mine, theirs);
+            assert_eq!(out[0]["verify"], json!(true));
+            // The payment: by reference, as uov-sign signs it.
+            let pay = on_net(&["uov-sign", &u, &payment(&u_addr, &b_addr, 5).to_string()]);
+            let got = on_net(&["verify", &text(&out[1], "tx_blob")])["tx_json"].clone();
+            assert_eq!(got["SigningPubKey"], pay["tx_json"]["SigningPubKey"]);
+            assert_eq!(text(&got, "SigningPubKey").len(), 42, "a 21-byte reference");
+            assert_eq!(out[1]["verify"], json!(true));
+        }
+
+        #[test]
+        fn many_lines_on_many_threads_keep_their_order() {
+            let accounts: Vec<(String, String)> = (0..4).map(|_| account("secp256k1")).collect();
+            let lines: Vec<Value> = (0..40u32)
+                .map(|n| {
+                    let (seed, from) = &accounts[n as usize % 4];
+                    let to = &accounts[(n as usize + 1) % 4].1;
+                    json!({"seed": seed, "tx": payment(from, to, 100 + n / 4)})
+                })
+                .collect();
+            let (out, summary) = signed(&["secp256k1", "--threads", "4"], &lines);
+            assert_eq!(out.len(), 40);
+            for (n, line) in out.iter().enumerate() {
+                assert_eq!(line["i"], json!(n));
+                let tx = on_net(&["verify", &text(line, "tx_blob")])["tx_json"].clone();
+                assert_eq!(tx["Sequence"], lines[n]["tx"]["Sequence"]);
+                assert_eq!(tx["Account"], lines[n]["tx"]["Account"]);
+            }
+            assert_eq!(summary["signed"], json!(40));
+            assert_eq!(summary["keys"], json!(4));
+        }
+
+        #[test]
+        fn a_bad_line_is_an_error_that_names_it_and_shows_no_seed() {
+            let (a, a_addr) = account("secp256k1");
+            let good = json!({"seed": a, "tx": payment(&a_addr, &a_addr, 1)});
+            for (bad, why) in [
+                (json!({"tx": payment(&a_addr, &a_addr, 2)}), "seed"),
+                (json!({"seed": a}), "tx"),
+                (
+                    json!({"seed": a, "op": "forge", "tx": payment(&a_addr, &a_addr, 2)}),
+                    "op",
+                ),
+                (
+                    json!({"seed": "not a seed", "tx": payment(&a_addr, &a_addr, 2)}),
+                    "line 2",
+                ),
+            ] {
+                let e = bulk(&["secp256k1"], &[good.clone(), bad])
+                    .expect_err(why)
+                    .to_string();
+                assert!(e.contains("line 2") && e.contains(why), "{e}");
+                assert!(!e.contains(a.as_str()), "the error shows no seed: {e}");
+            }
+            assert!(bulk(&["rsa"], &[good.clone()]).is_err());
+            assert!(bulk(&["secp256k1", "--threads", "0"], &[good]).is_err());
+            let (out, summary) = signed(&["secp256k1"], &[]);
+            assert!(out.is_empty());
+            assert_eq!(summary["signed"], json!(0));
         }
     }
 }
