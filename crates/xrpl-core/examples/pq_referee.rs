@@ -4924,6 +4924,230 @@ mod tests {
         }
     }
 
+    /// A blob a validator list may sign: sequence, expiration and one validator.
+    fn vl_blob(sequence: u64) -> String {
+        json!({
+            "sequence": sequence,
+            "expiration": 1_000_000_000u64,
+            "validators": [{"validation_public_key":
+                "ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734"}],
+        })
+        .to_string()
+    }
+
+    /// `vl-sign` with master and signing key of type `key_type`, each from its own fresh
+    /// family seed; the document, the answer and the manifest's fields.
+    fn vl_sign(key_type: &str, sequence: u64) -> (Value, Value, Value) {
+        let master = text(&ok(&["uov-keygen"]), "seed");
+        let signing = text(&ok(&["uov-keygen"]), "seed");
+        let answer = ok(&[
+            "vl-sign",
+            &master,
+            key_type,
+            &signing,
+            key_type,
+            "1",
+            &vl_blob(sequence),
+        ]);
+        let manifest =
+            xrpl_core::manifest::decode_manifest(&unbase64(&text(&answer["vl"], "manifest")))
+                .expect("the manifest decodes");
+        (answer["vl"].clone(), answer, manifest)
+    }
+
+    /// What every signed list must be, whatever its key type: the shape `validator-keys
+    /// sign_list` writes (version 1), the publisher named as xrpld names it, a manifest that
+    /// verifies, the blob as given, and a signature by the manifest's signing key over the
+    /// raw blob bytes that a changed byte breaks (`ValidatorList::verify`,
+    /// `ValidatorList.cpp:1620-1717` of xrpld 5f17c29).
+    fn check_vl(key_type: &str, signature_len: Option<usize>) -> Value {
+        use xrpl_core::crypto::verify_signing_data;
+        let (vl, answer, manifest) = vl_sign(key_type, 10);
+        let fields: Vec<&str> = vl
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            ["blob", "manifest", "public_key", "signature", "version"],
+            "{key_type}"
+        );
+        assert_eq!(vl["version"], json!(1), "{key_type}");
+        let master = hex::decode(text(&manifest, "PublicKey")).expect("hex");
+        let signing = hex::decode(text(&manifest, "SigningPubKey")).expect("hex");
+        assert_eq!(
+            text(&vl, "public_key"),
+            hex::encode_upper(xrpl_core::manifest::manifest_key_name(&master)),
+            "{key_type}: the publisher key is the manifest master's name"
+        );
+        assert_eq!(text(&answer, "publisher_key"), text(&vl, "public_key"));
+        assert_eq!(manifest["Sequence"], json!(1), "{key_type}");
+        let manifest_bytes = unbase64(&text(&vl, "manifest"));
+        assert!(
+            xrpl_core::manifest::verify_manifest(&manifest_bytes).expect("verifies"),
+            "{key_type}: the manifest verifies"
+        );
+        let blob = unbase64(&text(&vl, "blob"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&blob).expect("JSON"),
+            serde_json::from_str::<Value>(&vl_blob(10)).expect("JSON"),
+            "{key_type}: the blob is the list given"
+        );
+        let signature = hex::decode(text(&vl, "signature")).expect("hex");
+        if let Some(len) = signature_len {
+            assert_eq!(signature.len(), len, "{key_type}: signature length");
+        }
+        assert!(
+            verify_signing_data(&signing, &blob, &signature).expect("a key the SDK reads"),
+            "{key_type}: the signing key signed the raw blob"
+        );
+        let mut changed = blob.clone();
+        changed[blob.len() / 2] ^= 1;
+        assert!(
+            !verify_signing_data(&signing, &changed, &signature).unwrap_or(false),
+            "{key_type}: a changed byte breaks it"
+        );
+        for (field, value) in [
+            ("manifest_len", manifest_bytes.len()),
+            ("blob_len", blob.len()),
+            ("signature_len", signature.len()),
+            (
+                "publisher_key_len",
+                xrpl_core::manifest::manifest_key_name(&master).len(),
+            ),
+        ] {
+            assert_eq!(answer[field], json!(value), "{key_type}: {field}");
+        }
+        assert_eq!(answer["verify"], json!(true), "{key_type}");
+        assert_eq!(answer["unchecked"], json!(false), "{key_type}");
+        manifest
+    }
+
+    #[test]
+    fn vl_sign_signs_a_validator_list_of_each_classic_and_pq_key_type() {
+        let secp = check_vl("secp256k1", None);
+        assert_eq!(text(&secp, "PublicKey").len(), 66);
+        let ed = check_vl("ed25519", Some(64));
+        assert!(text(&ed, "PublicKey").starts_with("ED"));
+        let dilithium = check_vl("dilithium", Some(2420));
+        assert_eq!(text(&dilithium, "PublicKey").len(), 2 * 1312);
+        // A UOV publisher: its manifest holds both key forms, and the list names it by its F2
+        // reference, as xrpld's [validator_list_keys] does.
+        let uov = check_vl("uov", Some(135));
+        let form = hex::decode(text(&uov, "PublicKey")).expect("hex");
+        assert_eq!((form.len(), &form[..2]), (46_593, &[0xF0, 0x01][..]));
+        let (vl, _, _) = vl_sign("uov", 11);
+        let reference = text(&vl, "public_key");
+        assert_eq!((reference.len(), &reference[..2]), (66, "F2"));
+    }
+
+    #[test]
+    fn vl_sign_refuses_what_xrpld_would_not_read() {
+        let master = text(&ok(&["uov-keygen"]), "seed");
+        let signing = text(&ok(&["uov-keygen"]), "seed");
+        let sign = |blob: &str, master_type: &str, signing_type: &str| {
+            call(&[
+                "vl-sign",
+                &master,
+                master_type,
+                &signing,
+                signing_type,
+                "1",
+                blob,
+            ])
+        };
+        // A blob xrpld reads has a sequence, an expiration and a validators array.
+        for blob in [
+            json!({"expiration": 1_000_000_000u64, "validators": []}),
+            json!({"sequence": 1, "validators": []}),
+            json!({"sequence": 1, "expiration": 1_000_000_000u64}),
+            json!({"sequence": -1, "expiration": 1_000_000_000u64, "validators": []}),
+        ] {
+            assert!(
+                sign(&blob.to_string(), "ed25519", "ed25519").is_err(),
+                "{blob}"
+            );
+        }
+        // A UOV master signs only for a UOV signing key (manifestKeysEnabled).
+        assert!(sign(&vl_blob(1), "uov", "secp256k1").is_err());
+        // The same key twice is no manifest.
+        assert!(call(&[
+            "vl-sign",
+            &master,
+            "ed25519",
+            &master,
+            "ed25519",
+            "1",
+            &vl_blob(1)
+        ])
+        .is_err());
+        // An expired list is signed (a drill needs one) and says so.
+        let old = json!({"sequence": 2, "expiration": 1u64, "validators": []}).to_string();
+        let answer = sign(&old, "ed25519", "ed25519").expect("signed");
+        assert_eq!(answer["expired"], json!(true));
+        assert_eq!(
+            ok(&[
+                "vl-sign",
+                &master,
+                "ed25519",
+                &signing,
+                "ed25519",
+                "1",
+                &vl_blob(1)
+            ])["expired"],
+            json!(false)
+        );
+    }
+
+    #[cfg(all(feature = "falcon", feature = "slhdsa", feature = "shrincs"))]
+    #[test]
+    fn vl_sign_signs_with_falcon_slhdsa_and_shrincs() {
+        let falcon = check_vl("falcon", Some(666));
+        assert_eq!(text(&falcon, "PublicKey").len(), 2 * 897);
+        let sphincs = check_vl("sphincs", Some(7856));
+        assert!(text(&sphincs, "PublicKey").starts_with("F5"));
+        // SHRINCS signs statelessly here: 5,777 bytes.
+        let shrincs = check_vl("shrincs", Some(5777));
+        assert!(text(&shrincs, "PublicKey").starts_with("F7"));
+    }
+
+    #[cfg(feature = "mldsa65")]
+    #[test]
+    fn vl_sign_makes_an_ml_dsa_65_list_only_when_told() {
+        let master = text(&ok(&["uov-keygen"]), "seed");
+        let signing = text(&ok(&["uov-keygen"]), "seed");
+        let blob = vl_blob(1);
+        let args: [&str; 7] = [
+            "vl-sign",
+            &master,
+            "ml-dsa-65",
+            &signing,
+            "ml-dsa-65",
+            "1",
+            &blob,
+        ];
+        // No manifest names an ML-DSA-65 key (Manifest.cpp:74-86): the SDK refuses one...
+        let refused = call(&args).expect_err("refused");
+        assert!(refused.to_string().contains("ML-DSA-65"), "{refused}");
+        // ...unless the drill asks for the document xrpld must refuse.
+        let mut unchecked = args.to_vec();
+        unchecked.push("--unchecked");
+        let answer = ok(&unchecked);
+        assert_eq!(answer["unchecked"], json!(true));
+        assert!(text(&answer, "sdk_refused").contains("ML-DSA-65"));
+        assert_eq!(answer["verify"], json!(false));
+        let manifest = unbase64(&text(&answer["vl"], "manifest"));
+        let fields = xrpl_core::manifest::decode_manifest(&manifest).expect("decodes");
+        assert_eq!(text(&fields, "PublicKey").len(), 2 * 1952);
+        assert_eq!(
+            text(&answer["vl"], "public_key"),
+            text(&fields, "PublicKey")
+        );
+        assert_eq!(answer["signature_len"], json!(3309));
+    }
+
     #[test]
     fn a_private_network_that_runs_alphanet_code_under_its_own_id() {
         // The options first, then the command: a private network of xrpld built from AlphaNet's code.
