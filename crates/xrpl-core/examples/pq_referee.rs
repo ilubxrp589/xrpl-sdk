@@ -366,6 +366,21 @@
 //!
 //! Each answers `tx_json`, `tx_blob`, `hash` and `verify` (the SDK's
 //! `verify_transaction`), except `passkey-challenge`.
+//!
+//! For load runs (GAP D, the performance runs), many transactions signed in
+//! one process, each seed's keys made once:
+//!
+//! ```text
+//! ... -- bulk-sign <key type> [--threads N] [--verify]
+//!                                            standard input: one {"seed", "tx"} a line (key
+//!                                            type uov: also {"seed", "op": "uov-pqkeyset-a",
+//!                                            "tx"}); standard output: {"i", "tx_blob", "hash"}
+//!                                            a line, in input order ("verify" too with
+//!                                            --verify), then a summary line
+//! ```
+//!
+//! The seeds come only on standard input; no line written, and no error,
+//! holds one.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -3945,7 +3960,7 @@ fn run_command(args: &[String]) -> Result<Value> {
         let mut out = stdout.lock();
         return match &chosen {
             Some(defs) => defs.scope(|| bulk_sign(args, &input, &mut out)),
-            None => Definitions::alphanet().scope(|| bulk_sign(args, &input, &mut out)),
+            None => bulk_sign(args, &input, &mut out),
         };
     }
     // AlphaNet's numbering chosen by the options: every other command runs under it.
@@ -4315,9 +4330,231 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
     }
 }
 
-/// `bulk-sign`: not written yet.
-fn bulk_sign(_args: &[String], _input: &str, _out: &mut dyn std::io::Write) -> Result<Value> {
-    Err("bulk-sign is not written yet".into())
+/// The key types `bulk-sign` takes (those `typed_keys` names; a build without a
+/// type's feature refuses it there).
+const BULK_KEY_TYPES: [&str; 9] = [
+    "secp256k1",
+    "ed25519",
+    "dilithium",
+    "uov",
+    "falcon",
+    "ml-dsa-65",
+    "sphincs",
+    "shrincs",
+    "p256",
+];
+
+/// How many lines `bulk-sign` signs before it writes them.
+const BULK_BATCH: usize = 2048;
+
+/// What a `bulk-sign` line asks for.
+enum BulkOp {
+    /// `sign_transaction` with the seed's key (a UOV key signs by reference).
+    Sign,
+    /// The `PQKeySet` that publishes the seed's UOV key, as `uov-pqkeyset-a`.
+    UovPqKeySet,
+}
+
+/// One `bulk-sign` line, read.
+struct BulkJob {
+    /// Which of the distinct seeds.
+    key: usize,
+    op: BulkOp,
+    tx: Value,
+}
+
+/// `bulk-sign <key type> [--threads N] [--verify]` (GAP D, the performance
+/// runs): many transactions signed in one process. `input` holds one JSON
+/// object a line, `{"seed": <family seed>, "tx": <tx json>}`, or, for key type
+/// `uov`, `{"seed", "op": "uov-pqkeyset-a", "tx"}` for the `PQKeySet` that
+/// publishes the seed's key. Each distinct seed's keys are made once; the
+/// lines are signed on `--threads` threads (default: the machine's), a batch
+/// at a time, and written to `out` in their input order as `{"i", "tx_blob",
+/// "hash"}`, with `"verify"` (the SDK's own check, with the key itself) under
+/// `--verify`. No line written and no error holds a seed. Returns the summary.
+fn bulk_sign(args: &[String], input: &str, out: &mut dyn std::io::Write) -> Result<Value> {
+    let key_type = arg(args, 2, "key type")?;
+    if !BULK_KEY_TYPES.contains(&key_type.as_str()) {
+        return Err(format!("bulk-sign: unknown key type {key_type}").into());
+    }
+    let mut threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let mut verify = false;
+    let mut options = args.iter().skip(3);
+    while let Some(o) = options.next() {
+        match o.as_str() {
+            "--threads" => threads = options.next().ok_or("--threads needs a number")?.parse()?,
+            "--verify" => verify = true,
+            other => return Err(format!("bulk-sign: unknown option {other}").into()),
+        }
+    }
+    if threads == 0 {
+        return Err("bulk-sign: --threads must be at least 1".into());
+    }
+
+    // Every line read first, so that a bad one stops the run before anything is signed.
+    let mut seeds: Vec<(String, usize)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut jobs = Vec::new();
+    for (n, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let at = n + 1;
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("line {at}: not JSON ({e})"))?;
+        let seed = v
+            .get("seed")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("line {at}: no seed"))?;
+        let tx = v
+            .get("tx")
+            .filter(|t| t.is_object())
+            .cloned()
+            .ok_or_else(|| format!("line {at}: no tx object"))?;
+        let op = match v.get("op").and_then(Value::as_str) {
+            None | Some("sign") => BulkOp::Sign,
+            Some("uov-pqkeyset-a") if key_type == "uov" => BulkOp::UovPqKeySet,
+            Some(_) => {
+                return Err(
+                    format!("line {at}: op is sign, or (key type uov) uov-pqkeyset-a").into(),
+                )
+            }
+        };
+        let key = *index.entry(seed.to_owned()).or_insert_with(|| {
+            seeds.push((seed.to_owned(), at));
+            seeds.len() - 1
+        });
+        jobs.push(BulkJob { key, op, tx });
+    }
+
+    // Each seed's keys, made once, on the threads; an error names the first line of that seed.
+    let defs = Definitions::active();
+    let started = std::time::Instant::now();
+    let chunk = seeds.len().div_ceil(threads).max(1);
+    let made: Vec<std::result::Result<Vec<Keypair>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = seeds
+            .chunks(chunk)
+            .map(|part| {
+                let (defs, key_type) = (&defs, &key_type);
+                scope.spawn(move || {
+                    defs.scope(|| {
+                        part.iter()
+                            .map(|(seed, at)| {
+                                typed_keys(seed, key_type).map_err(|_| {
+                                    format!("line {at}: the seed does not make a {key_type} key")
+                                })
+                            })
+                            .collect()
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("a key thread panicked".to_owned()))
+            })
+            .collect()
+    });
+    let mut keys = Vec::with_capacity(seeds.len());
+    for part in made {
+        keys.extend(part?);
+    }
+    let derive_secs = started.elapsed().as_secs_f64();
+
+    // The lines, a batch at a time, each batch split among the threads and written in order.
+    let started = std::time::Instant::now();
+    let mut written = 0usize;
+    for batch in jobs.chunks(BULK_BATCH) {
+        let chunk = batch.len().div_ceil(threads).max(1);
+        let signed: Vec<std::result::Result<Vec<Value>, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .chunks(chunk)
+                .map(|part| {
+                    let (defs, keys) = (&defs, &keys);
+                    scope.spawn(move || {
+                        defs.scope(|| {
+                            part.iter()
+                                .map(|job| {
+                                    keys.get(job.key)
+                                        .ok_or_else(|| "a key went missing".to_owned())
+                                        .and_then(|k| bulk_one(job, k, verify))
+                                })
+                                .collect()
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("a signing thread panicked".to_owned()))
+                })
+                .collect()
+        });
+        for part in signed {
+            for mut line in part? {
+                if let Some(o) = line.as_object_mut() {
+                    o.insert("i".into(), json!(written));
+                }
+                writeln!(out, "{line}")?;
+                written += 1;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(json!({
+        "signed": written,
+        "keys": keys.len(),
+        "threads": threads,
+        "key_type": key_type,
+        "derive_secs": derive_secs,
+        "sign_secs": started.elapsed().as_secs_f64(),
+    }))
+}
+
+/// One `bulk-sign` line signed: its blob and ID (and, with `verify`, the SDK's
+/// check with the key itself). An error is the job's, with no seed in it.
+fn bulk_one(job: &BulkJob, keys: &Keypair, verify: bool) -> std::result::Result<Value, String> {
+    let fail = |e: &dyn std::fmt::Display| e.to_string();
+    let signed = match job.op {
+        BulkOp::Sign => sign_transaction(&job.tx, keys).map_err(|e| fail(&e))?,
+        BulkOp::UovPqKeySet => {
+            let account = job
+                .tx
+                .get("Account")
+                .and_then(Value::as_str)
+                .ok_or("the PQKeySet has no Account")?;
+            let tx = merged(
+                pq_key_set::publish_key(account, keys.verifying_key()).map_err(|e| fail(&e))?,
+                &job.tx,
+            );
+            let signed = pq_key_set::sign_with_published_key(&tx, keys).map_err(|e| fail(&e))?;
+            pq_key_set::check_pq_key_set(&signed).map_err(|e| fail(&e))?;
+            signed
+        }
+    };
+    let blob = encode_transaction_json(&signed).map_err(|e| fail(&e))?;
+    let mut line = json!({
+        "tx_blob": hex::encode_upper(&blob),
+        "hash": transaction_id(&blob).to_string(),
+    });
+    if verify {
+        let check = verify_transaction_with_keys(
+            &signed,
+            &PqKeys::new(vec![keys.verifying_key().to_vec()]),
+        )
+        .map_err(|e| fail(&e))?;
+        if let Some(o) = line.as_object_mut() {
+            o.insert(
+                "verify".into(),
+                json!(matches!(check, SignatureCheck::Valid)),
+            );
+        }
+    }
+    Ok(line)
 }
 
 /// The passkey commands (the `passkey` feature), under the numbering in scope.
@@ -6365,8 +6602,8 @@ mod tests {
             (seed, address)
         }
 
-        /// What `bulk-sign <options...>` writes for `lines`, under AlphaNet's numbering: the blob lines and the
-        /// summary.
+        /// What `bulk-sign <options...>` writes for `lines`, under AlphaNet's numbering bound to network 24199:
+        /// the blob lines and the summary.
         fn bulk(options: &[&str], lines: &[Value]) -> super::Result<(Vec<Value>, Value)> {
             let args: Vec<String> = ["pq_referee", "bulk-sign"]
                 .iter()
@@ -6375,7 +6612,10 @@ mod tests {
                 .collect();
             let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
             let mut out = Vec::new();
+            // What `--profile alphanet --network-id 24199` chooses, as on_net's commands run.
             let summary = Definitions::alphanet()
+                .clone()
+                .for_network(24199)
                 .scope(|| super::super::bulk_sign(&args, &input, &mut out))?;
             let written = String::from_utf8(out)?
                 .lines()
@@ -6462,7 +6702,13 @@ mod tests {
             assert_eq!(out[0]["verify"], json!(true));
             // The payment: by reference, as uov-sign signs it.
             let pay = on_net(&["uov-sign", &u, &payment(&u_addr, &b_addr, 5).to_string()]);
-            let got = on_net(&["verify", &text(&out[1], "tx_blob")])["tx_json"].clone();
+            // Decoded by uov-verify with no entries: `verify` cannot find a key given by reference.
+            let decoded = on_net(&["uov-verify", &text(&out[1], "tx_blob")]);
+            assert!(
+                text(&decoded, "check").starts_with("Unresolved"),
+                "{decoded}"
+            );
+            let got = decoded["tx_json"].clone();
             assert_eq!(got["SigningPubKey"], pay["tx_json"]["SigningPubKey"]);
             assert_eq!(text(&got, "SigningPubKey").len(), 42, "a 21-byte reference");
             assert_eq!(out[1]["verify"], json!(true));
