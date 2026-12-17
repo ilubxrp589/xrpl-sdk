@@ -78,8 +78,9 @@ lattice = ["std", "dep:xrpl-lattice", "xrpl-lattice/std"]
 # xrpld 5f17c29 (AlphaNet) takes them behind its `Passkey` amendment: the
 # plain form (a DER `TxnSignature`, low S, ECDSA over SHA-256) and the
 # WebAuthn assertion form (a `PasskeySignature`), `transaction::passkey`.
-# Experimental and off by default.
-passkey = []
+# Experimental and off by default; pure Rust (RustCrypto's `p256`, the same
+# `ecdsa` and `elliptic-curve` releases as `k256`).
+passkey = ["std", "dep:p256"]
 
 [dependencies]
 serde = { workspace = true }
@@ -118,6 +119,8 @@ slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"]
 # SHRINCS (the `shrincs` feature): AppliedPQC's shrincs-rs at the commit xrpld
 # pins (4bef57d3b9), vendored, no_std.
 xrpl-shrincs = { package = "halcyon-xrpl-shrincs", path = "../xrpl-shrincs", version = "0.9.2", optional = true }
+# P-256 (the `passkey` feature): ECDSA with RFC 6979 nonces, no RNG of its own.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 # The lattice layer (the `lattice` feature): byte forms, ciphertext
 # arithmetic, context hashes, keys and encryption of XRPLF/lether e873392, no_std.
 xrpl-lattice = { package = "halcyon-xrpl-lattice", path = "../xrpl-lattice", version = "0.9.2", optional = true }

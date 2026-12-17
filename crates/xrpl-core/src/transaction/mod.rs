@@ -9,6 +9,8 @@
 //! - [`sponsor`]: a sponsor's `SponsorSignature`.
 //! - `pq_key_set` (the `pq` feature): `PQKeySet`, publishing an ML-DSA-44 key
 //!   to sign by reference (XRPLF's `xrplf/quantum` branch).
+//! - `passkey` (the `passkey` feature): a transaction signed by a passkey, a
+//!   WebAuthn assertion in a `PasskeySignature` (xrpld 5f17c29, AlphaNet).
 //! - [`cost`]: what `rippled` charges for a transaction.
 //! - [`metadata`]: what a transaction in a ledger did ([`TransactionMetadata`]).
 //!
@@ -24,6 +26,8 @@ pub mod loan;
 pub mod metadata;
 #[cfg(feature = "std")]
 pub mod models;
+#[cfg(feature = "passkey")]
+pub mod passkey;
 #[cfg(all(feature = "std", feature = "pq"))]
 pub mod pq_key_set;
 #[cfg(feature = "std")]

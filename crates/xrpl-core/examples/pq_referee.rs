@@ -337,6 +337,35 @@
 //! `context_is_the_transactions: false`), and `lattice-send --unproved`
 //! prints only the three parts of the amount, with no proof, no signature
 //! and no secret needed (the parts of an amount the prover would refuse).
+//!
+//! P-256 keys and passkey signatures (the `passkey` feature: `--features
+//! pq,passkey`), as xrpld 5f17c29 takes them behind its `Passkey`
+//! amendment. `<key type>` may be `p256` wherever a command takes one
+//! (`keys-as`, `sign-as`, `multisign`, `batch-signers`, `channel-claim`): a
+//! family seed read as xrpld's `generateKeyPair(KeyType::P256, seed)` reads
+//! it, signing in the plain form (a DER `TxnSignature`, S low). The passkey
+//! form, a WebAuthn assertion in a `PasskeySignature`, under AlphaNet's
+//! numbering (the options' or AlphaNet's own):
+//!
+//! ```text
+//! ... -- passkey-sign <seed> '<tx json>' [<rp id> <origin> <credential id hex>]
+//!                                            the SDK as a software authenticator: the
+//!                                            transaction with its PasskeySignature
+//!                                            (defaults wallet.example, its https origin,
+//!                                            and the first 16 bytes of SHA-256 of the key)
+//! ... -- passkey-challenge <public key hex> '<tx json>'
+//!                                            for an outside authenticator: the transaction
+//!                                            with that SigningPubKey, its signing data and
+//!                                            the challenge (base64url, no padding)
+//! ... -- passkey-assemble '<tx json>' <credential id hex> <authenticator data hex>
+//!                         <client data json hex> <signature hex>
+//!                                            the transaction (as passkey-challenge gave it)
+//!                                            with that authenticator's assertion, S made
+//!                                            low (`s_was_high`), checked as xrpld checks it
+//! ```
+//!
+//! Each answers `tx_json`, `tx_blob`, `hash` and `verify` (the SDK's
+//! `verify_transaction`), except `passkey-challenge`.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -438,7 +467,7 @@ fn seed(s: &str) -> Result<Seed> {
 
 /// The keys of a seed of the named type (`secp256k1`, `ed25519`, `dilithium`,
 /// `uov`, with the `falcon` feature `falcon`, with `mldsa65` `ml-dsa-65`, with
-/// `slhdsa` `sphincs`).
+/// `slhdsa` `sphincs`, with `passkey` `p256`).
 fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
     let key_type = match key_type {
         "secp256k1" => KeyType::Secp256k1,
@@ -461,6 +490,10 @@ fn typed_keys(seed: &str, key_type: &str) -> Result<Keypair> {
         "shrincs" => KeyType::Shrincs,
         #[cfg(not(feature = "shrincs"))]
         "shrincs" => return Err("key type shrincs: build with --features shrincs".into()),
+        #[cfg(feature = "passkey")]
+        "p256" => KeyType::P256,
+        #[cfg(not(feature = "passkey"))]
+        "p256" => return Err("key type p256: build with --features passkey".into()),
         other => return Err(format!("unknown key type {other}").into()),
     };
     Ok(Keypair::from_seed(&Seed::from_base58_with_type(
@@ -3894,6 +3927,16 @@ fn run_command(args: &[String]) -> Result<Value> {
         #[cfg(not(feature = "lattice"))]
         return Err(format!("{cmd}: the lattice commands need --features lattice").into());
     }
+    if cmd.starts_with("passkey-") {
+        // PasskeySignature is AlphaNet's: the numbering the options chose, else AlphaNet's own.
+        #[cfg(feature = "passkey")]
+        return match &chosen {
+            Some(defs) => defs.scope(|| passkey_mode::run(&cmd, args)),
+            None => Definitions::alphanet().scope(|| passkey_mode::run(&cmd, args)),
+        };
+        #[cfg(not(feature = "passkey"))]
+        return Err(format!("{cmd}: the passkey commands need --features passkey").into());
+    }
     // AlphaNet's numbering chosen by the options: every other command runs under it.
     if let Some(defs) = &chosen {
         return defs.scope(|| run_develop(&cmd, args));
@@ -4255,9 +4298,95 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
              multisign | encode | batch-signers | channel-claim | claim-verify | validator-token | \
-             manifest-revoke | vl-sign | uov-* | falcon-* | mldsa65-* | slhdsa-*"
+             manifest-revoke | vl-sign | uov-* | falcon-* | mldsa65-* | slhdsa-* | passkey-*"
         )
         .into()),
+    }
+}
+
+/// The passkey commands (the `passkey` feature), under the numbering in scope.
+#[cfg(feature = "passkey")]
+mod passkey_mode {
+    use super::{arg, typed_keys, Result};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use xrpl_core::codec::encode_transaction_json;
+    use xrpl_core::crypto::{p256, verify_transaction};
+    use xrpl_core::hashes::transaction_id;
+    use xrpl_core::transaction::passkey::{self, Assertion, Authenticator};
+
+    pub(super) fn run(cmd: &str, args: &[String]) -> Result<Value> {
+        match cmd {
+            "passkey-sign" => {
+                let keys = typed_keys(&arg(args, 2, "seed")?, "p256")?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                let rp_id = args.get(4).map_or("wallet.example", String::as_str);
+                let default_origin = format!("https://{rp_id}");
+                let origin = args.get(5).map_or(default_origin.as_str(), String::as_str);
+                let credential_id = match args.get(6) {
+                    Some(h) => hex::decode(h.trim())?,
+                    None => Sha256::digest(keys.public_key())
+                        .iter()
+                        .take(16)
+                        .copied()
+                        .collect(),
+                };
+                let signed = passkey::sign_with_passkey(
+                    &tx,
+                    &keys,
+                    &Authenticator {
+                        rp_id,
+                        origin,
+                        credential_id: &credential_id,
+                        counter: 1,
+                    },
+                )?;
+                answer(&signed, None)
+            }
+            "passkey-challenge" => {
+                let key = hex::decode(arg(args, 2, "public key hex")?.trim())?;
+                let tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+                let ready = passkey::challenge(&tx, &key)?;
+                Ok(json!({
+                    "tx_json": ready.tx_json,
+                    "signing_data": hex::encode_upper(&ready.signing_data),
+                    "challenge": ready.challenge,
+                }))
+            }
+            "passkey-assemble" => {
+                let tx: Value = serde_json::from_str(&arg(args, 2, "tx json")?)?;
+                let unhex = |i: usize, what: &str| -> Result<Vec<u8>> {
+                    Ok(hex::decode(arg(args, i, what)?.trim())?)
+                };
+                let assertion = Assertion {
+                    credential_id: unhex(3, "credential id hex")?,
+                    authenticator_data: unhex(4, "authenticator data hex")?,
+                    client_data_json: unhex(5, "client data json hex")?,
+                    signature: unhex(6, "signature hex")?,
+                };
+                let s_was_high = !p256::is_low_s(&assertion.signature)?;
+                answer(&passkey::with_assertion(&tx, &assertion)?, Some(s_was_high))
+            }
+            other => Err(format!(
+                "unknown command {other}: passkey-sign | passkey-challenge | passkey-assemble"
+            )
+            .into()),
+        }
+    }
+
+    /// A signed transaction's answer: its JSON, blob, ID and the SDK's verdict.
+    fn answer(signed: &Value, s_was_high: Option<bool>) -> Result<Value> {
+        let blob = encode_transaction_json(signed)?;
+        let mut out = json!({
+            "tx_json": signed,
+            "tx_blob": hex::encode_upper(&blob),
+            "hash": transaction_id(&blob).to_string(),
+            "verify": verify_transaction(signed)?,
+        });
+        if let (Some(high), Some(obj)) = (s_was_high, out.as_object_mut()) {
+            obj.insert("s_was_high".into(), json!(high));
+        }
+        Ok(out)
     }
 }
 

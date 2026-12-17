@@ -9,10 +9,13 @@
 //! ML-DSA-65: `KeyType::MlDsa65`, an AlphaNet account key, see the `mldsa65`
 //! module; with the `slhdsa` feature, SLH-DSA-SHA2-128s: `KeyType::Sphincs`,
 //! of AlphaNet, see the `slhdsa` module; with the `shrincs` feature,
-//! SHRINCS: `KeyType::Shrincs`, of AlphaNet, see the `shrincs` module).
+//! SHRINCS: `KeyType::Shrincs`, of AlphaNet, see the `shrincs` module; with
+//! the `passkey` feature, P-256: `KeyType::P256`, a passkey's key, see the
+//! `p256` module and `transaction::passkey`).
 //! [`Keypair::sign_signing_data`] signs as `rippled` verifies:
 //! secp256k1 (and SHRINCS) over SHA-512Half of the data, Ed25519 (and
-//! ML-DSA-44, UOV, Falcon-512, ML-DSA-65 and SLH-DSA) over the data itself.
+//! ML-DSA-44, UOV, Falcon-512, ML-DSA-65 and SLH-DSA) over the data itself,
+//! P-256 with ECDSA over SHA-256 of the data.
 //! [`channel`] signs and verifies payment channel claims.
 //!
 //! A key can also come from the backups other wallets show:
@@ -45,6 +48,8 @@ pub mod hd;
 #[cfg(feature = "mldsa65")]
 pub mod mldsa65;
 pub mod mnemonic;
+#[cfg(feature = "passkey")]
+pub mod p256;
 #[cfg(feature = "pq")]
 pub mod pq_key;
 pub mod rfc1751;

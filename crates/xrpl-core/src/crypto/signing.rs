@@ -370,6 +370,8 @@ impl Keypair {
             KeyType::MlDsa65 => super::mldsa65::derive_keypair(&seed.bytes)?,
             #[cfg(feature = "shrincs")]
             KeyType::Shrincs => super::shrincs::derive_keypair(&seed.bytes)?,
+            #[cfg(feature = "passkey")]
+            KeyType::P256 => super::p256::derive_keypair(&seed.bytes)?,
         };
         Ok(Self {
             // Moved out of the wiped buffer, not copied.
@@ -482,6 +484,8 @@ impl Keypair {
             KeyType::MlDsa65 => super::mldsa65::public_key(private_key)?,
             #[cfg(feature = "shrincs")]
             KeyType::Shrincs => super::shrincs::public_key(private_key)?,
+            #[cfg(feature = "passkey")]
+            KeyType::P256 => super::p256::public_key(private_key)?,
         };
         Ok(Self {
             private_key: private_key.to_vec(),
@@ -608,7 +612,9 @@ impl Keypair {
     /// does, SHA-512Half of the message, on SHRINCS's stateless path: 5,777
     /// bytes, deterministic, so two signatures over one message are the same
     /// (`shrincs::sign`; a `Keypair` never signs statefully, a
-    /// `shrincs::StatefulSigner` does).
+    /// `shrincs::StatefulSigner` does). A p256 key, with the `passkey`
+    /// feature, signs with ECDSA over SHA-256 of the message, S low, DER
+    /// (`p256::sign`; RFC 6979's nonce, so deterministic).
     ///
     /// ```
     /// use xrpl_core::crypto::{verify_signing_data, Keypair, Seed};
@@ -631,7 +637,7 @@ impl Keypair {
     /// For a sphincs or an ml-dsa-65 key, as `slhdsa::sign` or
     /// `mldsa65::sign`; without the `std` feature neither signs, as for
     /// dilithium. For a shrincs key, as `shrincs::sign`, with or without
-    /// `std` (it draws no random bytes).
+    /// `std` (it draws no random bytes). For a p256 key, as `p256::sign`.
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
         match self.key_type {
             KeyType::Ed25519 => super::ed25519::sign(&self.private_key, message),
@@ -668,6 +674,8 @@ impl Keypair {
             ))),
             #[cfg(feature = "shrincs")]
             KeyType::Shrincs => super::shrincs::sign(&self.private_key, message),
+            #[cfg(feature = "passkey")]
+            KeyType::P256 => super::p256::sign(&self.private_key, message),
         }
     }
 
@@ -795,7 +803,9 @@ impl fmt::Debug for Keypair {
 /// [`CoreError::SigningFailed`] for a key not on the curve or a secp256k1
 /// signature that is not DER. A dilithium, falcon, ML-DSA-65, SLH-DSA or
 /// SHRINCS signature that is malformed or of the wrong length is
-/// `Ok(false)`.
+/// `Ok(false)`, and so is a P-256 one (the `passkey` feature: 65 bytes
+/// starting 0xF6, ECDSA over SHA-256 of the data, strict DER and S low, as
+/// xrpld reads it; see [`p256::verify`](super::p256::verify)).
 pub fn verify_signing_data(
     public_key: &[u8],
     data: &[u8],
@@ -824,6 +834,10 @@ pub fn verify_signing_data(
     #[cfg(feature = "shrincs")]
     if super::shrincs::is_public_key(public_key) {
         return super::shrincs::verify(public_key, data, signature);
+    }
+    #[cfg(feature = "passkey")]
+    if super::p256::is_public_key(public_key) {
+        return super::p256::verify(public_key, data, signature);
     }
     match public_key {
         [0xED, ..] => super::ed25519::verify(public_key, data, signature),
@@ -1050,7 +1064,7 @@ pub fn sign_transaction_async<'a, K: AsyncSigningKey + ?Sized>(
 /// The transaction a single key signs (`tx_json` with the key's
 /// `SigningPubKey` and no `TxnSignature`), and what the signature covers.
 #[cfg(feature = "std")]
-fn single_signing_data(
+pub(crate) fn single_signing_data(
     tx_json: &serde_json::Value,
     public_key: &[u8],
 ) -> Result<(serde_json::Value, Vec<u8>), CoreError> {
@@ -1075,6 +1089,9 @@ fn single_signing_data(
         serde_json::Value::String(hex::encode_upper(public_key)),
     );
     obj.remove("TxnSignature");
+    // A transaction carries one signature: a new TxnSignature replaces a passkey's.
+    #[cfg(feature = "passkey")]
+    obj.remove("PasskeySignature");
     let data = crate::codec::encode_for_signing(&tx)?;
     Ok((tx, data))
 }
@@ -1237,6 +1254,17 @@ pub fn sign_for_multisigning_async<'a, K: AsyncSigningKey + ?Sized>(
 /// key here, so a transaction whose signatures rest on one is an error:
 /// check it with `verify_transaction_with_keys`, which takes the
 /// `PQPublicKey` entries.
+///
+/// With the `passkey` feature, a transaction signed by a passkey (a P-256
+/// `SigningPubKey`, a `PasskeySignature` and no `TxnSignature`) is checked as
+/// xrpld 5f17c29 checks it: the clientDataJSON's type and challenge, then
+/// the assertion's signature
+/// ([`transaction::passkey`](crate::transaction::passkey)). The SDK reads
+/// the clientDataJSON as strict JSON, so it says `false` to a few texts
+/// xrpld's lenient reader takes and no browser writes (a comment, text
+/// after the object). A `PasskeySignature` beside a `TxnSignature`, on a key
+/// that is not P-256, on a multi-signed transaction, or inside a `Signer` or
+/// `BatchSigner`, is `false`, as xrpld refuses each.
 ///
 /// ```
 /// use xrpl_core::crypto::{sign_transaction, verify_transaction, Keypair, Seed};
@@ -1421,6 +1449,14 @@ fn transaction_signatures_valid(
                 "the transaction has both a TxnSignature and Signers",
             ))
         }
+        // A passkey's signature (the `passkey` feature): xrpld's R2 and R3.
+        #[cfg(feature = "passkey")]
+        _ if tx.get("PasskeySignature").is_some() => {
+            match crate::transaction::passkey::signed_message(tx, single || signers.is_some())? {
+                Some(signed) => verifier.verify(&signed.key, &signed.message, &signed.signature)?,
+                None => false,
+            }
+        }
         (false, None) if tx.get("signatures_omitted") == Some(&serde_json::Value::Bool(true)) => {
             return Err(invalid(
                 "the transaction's signatures are omitted (\"signatures_omitted\": true): a \
@@ -1461,6 +1497,11 @@ fn transaction_signatures_valid(
             let mut all = true;
             for entry in signers {
                 let signer = entry.get("Signer").unwrap_or(entry);
+                // A Signer's template has no PasskeySignature (invalidTransaction).
+                #[cfg(feature = "passkey")]
+                if signer.get("PasskeySignature").is_some() {
+                    return Ok(false);
+                }
                 let account = text(signer.get("Account"), "a signer's Account")?;
                 let id = crate::address::decode_account_id(account)?;
                 // An account may not multi-sign for itself ("Invalid
@@ -1510,6 +1551,11 @@ fn transaction_signatures_valid(
         signed
     };
     if signed && tx.get("BatchSigners").is_some() {
+        // Nor has a BatchSigner's (invalidTransaction).
+        #[cfg(feature = "passkey")]
+        if crate::transaction::passkey::in_batch_signer(tx) {
+            return Ok(false);
+        }
         return crate::transaction::batch::batch_signers_valid(tx, verifier);
     }
     Ok(signed)

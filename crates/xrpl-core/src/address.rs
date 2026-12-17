@@ -590,6 +590,28 @@ pub enum KeyType {
     /// ```
     #[cfg(feature = "shrincs")]
     Shrincs,
+    /// P-256 (NIST secp256r1), the key of a passkey: `xrpld` 5f17c29
+    /// (AlphaNet) calls it `p256` (`KeyType::P256 = 2`) and takes it only
+    /// where the `Passkey` amendment is enabled. Needs the `passkey` feature;
+    /// see [`crypto::p256`](crate::crypto::p256) and
+    /// [`transaction::passkey`](crate::transaction::passkey).
+    ///
+    /// The public key is 65 bytes, `F6 ‖ x ‖ y`. A P-256 seed is an
+    /// ordinary `s…` seed (the secp256k1 prefix, `0x21`) whose secp256k1
+    /// root key is the P-256 scalar, as xrpld's `generateKeyPair` derives
+    /// it; no RPC of xrpld makes one, since a passkey's key lives in its
+    /// authenticator.
+    ///
+    /// ```
+    /// use xrpl_core::address::KeyType;
+    ///
+    /// assert_eq!("p256".parse::<KeyType>()?, KeyType::P256);
+    /// assert_eq!(KeyType::P256.to_string(), "p256");
+    /// assert_eq!(serde_json::to_string(&KeyType::P256)?, r#""p256""#);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "passkey")]
+    P256,
 }
 
 impl core::fmt::Display for KeyType {
@@ -609,6 +631,8 @@ impl core::fmt::Display for KeyType {
             KeyType::MlDsa65 => "ml-dsa-65",
             #[cfg(feature = "shrincs")]
             KeyType::Shrincs => "shrincs",
+            #[cfg(feature = "passkey")]
+            KeyType::P256 => "p256",
         })
     }
 }
@@ -619,7 +643,8 @@ impl core::str::FromStr for KeyType {
     /// `"ed25519"` or `"secp256k1"` (with the `pq` feature, also
     /// `"dilithium"` and `"uov"`; with the `falcon` feature, also
     /// `"falcon"`; with `slhdsa`, `"sphincs"`; with `mldsa65`,
-    /// `"ml-dsa-65"`; with `shrincs`, `"shrincs"`), in any case.
+    /// `"ml-dsa-65"`; with `shrincs`, `"shrincs"`; with `passkey`, `"p256"`),
+    /// in any case.
     fn from_str(s: &str) -> Result<Self, CoreError> {
         if s.eq_ignore_ascii_case("ed25519") {
             Ok(KeyType::Ed25519)
@@ -650,6 +675,10 @@ impl core::str::FromStr for KeyType {
             if s.eq_ignore_ascii_case("shrincs") {
                 return Ok(KeyType::Shrincs);
             }
+            #[cfg(feature = "passkey")]
+            if s.eq_ignore_ascii_case("p256") {
+                return Ok(KeyType::P256);
+            }
             Err(CoreError::ValidationError(format!(
                 "a key type is {}, not {s:?}",
                 expected_key_types()
@@ -677,6 +706,8 @@ fn expected_key_types() -> String {
         "shrincs",
         #[cfg(feature = "mldsa65")]
         "ml-dsa-65",
+        #[cfg(feature = "passkey")]
+        "p256",
     ];
     let mut out = String::new();
     for (i, name) in names.iter().enumerate() {
@@ -729,6 +760,9 @@ pub fn encode_seed(bytes: &[u8; 16], key_type: KeyType) -> String {
         // family seeds (`s…`, 0x21), like a secp256k1 one.
         #[cfg(feature = "shrincs")]
         KeyType::Shrincs => &[0x21],
+        // Nor a P-256 seed: xrpld's tests make one from a family seed.
+        #[cfg(feature = "passkey")]
+        KeyType::P256 => &[0x21],
     };
 
     // The payload holds the seed: wiped when done.

@@ -292,6 +292,10 @@ pub fn sign_message(seed: &str, message_hex: &str) -> Result<String, JsValue> {
         // (stateless, deterministic), inside sign_message.
         #[cfg(feature = "shrincs")]
         crate::address::KeyType::Shrincs => keypair.sign_message(&message),
+        // Nor as p256; it would sign as the key pair does (ECDSA over
+        // SHA-256 of the message).
+        #[cfg(feature = "passkey")]
+        crate::address::KeyType::P256 => keypair.sign_message(&message),
     }
     .map_err(to_js_error)?;
     Ok(hex::encode_upper(signature))

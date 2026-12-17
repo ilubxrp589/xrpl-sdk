@@ -75,12 +75,13 @@ fn five_key_types() {
         assert_eq!(serde_json::to_value(key_type).unwrap(), json!(text));
     }
     let refused = "rsa".parse::<KeyType>().unwrap_err().to_string();
-    // With `slhdsa`, `mldsa65` or `shrincs` too, the refusal names their key
-    // types after these five.
+    // With `slhdsa`, `mldsa65`, `shrincs` or `passkey` too, the refusal names
+    // their key types after these five.
     let five = if cfg!(any(
         feature = "slhdsa",
         feature = "mldsa65",
-        feature = "shrincs"
+        feature = "shrincs",
+        feature = "passkey"
     )) {
         r#""ed25519", "secp256k1", "dilithium", "uov", "falcon""#
     } else {

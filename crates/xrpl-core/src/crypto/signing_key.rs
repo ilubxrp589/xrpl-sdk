@@ -330,6 +330,8 @@ pub(crate) fn checked_public_key(public_key: &[u8]) -> Result<&[u8], CoreError> 
         _ if super::mldsa65::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "shrincs")]
         _ if super::shrincs::is_public_key(public_key) => Ok(public_key),
+        #[cfg(feature = "passkey")]
+        _ if super::p256::is_public_key(public_key) => Ok(public_key),
         #[cfg(feature = "pq")]
         _ if super::pq_key::account_reference_key_id(public_key).is_some() => Ok(public_key),
         _ => Err(CoreError::SigningKeyFailed(untaken_public_key().into())),
@@ -385,7 +387,7 @@ const WEAK_ED25519_KEY: &str = "its public key is a weak Ed25519 key (a point of
                                 fixCleanup3_5_0 is enabled";
 
 /// Why [`checked_public_key`] refuses a key.
-#[cfg(all(feature = "std", not(feature = "pq")))]
+#[cfg(all(feature = "std", not(any(feature = "pq", feature = "passkey"))))]
 fn untaken_public_key() -> &'static str {
     "its public key is not 33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 (a compressed \
      secp256k1 key)"
@@ -393,10 +395,11 @@ fn untaken_public_key() -> &'static str {
 
 /// Why [`checked_public_key`] refuses a key: every key the features take,
 /// in turn.
-#[cfg(all(feature = "std", feature = "pq"))]
+#[cfg(all(feature = "std", any(feature = "pq", feature = "passkey")))]
 fn untaken_public_key() -> String {
     let taken: &[&str] = &[
         "33 bytes starting 0xED (Ed25519) or 0x02 / 0x03 (a compressed secp256k1 key)",
+        #[cfg(feature = "pq")]
         "1312 bytes (ML-DSA-44)",
         #[cfg(feature = "falcon")]
         "897 bytes starting 0x09 (Falcon-512)",
@@ -406,6 +409,9 @@ fn untaken_public_key() -> String {
         "1952 bytes (ML-DSA-65)",
         #[cfg(feature = "shrincs")]
         "49 bytes starting 0xF7 (SHRINCS)",
+        #[cfg(feature = "passkey")]
+        "65 bytes starting 0xF6 (P-256)",
+        #[cfg(feature = "pq")]
         "a 21-byte account reference (F1 and a key id)",
     ];
     format!("its public key is not {}", taken.join(", nor "))
@@ -432,6 +438,15 @@ pub(crate) fn finished_signature(
 ) -> Result<Vec<u8>, CoreError> {
     let signature = if is_secp256k1(public_key) {
         super::secp256k1::low_s(&signature)
+            .map_err(|e| CoreError::SigningKeyFailed(e.to_string().into()))?
+    } else {
+        signature
+    };
+    // A P-256 key of your own (a hardware key, an authenticator) may answer
+    // with a high S, as an ECDSA signer with a random nonce does half the time.
+    #[cfg(feature = "passkey")]
+    let signature = if super::p256::is_public_key(public_key) {
+        super::p256::low_s(&signature)
             .map_err(|e| CoreError::SigningKeyFailed(e.to_string().into()))?
     } else {
         signature
