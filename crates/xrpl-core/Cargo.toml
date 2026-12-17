@@ -74,6 +74,12 @@ shrincs-leaf-file = ["shrincs", "std", "dep:fs4"]
 # shared, and `lattice::prove::coins` draws from any `CryptoRng` (rand_core
 # 0.10.1, already in the lock).
 lattice = ["std", "dep:xrpl-lattice", "xrpl-lattice/std"]
+# P-256 keys and passkey (WebAuthn) signatures, `KeyType::P256` ("p256"), as
+# xrpld 5f17c29 (AlphaNet) takes them behind its `Passkey` amendment: the
+# plain form (a DER `TxnSignature`, low S, ECDSA over SHA-256) and the
+# WebAuthn assertion form (a `PasskeySignature`), `transaction::passkey`.
+# Experimental and off by default.
+passkey = []
 
 [dependencies]
 serde = { workspace = true }

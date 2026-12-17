@@ -5835,4 +5835,362 @@ mod tests {
             std::fs::remove_file(&fresh).unwrap();
         }
     }
+
+    /// The passkey commands (the `passkey` feature): P-256 keys in the plain form and the
+    /// WebAuthn assertion form, against what xrpld 5f17c29 makes and judges.
+    #[cfg(feature = "passkey")]
+    mod passkey {
+        use super::{call, text, Result};
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+
+        /// A private network that runs AlphaNet's code, as the lab's drills do.
+        const NET: [&str; 4] = ["--profile", "alphanet", "--network-id", "24199"];
+
+        // xrpld 5f17c29's P-256 key of a seed, computed apart from the SDK with OpenSSL
+        // (python3 `cryptography`) as SecretKey.cpp builds it: the seed's secp256k1 root key
+        // (the first SHA-512Half(seed ‖ n) that is a secp256k1 secret) is the P-256 scalar,
+        // and the key is F6 ‖ x ‖ y.
+        const SEED: &str = "sp5fghtJtpUorTwvof1NpDXAzNwf5";
+        const SEED_KEY: &str = "F674913F01155C6CCE4EF87B7C417E72FB6573D932B06679ED8BD239E5717CB6A571FDC842B41DA0BF0E795C95F6FFF7CACE96B7898DD09BA4AA28A8117C9FFDAC";
+        const SEED_ADDRESS: &str = "rGSJbSAezfYFDRKcWM9zPiVVkLa7UpEaqP";
+        const GENESIS: &str = "snoPBrXtMeMyMHUVTgbuqAfg1SUTb";
+        const GENESIS_KEY: &str = "F6DE984FAFCAD62B31B8CB37DC801E6064B9BF9849038A577840A85D9C6A26A60AFA2C43C750ED5EC916AB9507F26D00BEE2787684561E7E70161E0166D3DC8769";
+        const GENESIS_ADDRESS: &str = "rGkj5Vpcb5ZjLJPrgoLsF3qeWE81312NPK";
+        /// The same seed's secp256k1 account: xrpld's genesis account.
+        const GENESIS_SECP: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+
+        // Transactions of the lab's 12-14 passkey drill
+        // (privnet/drill-transactions-2026-12-14-passkey-on.json), signed by its driver's
+        // OpenSSL P-256 keys and judged by xrpld 5f17c29 with Passkey on: P1 (plain) and P2
+        // (passkey) applied; F1 (another transaction's challenge), F2 (type
+        // "webauthn.create"), F6 (another key's assertion) and F7 (P2's assertion with S
+        // high) refused, invalidTransaction; X1 (P2 with a TxnSignature beside its
+        // PasskeySignature) temMALFORMED; J1 (text after the clientDataJSON object) and J3 (a
+        // challenge in base64's standard alphabet, padded) applied.
+        const P1: &str = "1200002100005E8722000000002400000006201B000000156140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A274463044022002404875C8F9B1030459352A4EC842DD3600423312B40BFF0A33CEAEEAADF3EC02201DD949BDEE055722BE445A334B86812BF899F7CF124CAE9D99FB44F4F7533AF581146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499";
+        const P2: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE764630440220190EF1EFEE94A31540E85B83F2560EAC65494A7C387BA8D7E3C5339051B4D05702201870372998713C159B9D0DCCD3F59937834D574C51CCCE749CA04D9427135E6A70FCC16D7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414145784C51476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const F1: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE7647304502210096A36A4DE4A7248BE9C24A1EE258A27B4C3B27BFDABD0AB89A501C9C9E676FE102202103BA763C428C5314253BCBDC3DE418123143FA2520750DF7CD489698CFBD0A70FCC16D7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414146754E67476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const F2: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE7646304402204CAF51138B5C7DAC73012EAA3B8207F152420DEBCD06E8B9D21476419D2818FA02202066426F1100EC0025540F9824E84856464C43781780EE0ED3BF6DF7C56EAF6470FCC1707B2274797065223A22776562617574686E2E637265617465222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414145784C51476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const F6: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE76463044022028070CADDD199B101DE7CCB08068F57D698A5B640323CF0B776F76C8A864068C022058AF464EEDE1F22F8AF46114D18A09B76487D8036D25315317CC7F2EDB5F5F9370FCC16D7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414145784C51476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const F7: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE764730450220253D210997A2A3C69B0DDD19706A5CE8B2003CA5B3888CE688CC90F77C625FF7022100C0BCF2EDBDBE7AB18DDE34EB65C23E5C0946214FF695A1603EDD09F2B45B85EB70FCC16D7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414145784C51476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const X1: &str = "1200002100005E8722000000002400000007201B000000166140000000004C4B406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A274473045022100EB1CD12F7A29863A7D44E57E0CF33F9F0FB3CB61908179468B75BBF5A5ADAB8402207596AA7CE884D17E9F14A334B97E4ABD81617B2BB597D89F2D70600046780C5681146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE764630440220190EF1EFEE94A31540E85B83F2560EAC65494A7C387BA8D7E3C5339051B4D05702201870372998713C159B9D0DCCD3F59937834D574C51CCCE749CA04D9427135E6A70FCC16D7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B414141414279416241414141466D4641414141414145784C51476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const J1: &str = "1200002100005E8722000000002400000008201B000000176140000000000F42406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE7646304402206B8B0880FF07519A2E5D810C323A292FE7863FC9D5EB0829403631056CCDDF1202206BAE3072441F99E148165F791EF6074178CDF31832F89B2993FC223A041972AA70FCC17B7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B41414141434341624141414146324641414141414141394351476841414141414141414146484E42396E647272546247577451547A78646F596C5A2D5F755F6665496C487A4E5130414F754445746269343651727176417565543071722D724456396A786D3752433952746F5847757230485433574A7747782D53505A614B42464775367A78695F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D51222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D20747261696C696E67207465787470FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+        const J3: &str = "1200002100005E872200000000240000000A201B000000196140000000000F42406840000000000000147341F6776BAD36C65AD413CF176862567EFEEFDF788947CCD43400EB8312D6E2E3A42BAAF02E793D2AAFEAC357D8F19BB442F51B685C6BABD074F7589C06C7E48F65A281146BBACF18BF9A4ACFE2E58581DD124BADA91C171B83141E5E8D1791A7BA1DD20C41A5F3761DAF7B386499E0FE76473045022100800440300AF56EA84F2E3CE894121D375AA4B11FEAEE23806CB6DC8DCAF4687602205DD9AB8308864E12F8BEB68FBA4DF37D44636B8C2199EA597EABA992A918320770FCC16F7B2274797065223A22776562617574686E2E676574222C226368616C6C656E6765223A2255315259414249414143454141463648496741414141416B41414141436941624141414147574641414141414141394351476841414141414141414146484E42396E647272546247577451547A78646F596C5A2B2F752F6665496C487A4E5130414F754445746269343651727176417565543071722B724456396A786D3752433952746F5847757230485433574A7747782B53505A614B42464775367A78692F6D6B72503475574667643053533632704842636267785165586F30586B6165364864494D5161587A64683276657A686B6D513D3D222C226F726967696E223A2268747470733A2F2F77616C6C65742E6578616D706C65222C2263726F73734F726967696E223A66616C73657D70FD25F34F7FB99D0C0E35E4DCD9E337700BBC66BBC64EAD5E3F674968FEAC21034455050000000170FE10A817BAE6BDD3B16ED055FF55AB4B95ABE1";
+
+        fn on_net(args: &[&str]) -> Result<Value> {
+            let mut all = NET.to_vec();
+            all.extend_from_slice(args);
+            call(&all)
+        }
+
+        fn ok(args: &[&str]) -> Value {
+            on_net(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+        }
+
+        fn unhex(v: &Value, field: &str) -> Vec<u8> {
+            hex::decode(text(v, field)).unwrap()
+        }
+
+        fn verifies(blob: &str) -> bool {
+            ok(&["verify", blob])["verify"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("no verdict for {blob}"))
+        }
+
+        fn encoded(tx: &Value) -> String {
+            text(&ok(&["encode", &tx.to_string()]), "tx_blob")
+        }
+
+        fn payment(account: &str) -> Value {
+            json!({"TransactionType": "Payment", "Account": account,
+                   "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "Amount": "1000000",
+                   "Fee": "20", "Sequence": 5, "Flags": 0, "NetworkID": 24199,
+                   "LastLedgerSequence": 99})
+        }
+
+        /// Half the P-256 group order, (n - 1) / 2, big-endian.
+        const HALF_ORDER: [u8; 32] = [
+            0x7F, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xDE, 0x73, 0x7D, 0x56, 0xD3, 0x8B, 0xCF, 0x42, 0x79, 0xDC, 0xE5, 0x61,
+            0x7E, 0x31, 0x92, 0xA8,
+        ];
+
+        /// r and s of a DER signature, read here: 30 len, 02 len r, 02 len s, nothing after.
+        fn der_rs(sig: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            assert_eq!(sig[0], 0x30);
+            assert_eq!(usize::from(sig[1]), sig.len() - 2);
+            assert_eq!(sig[2], 0x02);
+            let r_len = usize::from(sig[3]);
+            let r = sig[4..4 + r_len].to_vec();
+            assert_eq!(sig[4 + r_len], 0x02);
+            let s_len = usize::from(sig[5 + r_len]);
+            let s = sig[6 + r_len..6 + r_len + s_len].to_vec();
+            assert_eq!(6 + r_len + s_len, sig.len(), "nothing after s");
+            (r, s)
+        }
+
+        /// Whether `s` (big-endian, perhaps with a leading zero) is at most half the order.
+        fn low(s: &[u8]) -> bool {
+            let s = if s.first() == Some(&0) { &s[1..] } else { s };
+            s.len() < 32 || (s.len() == 32 && s <= &HALF_ORDER[..])
+        }
+
+        /// base64url without padding, as a browser writes a WebAuthn challenge.
+        fn b64url(bytes: &[u8]) -> String {
+            const ALPHABET: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+                for i in 0..=chunk.len() {
+                    let index = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap();
+                    out.push(char::from(ALPHABET[index]));
+                }
+            }
+            out
+        }
+
+        /// A transaction's JSON (decoded from its blob) without its PasskeySignature, and
+        /// that object.
+        fn split(blob: &str) -> (Value, Value) {
+            let mut tx = ok(&["verify", blob])["tx_json"].clone();
+            let p = tx
+                .as_object_mut()
+                .unwrap()
+                .remove("PasskeySignature")
+                .unwrap();
+            (tx, p)
+        }
+
+        fn assemble(tx: &Value, p: &Value) -> Result<Value> {
+            on_net(&[
+                "passkey-assemble",
+                &tx.to_string(),
+                &text(p, "PasskeyID"),
+                &text(p, "AuthenticatorData"),
+                &text(p, "ClientDataJSON"),
+                &text(p, "Signature"),
+            ])
+        }
+
+        /// A payment from an account with a signer list, to multi-sign.
+        fn to_multisign() -> Value {
+            json!({"TransactionType": "Payment", "Account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                   "Destination": GENESIS_SECP, "Amount": "1000000", "Fee": "60", "Sequence": 5,
+                   "Flags": 0, "NetworkID": 24199, "LastLedgerSequence": 99})
+        }
+
+        #[test]
+        fn a_p256_seed_derives_xrpld_s_key() {
+            for (seed, key, address) in [
+                (SEED, SEED_KEY, SEED_ADDRESS),
+                (GENESIS, GENESIS_KEY, GENESIS_ADDRESS),
+            ] {
+                let k = ok(&["keys-as", seed, "p256"]);
+                assert_eq!(text(&k, "public_key"), key);
+                assert_eq!(text(&k, "address"), address);
+                assert_eq!(k["public_key_len"], 65);
+            }
+            // The type travels apart from the seed: as secp256k1 it is another account.
+            assert_eq!(
+                text(&ok(&["keys-as", GENESIS, "secp256k1"]), "address"),
+                GENESIS_SECP
+            );
+        }
+
+        #[test]
+        fn p256_signs_the_plain_form_der_low_s() {
+            let tx = payment(SEED_ADDRESS).to_string();
+            let s = ok(&["sign-as", SEED, "p256", &tx]);
+            let t = &s["tx_json"];
+            assert_eq!(text(t, "SigningPubKey"), SEED_KEY);
+            assert!(t.get("PasskeySignature").is_none());
+            let (r, s_value) = der_rs(&unhex(t, "TxnSignature"));
+            assert!(r.len() <= 33 && low(&s_value), "DER with S low");
+            assert!(verifies(&text(&s, "tx_blob")));
+            // RFC 6979: the same key and transaction sign the same bytes.
+            assert_eq!(ok(&["sign-as", SEED, "p256", &tx])["tx_blob"], s["tx_blob"]);
+            // The signature over another amount does not verify.
+            let mut changed = t.clone();
+            changed["Amount"] = json!("1000001");
+            assert!(!verifies(&encoded(&changed)));
+        }
+
+        #[test]
+        fn transactions_xrpld_judged_verify_as_it_judged_them() {
+            for (name, blob, applied) in [
+                ("P1", P1, true),
+                ("P2", P2, true),
+                ("J3", J3, true),
+                ("F1", F1, false),
+                ("F2", F2, false),
+                ("F6", F6, false),
+                ("F7", F7, false),
+                ("X1", X1, false),
+            ] {
+                assert_eq!(verifies(blob), applied, "{name}");
+            }
+            // J1's clientDataJSON has text after its object. xrpld's reader stops at the
+            // object's end and applied it; the SDK reads clientDataJSON as strict JSON (a
+            // browser writes nothing else) and says false.
+            assert!(!verifies(J1));
+        }
+
+        #[test]
+        fn passkey_sign_is_the_sdk_as_an_authenticator() {
+            let tx = payment(SEED_ADDRESS).to_string();
+            let c = ok(&["passkey-challenge", SEED_KEY, &tx]);
+            let data = unhex(&c, "signing_data");
+            assert_eq!(&data[..4], b"STX\0");
+            assert_eq!(text(&c, "challenge"), b64url(&data));
+            // The signing data: the transaction with its SigningPubKey, encoded for signing.
+            let with_key = &c["tx_json"];
+            assert_eq!(text(with_key, "SigningPubKey"), SEED_KEY);
+            assert_eq!(hex::encode_upper(&data[4..]), encoded(with_key));
+
+            let s = ok(&[
+                "passkey-sign",
+                SEED,
+                &tx,
+                "wallet.example",
+                "https://wallet.example",
+                "0011223344556677",
+            ]);
+            assert_eq!(s["verify"], true);
+            let t = &s["tx_json"];
+            assert!(t.get("TxnSignature").is_none());
+            assert_eq!(text(t, "SigningPubKey"), SEED_KEY);
+            let p = &t["PasskeySignature"];
+            assert_eq!(text(p, "PasskeyID"), "0011223344556677");
+            let ad = unhex(p, "AuthenticatorData");
+            assert_eq!(ad.len(), 37);
+            assert_eq!(ad[..32], Sha256::digest(b"wallet.example")[..]);
+            assert_eq!(ad[32], 0x05, "user present, user verified");
+            let cdj: Value = serde_json::from_slice(&unhex(p, "ClientDataJSON")).unwrap();
+            assert_eq!(cdj["type"], "webauthn.get");
+            assert_eq!(cdj["challenge"], c["challenge"]);
+            assert_eq!(cdj["origin"], "https://wallet.example");
+            assert!(low(&der_rs(&unhex(p, "Signature")).1));
+            assert!(verifies(&text(&s, "tx_blob")));
+
+            // One byte of the origin changed: the signature covers clientDataJSON whole.
+            let mut forged = t.clone();
+            let mut cd = unhex(p, "ClientDataJSON");
+            let at = cd.windows(6).position(|w| w == b"wallet").unwrap();
+            cd[at] ^= 1;
+            forged["PasskeySignature"]["ClientDataJSON"] = json!(hex::encode_upper(cd));
+            assert!(!verifies(&encoded(&forged)));
+        }
+
+        #[test]
+        fn passkey_assemble_takes_an_outside_assertion_and_makes_its_s_low() {
+            // F7: P2's assertion with S high, as an authenticator may give it. xrpld refused it.
+            let (tx, p) = split(F7);
+            let a = assemble(&tx, &p).unwrap();
+            assert_eq!(a["s_was_high"], true);
+            assert_eq!(a["verify"], true);
+            let (r_in, _) = der_rs(&unhex(&p, "Signature"));
+            let (r_out, s_out) = der_rs(&unhex(&a["tx_json"]["PasskeySignature"], "Signature"));
+            assert_eq!(r_out, r_in);
+            assert!(low(&s_out));
+            assert!(verifies(&text(&a, "tx_blob")));
+            // P2's own assertion (S already low) comes back byte for byte.
+            let (tx, p) = split(P2);
+            let a = assemble(&tx, &p).unwrap();
+            assert_eq!(a["s_was_high"], false);
+            assert_eq!(text(&a, "tx_blob"), P2);
+            // Refused, as xrpld refused them: another transaction's challenge (F1), type
+            // "webauthn.create" (F2), another key's assertion (F6).
+            for (name, blob) in [("F1", F1), ("F2", F2), ("F6", F6)] {
+                let (tx, p) = split(blob);
+                assert!(assemble(&tx, &p).is_err(), "{name}");
+            }
+        }
+
+        #[test]
+        fn every_signing_path_takes_a_p256_key() {
+            // A P-256 multi-signer beside a secp256k1 one.
+            let ms = ok(&[
+                "multisign",
+                &to_multisign().to_string(),
+                &format!("{SEED}:p256:key"),
+                &format!("{GENESIS}:secp256k1:key"),
+            ]);
+            let signers = ms["tx_json"]["Signers"].as_array().unwrap();
+            let signer = signers
+                .iter()
+                .map(|e| &e["Signer"])
+                .find(|s| s["SigningPubKey"] == SEED_KEY)
+                .unwrap();
+            assert_eq!(text(signer, "Account"), SEED_ADDRESS);
+            assert!(low(&der_rs(&unhex(signer, "TxnSignature")).1));
+            assert!(verifies(&text(&ms, "tx_blob")));
+
+            // A P-256 BatchSigner.
+            let inner = |account: &str, seq: u32| {
+                json!({"RawTransaction": {"TransactionType": "Payment", "Account": account,
+                       "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "Amount": "1000000",
+                       "Sequence": seq, "Fee": "0", "SigningPubKey": "", "Flags": 0x4000_0000u32,
+                       "NetworkID": 24199}})
+            };
+            let batch = json!({"TransactionType": "Batch", "Account": GENESIS_SECP, "Sequence": 5,
+                               "Fee": "100", "Flags": 0x0001_0000, "NetworkID": 24199,
+                               "LastLedgerSequence": 99,
+                               "RawTransactions": [inner(GENESIS_SECP, 6), inner(SEED_ADDRESS, 3)]});
+            let with_signer = ok(&[
+                "batch-signers",
+                &batch.to_string(),
+                &format!("{SEED}:p256:{SEED_ADDRESS}:key"),
+            ]);
+            let signed = ok(&[
+                "sign-as",
+                GENESIS,
+                "secp256k1",
+                &with_signer["tx_json"].to_string(),
+            ]);
+            let bs = &signed["tx_json"]["BatchSigners"][0]["BatchSigner"];
+            assert_eq!(text(bs, "SigningPubKey"), SEED_KEY);
+            assert!(verifies(&text(&signed, "tx_blob")));
+
+            // A payment channel claim.
+            let chan = "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3";
+            let claim = ok(&["channel-claim", SEED, "p256", chan, "1000000"]);
+            assert_eq!(text(&claim, "public_key"), SEED_KEY);
+            let signature = text(&claim, "signature");
+            assert!(low(&der_rs(&hex::decode(&signature).unwrap()).1));
+            let check = |drops: &str| ok(&["claim-verify", chan, drops, &signature, SEED_KEY]);
+            assert_eq!(check("1000000")["verify"], true);
+            assert_eq!(check("1000001")["verify"], false);
+        }
+
+        #[test]
+        fn misplaced_passkey_signatures_do_not_verify() {
+            let (_, p) = split(P2);
+            // Beside a secp256k1 TxnSignature (xrpld: temMALFORMED).
+            let s = ok(&[
+                "sign-as",
+                GENESIS,
+                "secp256k1",
+                &payment(GENESIS_SECP).to_string(),
+            ]);
+            let mut t = s["tx_json"].clone();
+            assert!(verifies(&encoded(&t)));
+            t["PasskeySignature"] = p.clone();
+            assert!(!verifies(&encoded(&t)));
+            // Inside a Signer, whose template has none (xrpld: invalidTransaction).
+            let ms = ok(&[
+                "multisign",
+                &to_multisign().to_string(),
+                &format!("{SEED}:p256:key"),
+                &format!("{GENESIS}:secp256k1:key"),
+            ]);
+            let mut t = ms["tx_json"].clone();
+            t["Signers"][0]["Signer"]["PasskeySignature"] = p;
+            assert!(!verifies(&encoded(&t)));
+        }
+    }
 }
