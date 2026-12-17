@@ -50,6 +50,10 @@
 //!                                                       an xrpld [validator_token] with an
 //!                                                       ML-DSA-44 signing key
 //! ... -- manifest-revoke <master seed> <master key type>   a revocation manifest
+//! ... -- vl-sign         <master seed> <master key type> <signing seed> <signing key type>
+//!                        <manifest sequence> '<blob json>' [--unchecked]
+//!                                                       a validator list (version 1) its
+//!                                                       publisher signed, any key type
 //! ```
 //!
 //! A seed is a family seed (`s…`); the key type travels apart from it, as in
@@ -525,6 +529,120 @@ fn pq_extra(keys: &Keypair) -> Result<Value> {
         "reference": hex::encode_upper(pq_key::account_reference(&id)),
         "pq_entry_index": keylet::pq_public_key(&id).to_string(),
         "key_form_len": pq_key::KEY_FORM_LEN,
+    }))
+}
+
+/// Seconds between the Unix epoch and the XRP Ledger's (2000-01-01).
+const RIPPLE_EPOCH_UNIX: u64 = 946_684_800;
+
+/// `vl-sign <master seed> <master key type> <signing seed> <signing key type> <manifest
+/// sequence> '<blob json>' [--unchecked]`: a validator list signed by a publisher whose
+/// manifest names the two keys, in the shape `validator-keys sign_list` writes (version 1):
+/// `public_key` (the master key as `xrpld` names it: a UOV key form by its `F2` reference),
+/// `manifest` (base64), `blob` (base64 of the list's JSON) and `signature` (hex: the signing
+/// key's signature over the raw blob bytes, as `ValidatorList::verify` checks it,
+/// `ValidatorList.cpp:1620-1717` of xrpld 5f17c29). The blob must hold what `xrpld` reads: a
+/// `sequence`, an `expiration` (unsigned, Ripple-epoch seconds) and a `validators` array. An
+/// expired list is signed all the same, and `expired` says so.
+///
+/// `--unchecked` makes the document even when the SDK refuses the manifest (an ML-DSA-65
+/// key, which no manifest names, `Manifest.cpp:74-86`): the fields are signed by hand, and
+/// `sdk_refused` carries the SDK's reason. Only for a drill's refusals.
+fn vl_sign(args: &[String]) -> Result<Value> {
+    let master = typed_keys(
+        &arg(args, 2, "master seed")?,
+        &arg(args, 3, "master key type")?,
+    )?;
+    let signing = typed_keys(
+        &arg(args, 4, "signing seed")?,
+        &arg(args, 5, "signing key type")?,
+    )?;
+    let sequence: u32 = arg(args, 6, "manifest sequence")?.parse()?;
+    let list: Value = serde_json::from_str(&arg(args, 7, "blob json")?)?;
+    let unchecked = args
+        .get(8..)
+        .unwrap_or_default()
+        .iter()
+        .any(|a| a == "--unchecked");
+    let number = |field: &str| {
+        list.get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("the blob needs an unsigned {field}"))
+    };
+    number("sequence")?;
+    let expiration = number("expiration")?;
+    if !list.get("validators").is_some_and(Value::is_array) {
+        return Err("the blob needs a validators array".into());
+    }
+    let (manifest_bytes, sdk_refused) =
+        match manifest::sign_manifest(&master, &signing, sequence, None) {
+            Ok(bytes) => (bytes, None),
+            Err(e) if unchecked => {
+                let mut fields = Map::new();
+                fields.insert(
+                    "PublicKey".into(),
+                    json!(hex::encode_upper(SigningKey::verifying_key(&master))),
+                );
+                fields.insert(
+                    "SigningPubKey".into(),
+                    json!(hex::encode_upper(SigningKey::verifying_key(&signing))),
+                );
+                fields.insert("Sequence".into(), json!(sequence));
+                let data = manifest::manifest_signing_data(&Value::Object(fields.clone()))?;
+                let signature = SigningKey::sign_signing_data(&signing, &data)?;
+                let master_signature = SigningKey::sign_signing_data(&master, &data)?;
+                fields.insert("Signature".into(), json!(hex::encode_upper(signature)));
+                fields.insert(
+                    "MasterSignature".into(),
+                    json!(hex::encode_upper(master_signature)),
+                );
+                (
+                    encode_transaction_json(&Value::Object(fields))?,
+                    Some(e.to_string()),
+                )
+            }
+            Err(e) => return Err(e.into()),
+        };
+    let master_key = hex::decode(
+        manifest::decode_manifest(&manifest_bytes)?
+            .get("PublicKey")
+            .and_then(Value::as_str)
+            .ok_or("the manifest has no PublicKey")?,
+    )?;
+    let publisher_key = manifest::manifest_key_name(&master_key);
+    let blob = serde_json::to_vec(&list)?;
+    let signature = SigningKey::sign_signing_data(&signing, &blob)?;
+    let signature_verifies = xrpl_core::crypto::verify_signing_data(
+        SigningKey::verifying_key(&signing),
+        &blob,
+        &signature,
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .saturating_sub(RIPPLE_EPOCH_UNIX);
+    // The keys in sorted order, so the document reads the same with or without serde_json's
+    // preserve_order.
+    let mut vl = Map::new();
+    vl.insert("blob".into(), json!(base64(&blob)));
+    vl.insert("manifest".into(), json!(base64(&manifest_bytes)));
+    vl.insert(
+        "public_key".into(),
+        json!(hex::encode_upper(&publisher_key)),
+    );
+    vl.insert("signature".into(), json!(hex::encode_upper(&signature)));
+    vl.insert("version".into(), json!(1));
+    Ok(json!({
+        "vl": vl,
+        "publisher_key": hex::encode_upper(&publisher_key),
+        "publisher_key_len": publisher_key.len(),
+        "manifest_len": manifest_bytes.len(),
+        "blob_len": blob.len(),
+        "signature_len": signature.len(),
+        "verify": manifest::verify_manifest(&manifest_bytes)? && signature_verifies,
+        "expired": expiration <= now,
+        "unchecked": unchecked,
+        "sdk_refused": sdk_refused,
     }))
 }
 
@@ -4131,12 +4249,13 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
                 "signing_entry_index": keylet::manifest(signing.public_key()).to_string(),
             }))
         }
+        "vl-sign" => vl_sign(args),
         other => Err(format!(
             "unknown command {other}: keygen | derive | sign | msign | verify | sign-ref | \
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
              multisign | encode | batch-signers | channel-claim | claim-verify | validator-token | \
-             manifest-revoke | uov-* | falcon-* | mldsa65-* | slhdsa-*"
+             manifest-revoke | vl-sign | uov-* | falcon-* | mldsa65-* | slhdsa-*"
         )
         .into()),
     }
