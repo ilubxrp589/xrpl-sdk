@@ -3786,6 +3786,16 @@ mod tests {
         assert_eq!(fee, "200000");
         assert!(calls.contains(&"server_state".to_string()));
         assert_eq!(fee_of(mock("10"), tx("AMMCreate"), 3).await.0, "200000");
+        // AlphaNet c755b98's QuantumRecover: one owner reserve too.
+        assert_eq!(
+            fee_of(mock("10"), tx("QuantumRecover"), 0).await.0,
+            "200000"
+        );
+        // Its ConfidentialMPTMigrate: 35 base fees.
+        assert_eq!(
+            fee_of(mock("10"), tx("ConfidentialMPTMigrate"), 0).await.0,
+            "350"
+        );
         // An escalated open ledger (2.5 times the base fee) scales the reserve.
         assert_eq!(fee_of(mock("25"), tx("AccountDelete"), 0).await.0, "500000");
         // 100 bytes of fulfillment: 1 + 32 + 6 base fees.

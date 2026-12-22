@@ -381,6 +381,47 @@
 //!
 //! The seeds come only on standard input; no line written, and no error,
 //! holds one.
+//!
+//! AlphaNet's `c755b98` (XRPLF's `xrplf/paychan-key-move`,
+//! `xrplf/quantum-sunset` and `xrplf/confidential-balance-move`), under
+//! AlphaNet's numbering (the options' or AlphaNet's own). Every seed and
+//! secret comes on standard input only, and none is printed; a file of a
+//! program's input (secret) is written new, 0600:
+//!
+//! ```text
+//! ... -- rotate-sign <key type> '<tx json>'  PaymentChannelRotate, checked and signed;
+//!                                            stdin: the channel source's seed
+//! ... -- recover-binding '<tx json>' [--server-network-id N]
+//!                                            QuantumRecover's binding (the network ID: the
+//!                                            option, else NetworkID, else --network-id's, else 0)
+//! ... -- recover-input <secp256k1|ed25519|ed25519-secret> '<tx json>' --out <path>
+//!                      [--server-network-id N]
+//!                                            the seed proof program's input (form, witness,
+//!                                            binding: 49 or 65 bytes); stdin: the old key's
+//!                                            family seed (or 64 hex digits of an Ed25519
+//!                                            secret); answers the account it proves
+//! ... -- recover-sign <key type> '<tx json>' --proof <receipt file> [--owner-reserve drops]
+//!                     [--server-network-id N]
+//!                                            QuantumRecover with that ZKProof, priced at one
+//!                                            owner reserve, checked and signed by Account's
+//!                                            master key; stdin: Account's seed; with
+//!                                            zk-receipts, proof_check is the receipt's check
+//! ... -- recover-verify <binding hex> --proof <receipt file>     (zk-receipts)
+//! ... -- migrate-binding '<tx json>' '<MPToken>' '<MPTokenIssuance>'
+//! ... -- migrate-witness '<tx json>' '<MPToken>' '<MPTokenIssuance>' --out <path>
+//!                                            (lattice) a new lattice key, the whole EC balance
+//!                                            encrypted to it and to the issuer, the key's
+//!                                            register proof (context 254), and the migrate
+//!                                            program's input: 28,357 public bytes, then 3,568
+//!                                            secret ones; stdin: {"lattice_secret": <64 hex>,
+//!                                            "ec_secret": <64 hex>, "spending": n, "inbox": n}
+//! ... -- migrate-sign <key type> '<tx json>' --receipt <file> --register-proof <hex|@file>
+//!                     [--base-fee drops] [--mptoken '<MPToken>' --issuance '<Issuance>']
+//!                                            ConfidentialMPTMigrate: ZKProof = the receipt
+//!                                            and the register proof, 35 base fees, checked
+//!                                            (lattice) and signed; stdin: Account's seed
+//! ... -- migrate-verify <binding hex> --receipt <file>           (zk-receipts)
+//! ```
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -3877,6 +3918,30 @@ mod lattice_mode {
     }
 }
 
+/// The commands of AlphaNet's `c755b98` key moves and balance move
+/// (`rotate-*`, `recover-*`, `migrate-*`): declared here, not built yet.
+mod catchup_mode {
+    use super::Result;
+    use serde_json::Value;
+
+    /// The commands this module runs, and whether each reads standard input.
+    pub(super) const COMMANDS: [(&str, bool); 9] = [
+        ("rotate-sign", true),
+        ("recover-binding", false),
+        ("recover-input", true),
+        ("recover-sign", true),
+        ("recover-verify", false),
+        ("migrate-binding", false),
+        ("migrate-witness", true),
+        ("migrate-sign", true),
+        ("migrate-verify", false),
+    ];
+
+    pub(super) fn run(cmd: &str, _args: &[String], _input: &str) -> Result<Value> {
+        Err(format!("{cmd}: not built yet").into())
+    }
+}
+
 /// Where a command's transaction JSON is, for the commands that encode one.
 fn tx_json_arg(cmd: &str) -> Option<usize> {
     match cmd {
@@ -3951,6 +4016,19 @@ fn run_command(args: &[String]) -> Result<Value> {
         };
         #[cfg(not(feature = "passkey"))]
         return Err(format!("{cmd}: the passkey commands need --features passkey").into());
+    }
+    if let Some((_, reads_stdin)) = catchup_mode::COMMANDS.iter().find(|(c, _)| *c == cmd) {
+        // AlphaNet's c755b98: the numbering the options chose, else AlphaNet's own. Seeds and
+        // secrets come on standard input only.
+        let mut input = zeroize::Zeroizing::new(String::new());
+        if *reads_stdin {
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+        }
+        let rest = args.get(1..).unwrap_or_default();
+        return match &chosen {
+            Some(defs) => defs.scope(|| catchup_mode::run(&cmd, rest, &input)),
+            None => Definitions::alphanet().scope(|| catchup_mode::run(&cmd, rest, &input)),
+        };
     }
     if cmd == "bulk-sign" {
         // The seeds and transactions come on standard input; the signed blobs go out as lines.
@@ -6763,6 +6841,676 @@ mod tests {
             let (out, summary) = signed(&["secp256k1"], &[]);
             assert!(out.is_empty());
             assert_eq!(summary["signed"], json!(0));
+        }
+    }
+
+    /// AlphaNet's `c755b98` commands (`rotate-*`, `recover-*`, `migrate-*`):
+    /// seeds and secrets on standard input only. XRPLF's own vectors where
+    /// they exist: the bindings and accounts of `SeedProof.cpp`, the proof
+    /// files of `src/tests/libxrpl/protocol/data/` and the receipt of
+    /// `MigrateProofVectors.cpp` (fetched by `scripts/fetch-zk-vectors.sh`,
+    /// checked by SHA-256).
+    mod c755b98 {
+        use super::super::catchup_mode;
+        use super::{ok, text, Result};
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+
+        /// XRPLF's public test seed (`SeedProof.cpp`): its secp256k1 key is
+        /// rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh, its Ed25519 key
+        /// rGWrZyQqhTp9Xu7G5Pkayo7bXjH4k4QYpf.
+        const SEED: &str = "snoPBrXtMeMyMHUVTgbuqAfg1SUTb";
+        const OWNER: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        const ACCOUNT: &str = "rhyKhUprSx9a4hNyaEkqnH6Si6Bz8rBt67";
+        const ED25519_ACCOUNT: &str = "rGWrZyQqhTp9Xu7G5Pkayo7bXjH4k4QYpf";
+        const SECP_BINDING: &str =
+            "521BD411451247C984C65C3C1778DDC4C7F5492992E7424978CDE965072C4267";
+        const ED_BINDING: &str = "87A1114D52505A264AC204B5A07B80E462E525488208C1DE469416315E36E52D";
+        const SECRET_BINDING: &str =
+            "A1C2FEEA55B2F5E618906C8418A6A15660AA336E2329A8E94400597E764130BB";
+
+        fn run(args: &[&str], input: &str) -> Result<Value> {
+            let argv: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            xrpl_core::codec::definitions::Definitions::alphanet()
+                .scope(|| catchup_mode::run(args[0], &argv, input))
+        }
+
+        fn temp(name: &str) -> std::path::PathBuf {
+            let p = std::env::temp_dir()
+                .join(format!("pq-referee-c755b98-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            p
+        }
+
+        /// A recover's fields for a binding: XRPLF's vectors use network 0, sequence 10.
+        fn recover_tx(owner: &str, account: &str) -> String {
+            json!({"TransactionType": "QuantumRecover", "Owner": owner, "Account": account,
+                   "Sequence": 10})
+            .to_string()
+        }
+
+        #[test]
+        fn recover_binding_is_xrplfs() {
+            for (owner, account, binding) in [
+                (OWNER, ACCOUNT, SECP_BINDING),
+                ("rPMh7Pi9ct699iZUTWaytJUoHcJ7cgyziK", ACCOUNT, ED_BINDING),
+                (
+                    ED25519_ACCOUNT,
+                    "rshhxAoaNhfqzBupwXQZZ4AQ5FCcp9W1hx",
+                    SECRET_BINDING,
+                ),
+            ] {
+                let tx = recover_tx(owner, account);
+                let v = run(&["recover-binding", &tx, "--server-network-id", "0"], "").unwrap();
+                assert_eq!(text(&v, "binding"), binding);
+            }
+            // The network ID is in it: AlphaNet's gives another binding.
+            let mut tx: Value = serde_json::from_str(&recover_tx(OWNER, ACCOUNT)).unwrap();
+            tx["NetworkID"] = json!(24100);
+            let v = run(&["recover-binding", &tx.to_string()], "").unwrap();
+            assert_eq!(v["network_id"], json!(24100));
+            assert_ne!(text(&v, "binding"), SECP_BINDING);
+        }
+
+        #[test]
+        fn recover_input_is_the_programs_input_and_shows_no_secret() {
+            let tx = recover_tx(OWNER, ACCOUNT);
+            for (kt, secret, form, account, len) in [
+                ("secp256k1", SEED, 0, OWNER, 49),
+                ("ed25519", SEED, 1, ED25519_ACCOUNT, 49),
+                (
+                    "ed25519-secret",
+                    "93D09224D09221B8845E7A9772E0D6259CD01029C557CD95978CC674E0192B25",
+                    2,
+                    ED25519_ACCOUNT,
+                    65,
+                ),
+            ] {
+                let path = temp(&format!("input-{kt}"));
+                let p = path.to_str().unwrap();
+                let v = run(
+                    &[
+                        "recover-input",
+                        kt,
+                        &tx,
+                        "--out",
+                        p,
+                        "--server-network-id",
+                        "0",
+                    ],
+                    secret,
+                )
+                .unwrap();
+                assert!(!v.to_string().contains(secret), "no secret in {v}");
+                assert_eq!(text(&v, "proven_account"), account, "{kt}");
+                assert_eq!(v["form"], json!(form));
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(bytes.len(), len);
+                assert_eq!(bytes[0], form);
+                assert_eq!(hex::encode_upper(&bytes[len - 32..]), SECP_BINDING);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                // Never over an existing file.
+                assert!(run(&["recover-input", kt, &tx, "--out", p], secret).is_err());
+                std::fs::remove_file(&path).unwrap();
+            }
+            // The witness of a seed is its 16 bytes of entropy.
+            let path = temp("input-entropy");
+            run(
+                &[
+                    "recover-input",
+                    "secp256k1",
+                    &tx,
+                    "--out",
+                    path.to_str().unwrap(),
+                ],
+                SEED,
+            )
+            .unwrap();
+            let seed = xrpl_core::crypto::Seed::from_base58(SEED).unwrap();
+            assert_eq!(&std::fs::read(&path).unwrap()[1..17], seed.as_bytes());
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        #[test]
+        fn recover_sign_prices_checks_and_signs_with_accounts_master_key() {
+            let seed = text(&ok(&["keygen"]), "seed");
+            let address = text(&ok(&["keys-as", &seed, "dilithium"]), "address");
+            let proof = temp("proof");
+            std::fs::write(&proof, vec![7u8; 1000]).unwrap();
+            let tx = json!({"Account": address, "Owner": OWNER, "Sequence": 4,
+                            "NetworkID": 24100})
+            .to_string();
+            let p = proof.to_str().unwrap();
+            let v = run(
+                &[
+                    "recover-sign",
+                    "dilithium",
+                    &tx,
+                    "--proof",
+                    p,
+                    "--owner-reserve",
+                    "200000",
+                ],
+                &seed,
+            )
+            .unwrap();
+            assert!(!v.to_string().contains(&seed));
+            assert_eq!(v["tx_json"]["TransactionType"], "QuantumRecover");
+            assert_eq!(v["tx_json"]["Fee"], "200000");
+            assert_eq!(v["proof_len"], json!(1000));
+            assert_eq!(v["check_with_own_key"], "Valid");
+            let binding = text(
+                &run(&["recover-binding", &v["tx_json"].to_string()], "").unwrap(),
+                "binding",
+            );
+            assert_eq!(text(&v, "binding"), binding);
+            #[cfg(feature = "zk-receipts")]
+            assert_eq!(v["proof_check"]["refusal"], "Kind"); // 07 07 07 07 is no receipt
+            #[cfg(not(feature = "zk-receipts"))]
+            assert!(v["proof_check"].is_null());
+            // A classical signer is retired; a key that is not Account's own is not its master.
+            let e = run(
+                &[
+                    "recover-sign",
+                    "ed25519",
+                    &tx,
+                    "--proof",
+                    p,
+                    "--owner-reserve",
+                    "1",
+                ],
+                SEED,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("tefKEY_RETIRED"), "{e}");
+            let other = text(&ok(&["keygen"]), "seed");
+            let e = run(
+                &[
+                    "recover-sign",
+                    "dilithium",
+                    &tx,
+                    "--proof",
+                    p,
+                    "--owner-reserve",
+                    "1",
+                ],
+                &other,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("tefBAD_AUTH") && !e.contains(&other), "{e}");
+            // Without a Fee, the owner reserve is needed.
+            assert!(run(&["recover-sign", "dilithium", &tx, "--proof", p], &seed).is_err());
+            std::fs::remove_file(&proof).unwrap();
+        }
+
+        #[test]
+        fn rotate_sign_checks_and_signs() {
+            let tx = json!({"Account": OWNER, "Sequence": 4, "Fee": "10", "NetworkID": 24100,
+                "Channel": "5DB01B7FFED6B67E6B0414DED11E051D2EE2B7619CE0EAA6286D67A3A4D5BDB3",
+                "PublicKey": "ED01FA53FA5A7E77798F882ECE20B1ABC00BB358A9E55A202D0D0676BD0CE37A63"});
+            let v = run(&["rotate-sign", "secp256k1", &tx.to_string()], SEED).unwrap();
+            assert_eq!(v["tx_json"]["TransactionType"], "PaymentChannelRotate");
+            assert_eq!(v["check_with_own_key"], "Valid");
+            assert!(text(&v, "tx_blob").starts_with("1200C7"));
+            assert!(!v.to_string().contains(SEED));
+            let mut zero = tx.clone();
+            zero["Channel"] = json!("00".repeat(32));
+            let e = run(&["rotate-sign", "secp256k1", &zero.to_string()], SEED).unwrap_err();
+            assert!(e.to_string().contains("temMALFORMED"), "{e}");
+            // The seed comes on standard input, one of it.
+            assert!(run(&["rotate-sign", "secp256k1", &tx.to_string()], "").is_err());
+        }
+
+        /// The vectors of XRPLF's tests, from `tests/vectors/zk` (fetched by
+        /// `scripts/fetch-zk-vectors.sh`), each checked by its SHA-256; `None`
+        /// when not fetched, unless `XRPL_ZK_VECTORS=required`.
+        #[allow(dead_code)]
+        pub(super) fn vector(name: &str) -> Option<Vec<u8>> {
+            const SHA256: [(&str, &str); 9] = [
+                (
+                    "seed-proof-composite.bin",
+                    "75b151b48a585ded5790fa6f23d7826337a1dc4d98cd9b934fdf8d6aec2ab403",
+                ),
+                (
+                    "seed-proof-ed25519.bin",
+                    "6204688f73a833614acab7d35d8eb679b92e9259df7052eb4d3b107237d305cd",
+                ),
+                (
+                    "seed-proof-ed25519-secret.bin",
+                    "44ab826ee0901301d21be0b6e57d9aee6a08d9c7b552088dc9d5a227ee63881a",
+                ),
+                (
+                    "seed-proof-exit-code.bin",
+                    "7c45cce9601a7f3cf6b30c9a18f4545024cea9096540fcf3617ab79e0deb49ce",
+                ),
+                (
+                    "seed-proof-fake.bin",
+                    "b9a598efa271e2208cc6d9bc31a0502045e3fc9b2cd95985787b2235f54a6186",
+                ),
+                (
+                    "seed-proof-groth16.bin",
+                    "214b6481b86c83a5d667406f849e6718c645fe6f06a754a99f0943eec624c62c",
+                ),
+                (
+                    "seed-proof-other-program.bin",
+                    "59a2ec366a0227ed6fa127794e79bc1e8d8ba8291c8648b8f7d3a7a86cce265c",
+                ),
+                (
+                    "seed-proof-secp256k1.bin",
+                    "f44f7fc9801cd6613c77674887fd1e2e9cb102cd76fb34bb2da6f76239beceb2",
+                ),
+                (
+                    "MigrateProofVectors.cpp",
+                    "d2524abacc36fef79002144f98785a8ac86b689fa713eeccfedabc2c239e51e7",
+                ),
+            ];
+            let want = SHA256
+                .iter()
+                .find(|v| v.0 == name)
+                .expect("a known vector")
+                .1;
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/zk/");
+            match std::fs::read(format!("{path}{name}")) {
+                Ok(bytes) => {
+                    assert_eq!(
+                        hex::encode(Sha256::digest(&bytes)),
+                        want,
+                        "{name} is XRPLF's"
+                    );
+                    Some(bytes)
+                }
+                Err(_) if std::env::var("XRPL_ZK_VECTORS").as_deref() == Ok("required") => {
+                    panic!("{name}: run scripts/fetch-zk-vectors.sh")
+                }
+                Err(_) => {
+                    eprintln!("skipped: {name} not fetched (scripts/fetch-zk-vectors.sh)");
+                    None
+                }
+            }
+        }
+
+        #[cfg(feature = "zk-receipts")]
+        mod zk {
+            use super::*;
+
+            /// recover-verify of these bytes against a binding: the check's answer.
+            fn verify(proof: &[u8], binding: &str) -> Value {
+                let path = temp(&format!(
+                    "verify-{}",
+                    hex::encode(&Sha256::digest(proof)[..6])
+                ));
+                std::fs::write(&path, proof).unwrap();
+                let v = run(
+                    &["recover-verify", binding, "--proof", path.to_str().unwrap()],
+                    "",
+                )
+                .unwrap();
+                std::fs::remove_file(&path).unwrap();
+                v["proof_check"].clone()
+            }
+
+            fn refusal(proof: &[u8], binding: &str) -> String {
+                let v = verify(proof, binding);
+                assert_eq!(v["verified"], json!(false), "{v}");
+                text(&v, "refusal")
+            }
+
+            /// SeedProof.cpp, case by case: each accepted proof names its account; each
+            /// refused one is refused by the check xrpld's verifier names.
+            #[test]
+            fn seed_proofs_are_judged_as_xrplf_judges_them() {
+                let Some(secp) = vector("seed-proof-secp256k1.bin") else {
+                    return;
+                };
+                for (name, binding, account) in [
+                    ("seed-proof-secp256k1.bin", SECP_BINDING, OWNER),
+                    ("seed-proof-ed25519.bin", ED_BINDING, ED25519_ACCOUNT),
+                    (
+                        "seed-proof-ed25519-secret.bin",
+                        SECRET_BINDING,
+                        ED25519_ACCOUNT,
+                    ),
+                ] {
+                    let mut proof = vector(name).unwrap();
+                    let v = verify(&proof, binding);
+                    assert_eq!(v["verified"], json!(true), "{name}: {v}");
+                    assert_eq!(v["account"], json!(account), "{name}");
+                    // One flipped byte in the middle: the seal no longer holds.
+                    let mid = proof.len() / 2;
+                    proof[mid] ^= 1;
+                    assert_eq!(refusal(&proof, binding), "Seal", "{name}");
+                }
+                assert_eq!(refusal(&secp, ED_BINDING), "Binding");
+                assert_eq!(
+                    refusal(
+                        &vector("seed-proof-other-program.bin").unwrap(),
+                        "1F2A0B5F2DB3D0F3E8E5B7A0C2B8B0E8B5B0A0F1A2B3C4D5E6F708192A3B4C5D"
+                    ),
+                    "Seal"
+                );
+                // A composite receipt is above the size limit; Groth16 and fake are other kinds.
+                assert_eq!(
+                    refusal(&vector("seed-proof-composite.bin").unwrap(), SECP_BINDING),
+                    "Size"
+                );
+                assert_eq!(
+                    refusal(&vector("seed-proof-groth16.bin").unwrap(), SECP_BINDING),
+                    "Kind"
+                );
+                assert_eq!(
+                    refusal(&vector("seed-proof-fake.bin").unwrap(), SECP_BINDING),
+                    "Kind"
+                );
+                assert_eq!(
+                    refusal(&vector("seed-proof-exit-code.bin").unwrap(), SECP_BINDING),
+                    "ExitCode"
+                );
+                // The size limit: padded to 245,663 bytes it still verifies, one more does not.
+                let mut padded = secp.clone();
+                padded.resize(245_663, 0);
+                assert_eq!(verify(&padded, SECP_BINDING)["verified"], json!(true));
+                padded.push(0);
+                assert_eq!(refusal(&padded, SECP_BINDING), "Size");
+            }
+
+            /// The cases XRPLF builds in the test itself: no vector needed.
+            #[test]
+            fn built_refusals_are_xrplfs() {
+                // A succinct receipt whose seal claims 2^62 words.
+                let mut prefix = vec![0u8; 76];
+                prefix[0] = 1;
+                prefix[11] = 0x40;
+                assert_eq!(refusal(&prefix, SECP_BINDING), "Decode");
+                // Composite receipts nested as deep as the limit allows: refused by the kind
+                // before the decode, so the stack never overflows.
+                let mut level = [0u8; 20];
+                level[12] = 1;
+                let mut nested = level.repeat(245_663 / 20);
+                nested.resize(245_663, 0);
+                assert_eq!(refusal(&nested, SECP_BINDING), "Kind");
+                assert_eq!(refusal(&[], SECP_BINDING), "Size");
+            }
+
+            /// The receipt of MigrateProofVectors.cpp and its binding.
+            fn migrate_vector() -> Option<(Vec<u8>, String)> {
+                let text = String::from_utf8(vector("MigrateProofVectors.cpp")?).unwrap();
+                let quoted = |from: &str| -> String {
+                    let start = text.find(from).unwrap();
+                    let end = start + text[start..].find(';').unwrap();
+                    text[start..end]
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .collect::<Vec<_>>()
+                        .concat()
+                };
+                let binding = quoted("kMigrateBindingProof =");
+                let receipt = super::super::unbase64(&quoted("kMigrateReceiptProof ="));
+                Some((receipt, binding))
+            }
+
+            fn migrate_verify(receipt: &[u8], binding: &str) -> bool {
+                let path = temp(&format!(
+                    "receipt-{}",
+                    hex::encode(&Sha256::digest(receipt)[..6])
+                ));
+                std::fs::write(&path, receipt).unwrap();
+                let v = run(
+                    &[
+                        "migrate-verify",
+                        binding,
+                        "--receipt",
+                        path.to_str().unwrap(),
+                    ],
+                    "",
+                )
+                .unwrap();
+                std::fs::remove_file(&path).unwrap();
+                v["receipt_check"]["verified"].as_bool().unwrap()
+            }
+
+            /// MigrateProof.cpp, case by case.
+            #[test]
+            fn the_migrate_receipt_is_judged_as_xrplf_judges_it() {
+                let Some((receipt, binding)) = migrate_vector() else {
+                    return;
+                };
+                assert_eq!(receipt.len(), 223_290);
+                assert!(migrate_verify(&receipt, &binding));
+                for at in [0, 100, receipt.len() / 2, receipt.len() - 1] {
+                    let mut bad = receipt.clone();
+                    bad[at] ^= 1;
+                    assert!(!migrate_verify(&bad, &binding), "byte {at}");
+                }
+                for at in [0, 31] {
+                    let mut other = hex::decode(&binding).unwrap();
+                    other[at] ^= 1;
+                    assert!(
+                        !migrate_verify(&receipt, &hex::encode(other)),
+                        "binding byte {at}"
+                    );
+                }
+                let mut shorter = receipt.clone();
+                shorter.pop();
+                assert!(!migrate_verify(&shorter, &binding));
+                let mut longer = receipt.clone();
+                longer.push(0);
+                assert!(!migrate_verify(&longer, &binding));
+                assert!(!migrate_verify(&[], &binding));
+                assert!(!migrate_verify(&vec![0u8; 8_134_326], &binding));
+                assert!(!migrate_verify(&vec![0u8; 223_290], &binding));
+                assert!(!migrate_verify(&vec![0xFFu8; 223_290], &binding));
+                let mut level = [0u8; 20];
+                level[12] = 1;
+                let mut nested = level.repeat(223_290 / 20);
+                nested.resize(223_290, 0);
+                assert!(!migrate_verify(&nested, &binding));
+            }
+        }
+
+        #[cfg(feature = "lattice")]
+        mod migrate {
+            use super::*;
+            use k256::elliptic_curve::sec1::ToSec1Point;
+            use k256::{ProjectivePoint, Scalar};
+            use xrpl_core::lattice::keys::{encrypt_with, Randomness, SecretKey};
+            use xrpl_core::lattice::{verify, wire};
+
+            const HOLDER: &str = "rhyKhUprSx9a4hNyaEkqnH6Si6Bz8rBt67";
+
+            fn point(p: ProjectivePoint) -> Vec<u8> {
+                k256::PublicKey::from_affine(p.to_affine())
+                    .unwrap()
+                    .to_sec1_point(true)
+                    .as_bytes()
+                    .to_vec()
+            }
+
+            /// An EC ciphertext of `m` under x·G with the randomness r.
+            fn ec_ciphertext(m: u64, x: &Scalar, r: u64) -> String {
+                let c1 = ProjectivePoint::GENERATOR * Scalar::from(r);
+                let c2 = ProjectivePoint::GENERATOR * Scalar::from(m) + c1 * *x;
+                hex::encode_upper([point(c1), point(c2)].concat())
+            }
+
+            /// An issuance (sequence 7 of OWNER) with a lattice issuer key, and HOLDER's
+            /// MPToken with an EC key and 300 + 200 in EC ciphertexts.
+            fn ledger(x: &Scalar, issuer: &SecretKey) -> (Value, Value, Value) {
+                let id = xrpl_core::address::decode_account_id(OWNER).unwrap();
+                let issuance_id = format!("00000007{}", hex::encode_upper(id));
+                let issuance = json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": OWNER,
+                    "IssuerEncryptionKey": hex::encode_upper(issuer.public_key().encode())});
+                let mptoken = json!({"LedgerEntryType": "MPToken", "Account": HOLDER,
+                    "MPTokenIssuanceID": issuance_id,
+                    "HolderEncryptionKey": hex::encode_upper(point(ProjectivePoint::GENERATOR * *x)),
+                    "ConfidentialBalanceSpending": ec_ciphertext(300, x, 11),
+                    "ConfidentialBalanceInbox": ec_ciphertext(200, x, 12),
+                    "ConfidentialBalanceVersion": 4});
+                let tx = json!({"Account": HOLDER, "MPTokenIssuanceID": issuance_id,
+                    "Sequence": 21, "NetworkID": 24100});
+                (tx, mptoken, issuance)
+            }
+
+            #[test]
+            fn migrate_witness_writes_the_input_the_program_checks() {
+                let x = Scalar::from(0x1234_5678_9ABC_DEF0u64);
+                let x_hex = hex::encode(x.to_bytes());
+                let issuer = SecretKey::from_seed(&[3; 32]);
+                let (tx, mptoken, issuance) = ledger(&x, &issuer);
+                let lattice_secret = "11".repeat(32);
+                let secrets = json!({"lattice_secret": lattice_secret, "ec_secret": x_hex,
+                                     "spending": 300, "inbox": 200})
+                .to_string();
+                let out = temp("migrate-input");
+                let o = out.to_str().unwrap();
+                let (t, m, i) = (tx.to_string(), mptoken.to_string(), issuance.to_string());
+                let v = run(&["migrate-witness", &t, &m, &i, "--out", o], &secrets).unwrap();
+                let shown = v.to_string();
+                assert!(!shown.contains(&x_hex) && !shown.contains(&lattice_secret));
+                assert_eq!(v["public_input_len"], json!(28_357));
+                assert_eq!(v["secret_input_len"], json!(3_568));
+                let input = std::fs::read(&out).unwrap();
+                std::fs::remove_file(&out).unwrap();
+                assert_eq!(input.len(), 28_357 + 3_568);
+                let (public, secret) = input.split_at(28_357);
+
+                // The binding is SHA-256 of the domain and the public part, and the
+                // transaction's own (migrate-binding, from the ledger entries).
+                let binding = Sha256::new()
+                    .chain_update(b"XRPL-ConfidentialMPTMigrate-v1")
+                    .chain_update(public)
+                    .finalize();
+                assert_eq!(text(&v, "binding"), hex::encode_upper(binding));
+                let filled = v["tx_json"].to_string();
+                let again = run(&["migrate-binding", &filled, &m, &i], "").unwrap();
+                assert_eq!(text(&again, "binding"), text(&v, "binding"));
+
+                // The secret part: x, the two amounts, and ternary randomness that makes
+                // the transaction's encryption again, byte for byte.
+                assert_eq!(&secret[..32], &x.to_bytes()[..]);
+                assert_eq!(&secret[32..40], &300u64.to_le_bytes());
+                assert_eq!(&secret[40..48], &200u64.to_le_bytes());
+                let coefficients: Vec<i64> = secret[48..]
+                    .iter()
+                    .map(|b| i64::from(i8::from_le_bytes([*b])))
+                    .collect();
+                assert!(coefficients.iter().all(|c| (-1..=1).contains(c)));
+                let (r, rest) = coefficients.split_at(25 * 64);
+                let (eu, y) = rest.split_at(28 * 64);
+                let holder = SecretKey::from_seed(&[0x11; 32]);
+                let mut message = wire::amount_message(500);
+                for c in &mut message {
+                    *c += 23;
+                }
+                let again = encrypt_with(
+                    &[&holder.public_key(), &issuer.public_key()],
+                    &message,
+                    &Randomness::new(r.to_vec(), eu.to_vec(), y.to_vec()).unwrap(),
+                )
+                .unwrap()
+                .encode();
+                let joined = format!(
+                    "{}{}",
+                    text(&v["tx_json"], "HolderEncryptedAmount"),
+                    text(&v["tx_json"], "IssuerEncryptedAmount")
+                );
+                assert_eq!(hex::encode_upper(&again), joined);
+                // The holder decrypts the whole balance; so does the issuer.
+                let enc = wire::decode_encryption(&again, 2).unwrap();
+                assert_eq!(
+                    holder
+                        .decrypt(&wire::part_of(&enc, 0).unwrap())
+                        .balance_value(),
+                    500
+                );
+                assert_eq!(
+                    issuer
+                        .decrypt(&wire::part_of(&enc, 1).unwrap())
+                        .balance_value(),
+                    500
+                );
+
+                // The register proof of the new key, under type 254's context.
+                let proof = hex::decode(text(&v, "register_proof")).unwrap();
+                let context: [u8; 32] = hex::decode(text(&v, "register_context"))
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                assert!(verify::register(&proof, &context, &holder.public_key()));
+
+                // Signed with a receipt of the right length (no real one here: the prover is
+                // not this SDK's), it is a ConfidentialMPTMigrate the model takes.
+                let receipt = temp("receipt");
+                std::fs::write(&receipt, vec![0u8; 223_290]).unwrap();
+                let s = run(
+                    &[
+                        "migrate-sign",
+                        "secp256k1",
+                        &filled,
+                        "--receipt",
+                        receipt.to_str().unwrap(),
+                        "--register-proof",
+                        &text(&v, "register_proof"),
+                        "--mptoken",
+                        &m,
+                        "--issuance",
+                        &i,
+                    ],
+                    SEED,
+                )
+                .unwrap();
+                std::fs::remove_file(&receipt).unwrap();
+                assert_eq!(s["tx_json"]["TransactionType"], "ConfidentialMPTMigrate");
+                assert_eq!(s["fee_drops"], "350");
+                assert_eq!(s["receipt_len"], json!(223_290));
+                assert_eq!(s["check"]["binding"], v["binding"]);
+                #[cfg(feature = "zk-receipts")]
+                assert_eq!(s["check"]["receipt"]["verified"], json!(false));
+            }
+
+            #[test]
+            fn migrate_witness_refuses_what_the_program_would() {
+                let x = Scalar::from(77u64);
+                let issuer = SecretKey::from_seed(&[3; 32]);
+                let (tx, mptoken, issuance) = ledger(&x, &issuer);
+                let (t, m, i) = (tx.to_string(), mptoken.to_string(), issuance.to_string());
+                let out = temp("migrate-refused");
+                let o = out.to_str().unwrap();
+                for (secret, why) in [
+                    (
+                        json!({"lattice_secret": "11".repeat(32), "ec_secret": hex::encode(x.to_bytes()),
+                            "spending": 301, "inbox": 200}),
+                        "amounts",
+                    ),
+                    (
+                        json!({"lattice_secret": "11".repeat(32),
+                            "ec_secret": hex::encode(Scalar::from(78u64).to_bytes()),
+                            "spending": 300, "inbox": 200}),
+                        "HolderEncryptionKey",
+                    ),
+                    (
+                        json!({"ec_secret": hex::encode(x.to_bytes()), "spending": 300,
+                            "inbox": 200}),
+                        "lattice_secret",
+                    ),
+                ] {
+                    let e = run(
+                        &["migrate-witness", &t, &m, &i, "--out", o],
+                        &secret.to_string(),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                    assert!(e.contains(why), "{e}");
+                    assert!(!out.exists(), "nothing written");
+                }
+            }
         }
     }
 }

@@ -1,7 +1,9 @@
 //! The lattice confidential MPT transactions of XRPLF's
 //! `ConfidentialTransferLattice` amendment, against AlphaNet itself:
 //!
-//! - its live `server_definitions` (fetched 2026-12-14, hash `42FEACC3…`);
+//! - its live `server_definitions` (fetched 2026-12-14, hash `42FEACC3…`,
+//!   `5f17c29`; since 2026-12-21 the SDK bundles `c755b98`'s `2E6A6538…`,
+//!   which only adds to it);
 //! - XRPLF's lattice drill on AlphaNet (2026-12-11: 13 transactions, 7 of
 //!   them confidential, every one `tesSUCCESS`), kept as the `tx` answers
 //!   were recorded in `tests/vectors/lattice_drill_alphanet_2026-12-11.json`:
@@ -71,13 +73,14 @@ fn tx_of(d: &Value, name: &str) -> (Value, Value) {
     (tx, answer)
 }
 
-/// The definitions are AlphaNet's live answer: 42FEACC3, with the lattice
-/// fields.
+/// The definitions are AlphaNet's live answer: 2E6A6538 (`c755b98`; the
+/// drill ran under 42FEACC3, `5f17c29`, which it only adds to), with the
+/// lattice fields.
 #[test]
 fn the_alphanet_definitions_are_its_live_answer() {
     assert_eq!(
         ALPHANET_DEFINITIONS_HASH,
-        "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7"
+        "2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065"
     );
     let alphanet = Definitions::alphanet();
     assert_eq!(alphanet.hash(), Some(ALPHANET_DEFINITIONS_HASH));

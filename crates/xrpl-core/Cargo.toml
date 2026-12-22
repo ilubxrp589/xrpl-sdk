@@ -81,6 +81,9 @@ lattice = ["std", "dep:xrpl-lattice", "xrpl-lattice/std"]
 # Experimental and off by default; pure Rust (RustCrypto's `p256`, the same
 # `ecdsa` and `elliptic-curve` releases as `k256`).
 passkey = ["std", "dep:p256"]
+# The checks of the RISC Zero receipts of XRPLF's QuantumRecover and
+# ConfidentialMPTMigrate (AlphaNet c755b98): declared here, empty.
+zk-receipts = []
 
 [dependencies]
 serde = { workspace = true }

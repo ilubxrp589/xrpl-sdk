@@ -16,3 +16,6 @@ CLAUDE.md
 **/CLAUDE.md
 __pycache__/
 uov-oracle/target/
+
+# XRPLF zk test vectors: scripts/fetch-zk-vectors.sh fetches them (1.7 MB).
+crates/xrpl-core/tests/vectors/zk/
