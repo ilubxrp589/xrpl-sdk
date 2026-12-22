@@ -1,8 +1,10 @@
 //! Typed transactions: a struct for each of the 86 transaction types in
 //! `rippled` 3.5.0, generated from its own definitions (`formats.rs`), one
 //! for each of the three post-quantum transactions of XRPLF's branches
-//! ([`PQKeySet`], [`PublicKeySet`], [`SetManifest`]; [`POST_QUANTUM_NAMES`]),
-//! and [`Tx`] over all of them.
+//! ([`PQKeySet`], [`PublicKeySet`], [`SetManifest`]; [`POST_QUANTUM_NAMES`])
+//! and for the two key moves of AlphaNet's `c755b98`
+//! ([`PaymentChannelRotate`], [`QuantumRecover`]; [`KEY_MOVE_NAMES`]), and
+//! [`Tx`] over all of them.
 //!
 //! Each struct holds the fields every transaction has in [`Common`], then
 //! its own fields under `rippled`'s names. `new` takes the required ones;
@@ -43,6 +45,7 @@
 //! lenient: what does not fit stays available as [`Tx::Other`].
 
 mod formats;
+mod key_moves;
 #[cfg(feature = "lattice")]
 #[cfg_attr(docsrs, doc(cfg(feature = "lattice")))]
 pub mod lattice;
@@ -50,7 +53,22 @@ mod post_quantum;
 mod validate;
 
 pub use formats::*;
+pub use key_moves::*;
 pub use post_quantum::*;
+
+/// The key moves of AlphaNet's `c755b98`, typed here by hand
+/// ([`PaymentChannelRotate`], [`QuantumRecover`]).
+///
+/// ```
+/// use xrpl_core::transaction::models::{Tx, KEY_MOVE_NAMES};
+///
+/// for name in KEY_MOVE_NAMES {
+///     let tx = Tx::from_value(serde_json::json!({"TransactionType": name,
+///         "Account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}));
+///     assert!(!matches!(tx, Ok(Tx::Other(_))), "{name} is typed");
+/// }
+/// ```
+pub const KEY_MOVE_NAMES: &[&str] = &["PaymentChannelRotate", "QuantumRecover"];
 
 pub use crate::types::Asset;
 use crate::types::{Amount, Hash128, Hash192, Hash256};
@@ -1429,11 +1447,11 @@ macro_rules! tx_enum {
         }
     };
 }
-// `tx_enum` over `rippled`'s types and the post-quantum ones, which
-// `formats.rs` (generated from `rippled` 3.5.0) does not list.
+// `tx_enum` over `rippled`'s types, the post-quantum ones and the key moves,
+// which `formats.rs` (generated from `rippled` 3.5.0) does not list.
 macro_rules! with_post_quantum_types {
     ($($name:ident),*) => {
-        tx_enum!($($name,)* PQKeySet, PublicKeySet, SetManifest);
+        tx_enum!($($name,)* PQKeySet, PublicKeySet, SetManifest, PaymentChannelRotate, QuantumRecover);
     };
 }
 each_transaction_type!(with_post_quantum_types);

@@ -3919,10 +3919,16 @@ mod lattice_mode {
 }
 
 /// The commands of AlphaNet's `c755b98` key moves and balance move
-/// (`rotate-*`, `recover-*`, `migrate-*`): declared here, not built yet.
+/// (`rotate-*`, `recover-*`, `migrate-*`): every seed and secret on
+/// standard input, never on the command line; nothing secret printed.
 mod catchup_mode {
-    use super::Result;
-    use serde_json::Value;
+    use super::{arg, signed_json, typed_keys, Result};
+    use serde_json::{json, Value};
+    use xrpl_core::crypto::{sign_transaction, KeyType, Keypair, Seed};
+    use xrpl_core::transaction::cost::transaction_cost;
+    use xrpl_core::transaction::models::Tx;
+    use xrpl_core::transaction::{migrate, recover};
+    use zeroize::Zeroizing;
 
     /// The commands this module runs, and whether each reads standard input.
     pub(super) const COMMANDS: [(&str, bool); 9] = [
@@ -3937,8 +3943,583 @@ mod catchup_mode {
         ("migrate-verify", false),
     ];
 
-    pub(super) fn run(cmd: &str, _args: &[String], _input: &str) -> Result<Value> {
-        Err(format!("{cmd}: not built yet").into())
+    /// The positional arguments and the `--name value` options of a line.
+    struct Line {
+        positional: Vec<String>,
+        options: std::collections::HashMap<String, String>,
+    }
+
+    fn line(args: &[String]) -> Result<Line> {
+        let mut l = Line {
+            positional: Vec::new(),
+            options: std::collections::HashMap::new(),
+        };
+        let mut it = args.iter().skip(1);
+        while let Some(a) = it.next() {
+            match a.strip_prefix("--") {
+                Some(name) => {
+                    let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                    l.options.insert(name.to_owned(), value.clone());
+                }
+                None => l.positional.push(a.clone()),
+            }
+        }
+        Ok(l)
+    }
+
+    impl Line {
+        fn pos(&self, i: usize, what: &str) -> Result<String> {
+            arg(&self.positional, i, what)
+        }
+        fn opt(&self, name: &str) -> Option<&str> {
+            self.options.get(name).map(String::as_str)
+        }
+        fn number(&self, name: &str) -> Result<Option<u64>> {
+            self.opt(name)
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|_| format!("--{name} is a number").into())
+                })
+                .transpose()
+        }
+        /// The bytes of the file `--name` names.
+        fn file(&self, name: &str) -> Result<Vec<u8>> {
+            let path = self
+                .opt(name)
+                .ok_or_else(|| format!("--{name} <path> is needed"))?;
+            Ok(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)
+        }
+    }
+
+    fn tx_of(text: &str) -> Result<Value> {
+        let tx: Value = serde_json::from_str(text)?;
+        if !tx.is_object() {
+            return Err("the transaction is a JSON object".into());
+        }
+        Ok(tx)
+    }
+
+    fn set(tx: &mut Value, name: &str, value: Value) {
+        if let Some(obj) = tx.as_object_mut() {
+            obj.insert(name.into(), value);
+        }
+    }
+
+    /// The family seed on standard input (one line); never quoted back.
+    fn seed_line(input: &str) -> Result<Zeroizing<String>> {
+        let s = Zeroizing::new(input.trim().to_owned());
+        if s.is_empty() || s.contains(char::is_whitespace) {
+            return Err("standard input holds one family seed".into());
+        }
+        Ok(s)
+    }
+
+    /// The network ID the binding takes: `--server-network-id`, else the
+    /// transaction's `NetworkID`, else the network the numbering is bound to
+    /// (`--network-id`), else 0 (a server at or below 1024 that the
+    /// transaction does not name: give it).
+    fn network_id(l: &Line, tx: &Value) -> Result<u32> {
+        if let Some(n) = l.number("server-network-id")? {
+            return Ok(u32::try_from(n)?);
+        }
+        Ok(tx
+            .get("NetworkID")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| xrpl_core::codec::definitions::Definitions::active().network_id())
+            .unwrap_or(0))
+    }
+
+    /// A new file only its owner may read (0600); never over an existing one.
+    fn write_private(path: &str, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut f = open
+            .open(path)
+            .map_err(|e| format!("{path}: {e} (a secret file is never written over one)"))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Check the model, sign with `keys`, check the model again (now with
+    /// its `SigningPubKey`), and answer as `sign-as` does.
+    fn sign_checked(tx: &Value, keys: &Keypair) -> Result<Value> {
+        Tx::from_value(tx.clone())?.validate()?;
+        let signed = sign_transaction(tx, keys)?;
+        Tx::from_value(signed.clone())?.validate()?;
+        signed_json(&signed, &[keys.public_key().to_vec()])
+    }
+
+    /// The receipt check, when the SDK has it: `null` without `zk-receipts`.
+    #[cfg(feature = "zk-receipts")]
+    fn recover_check(proof: &[u8], binding: &[u8; 32]) -> Value {
+        match recover::verify(proof, binding) {
+            Ok(account) => json!({"verified": true,
+                "account": xrpl_core::address::encode_account_id(&account)}),
+            Err(refusal) => json!({"verified": false, "refusal": format!("{refusal:?}"),
+                "claimed_account": recover::read_account(proof).ok()
+                    .map(|a| xrpl_core::address::encode_account_id(&a))}),
+        }
+    }
+
+    #[cfg(not(feature = "zk-receipts"))]
+    fn recover_check(_proof: &[u8], _binding: &[u8; 32]) -> Value {
+        Value::Null
+    }
+
+    #[cfg(feature = "zk-receipts")]
+    fn migrate_check(receipt: &[u8], binding: &[u8; 32]) -> Value {
+        json!({"verified": migrate::verify_receipt(receipt, binding)})
+    }
+
+    #[cfg(not(feature = "zk-receipts"))]
+    fn migrate_check(_receipt: &[u8], _binding: &[u8; 32]) -> Value {
+        Value::Null
+    }
+
+    fn hex32(text: &str, what: &str) -> Result<[u8; 32]> {
+        Ok(hex::decode(text.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("{what} is 32 bytes, 64 hex digits"))?)
+    }
+
+    pub(super) fn run(cmd: &str, args: &[String], input: &str) -> Result<Value> {
+        let l = line(args)?;
+        match cmd {
+            "rotate-sign" => {
+                // rotate-sign <key type> '<tx json>'; stdin: the channel source's seed.
+                let (kt, tx) = (l.pos(0, "key type")?, tx_of(&l.pos(1, "tx json")?)?);
+                let seed = seed_line(input)?;
+                let mut tx = tx;
+                set(&mut tx, "TransactionType", json!("PaymentChannelRotate"));
+                sign_checked(&tx, &typed_keys(&seed, &kt)?)
+            }
+            "recover-binding" => {
+                // recover-binding '<tx json>' [--server-network-id N]
+                let tx = tx_of(&l.pos(0, "tx json")?)?;
+                let binding = recover::binding_for(&tx, network_id(&l, &tx)?)?;
+                Ok(json!({"binding": hex::encode_upper(binding),
+                          "network_id": network_id(&l, &tx)?}))
+            }
+            "recover-input" => {
+                // recover-input <secp256k1|ed25519|ed25519-secret> '<tx json>' --out <path>
+                //   [--server-network-id N]; stdin: the old key's family seed (or 64 hex digits of an
+                //   Ed25519 secret). Writes the program's input (form, witness, binding), 0600.
+                let (kt, tx) = (l.pos(0, "key type")?, tx_of(&l.pos(1, "tx json")?)?);
+                let out = l.opt("out").ok_or("--out <path> is needed")?;
+                let binding = recover::binding_for(&tx, network_id(&l, &tx)?)?;
+                let secret = seed_line(input)?;
+                let (form, witness, keys): (_, Zeroizing<Vec<u8>>, Keypair) = match kt.as_str() {
+                    "secp256k1" | "ed25519" => {
+                        let key_type = if kt == "ed25519" {
+                            KeyType::Ed25519
+                        } else {
+                            KeyType::Secp256k1
+                        };
+                        let seed = Seed::from_base58_with_type(&secret, key_type)?;
+                        let form = if kt == "ed25519" {
+                            recover::WitnessForm::Ed25519Seed
+                        } else {
+                            recover::WitnessForm::Secp256k1Seed
+                        };
+                        (
+                            form,
+                            Zeroizing::new(seed.as_bytes().to_vec()),
+                            Keypair::from_seed(&seed)?,
+                        )
+                    }
+                    "ed25519-secret" => {
+                        let bytes = Zeroizing::new(hex32(&secret, "an Ed25519 secret")?.to_vec());
+                        let keys = Keypair::from_private_key(KeyType::Ed25519, &bytes)?;
+                        (recover::WitnessForm::Ed25519Secret, bytes, keys)
+                    }
+                    other => {
+                        return Err(format!(
+                            "{other}: a seed proof is of a secp256k1 or ed25519 seed, or an \
+                             ed25519-secret"
+                        )
+                        .into())
+                    }
+                };
+                let bytes = recover::guest_input(form, &witness, &binding)?;
+                write_private(out, &bytes)?;
+                Ok(
+                    json!({"binding": hex::encode_upper(binding), "form": form.byte(),
+                          "input_len": bytes.len(), "proven_account": keys.classic_address(),
+                          "out": out}),
+                )
+            }
+            "recover-sign" => {
+                // recover-sign <key type> '<tx json>' --proof <path> [--server-network-id N]
+                //   [--owner-reserve drops]; stdin: Account's seed.
+                let (kt, mut tx) = (l.pos(0, "key type")?, tx_of(&l.pos(1, "tx json")?)?);
+                let proof = l.file("proof")?;
+                set(&mut tx, "TransactionType", json!("QuantumRecover"));
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proof)));
+                if tx.get("Fee").is_none() {
+                    let reserve = l
+                        .number("owner-reserve")?
+                        .ok_or("no Fee: --owner-reserve <drops> prices it (one owner reserve)")?;
+                    let fee = transaction_cost(&tx, 0)?.drops(0, reserve);
+                    set(&mut tx, "Fee", json!(fee.to_string()));
+                }
+                let binding = recover::binding_for(&tx, network_id(&l, &tx)?)?;
+                let seed = seed_line(input)?;
+                let mut answer = sign_checked(&tx, &typed_keys(&seed, &kt)?)?;
+                set(&mut answer, "binding", json!(hex::encode_upper(binding)));
+                set(&mut answer, "proof_len", json!(proof.len()));
+                set(&mut answer, "proof_check", recover_check(&proof, &binding));
+                Ok(answer)
+            }
+            "recover-verify" => {
+                // recover-verify <binding hex> --proof <path>
+                let binding = hex32(&l.pos(0, "binding")?, "the binding")?;
+                Ok(json!({"proof_check": recover_check(&l.file("proof")?, &binding)}))
+            }
+            "migrate-binding" => {
+                // migrate-binding '<tx json>' '<MPToken>' '<MPTokenIssuance>'
+                let tx = tx_of(&l.pos(0, "tx json")?)?;
+                let mptoken = entry(&l.pos(1, "the holder's MPToken")?)?;
+                let issuance = entry(&l.pos(2, "the MPTokenIssuance")?)?;
+                Ok(
+                    json!({"binding": hex::encode_upper(migrate::binding_for(&tx, &issuance, &mptoken)?)}),
+                )
+            }
+            "migrate-witness" => migrate_witness(&l, input),
+            "migrate-sign" => {
+                // migrate-sign <key type> '<tx json>' --receipt <path> --register-proof <hex|@file>
+                //   [--base-fee drops] [--mptoken '<MPToken>' --issuance '<MPTokenIssuance>'];
+                //   stdin: Account's seed.
+                let (kt, mut tx) = (l.pos(0, "key type")?, tx_of(&l.pos(1, "tx json")?)?);
+                let receipt = l.file("receipt")?;
+                let register = l
+                    .opt("register-proof")
+                    .ok_or("--register-proof <hex|@file>")?;
+                let register = match register.strip_prefix('@') {
+                    Some(path) => std::fs::read_to_string(path)?,
+                    None => register.to_owned(),
+                };
+                let register =
+                    hex::decode(register.trim()).map_err(|_| "the register proof is hex")?;
+                let mut proof = receipt.clone();
+                proof.extend_from_slice(&register);
+                set(&mut tx, "TransactionType", json!("ConfidentialMPTMigrate"));
+                set(&mut tx, "ZKProof", json!(hex::encode_upper(&proof)));
+                if tx.get("Fee").is_none() {
+                    let base = l.number("base-fee")?.unwrap_or(10);
+                    let fee = transaction_cost(&tx, 0)?.drops(base, 0);
+                    set(&mut tx, "Fee", json!(fee.to_string()));
+                }
+                #[cfg(feature = "lattice")]
+                xrpl_core::transaction::models::lattice::LatticeTx::from_value(tx.clone())?
+                    .validate()?;
+                let check = match (l.opt("mptoken"), l.opt("issuance")) {
+                    (Some(m), Some(i)) => {
+                        let binding = migrate::binding_for(&tx, &entry(i)?, &entry(m)?)?;
+                        json!({"binding": hex::encode_upper(binding),
+                               "receipt": migrate_check(&receipt, &binding)})
+                    }
+                    _ => Value::Null,
+                };
+                let seed = seed_line(input)?;
+                let keys = typed_keys(&seed, &kt)?;
+                let signed = sign_transaction(&tx, &keys)?;
+                let mut answer = signed_json(&signed, &[keys.public_key().to_vec()])?;
+                set(&mut answer, "receipt_len", json!(receipt.len()));
+                set(&mut answer, "register_proof_len", json!(register.len()));
+                set(
+                    &mut answer,
+                    "fee_drops",
+                    signed.get("Fee").cloned().unwrap_or(Value::Null),
+                );
+                set(&mut answer, "check", check);
+                Ok(answer)
+            }
+            "migrate-verify" => {
+                // migrate-verify <binding hex> --receipt <path>
+                let binding = hex32(&l.pos(0, "binding")?, "the binding")?;
+                Ok(json!({"receipt_check": migrate_check(&l.file("receipt")?, &binding)}))
+            }
+            other => Err(format!("{other}: not a c755b98 command").into()),
+        }
+    }
+
+    #[cfg(feature = "lattice")]
+    fn migrate_witness(l: &Line, input: &str) -> Result<Value> {
+        witness::run(l, input)
+    }
+
+    #[cfg(not(feature = "lattice"))]
+    fn migrate_witness(_l: &Line, _input: &str) -> Result<Value> {
+        Err("migrate-witness: build with --features lattice".into())
+    }
+
+    /// A ledger entry: the node itself, or an answer with it under `node`
+    /// or `result.node`.
+    fn entry(text: &str) -> Result<Value> {
+        let v: Value = serde_json::from_str(text)?;
+        let node = v
+            .get("result")
+            .and_then(|r| r.get("node"))
+            .or_else(|| v.get("node"))
+            .cloned()
+            .unwrap_or(v);
+        if !node.is_object() {
+            return Err("not a ledger entry".into());
+        }
+        Ok(node)
+    }
+
+    /// `migrate-witness '<tx json>' '<MPToken>' '<MPTokenIssuance>' --out <path>`:
+    /// the new key, the encryption of the whole EC balance to it and to the
+    /// issuer, the register proof of the key, and the program's input
+    /// (public part then secret part) in a new 0600 file. Standard input:
+    /// `{"lattice_secret": "<64 hex>", "ec_secret": "<64 hex>", "spending":
+    /// <amount>, "inbox": <amount>}`. The amounts and the EC key are checked
+    /// against the MPToken before anything is written.
+    #[cfg(feature = "lattice")]
+    mod witness {
+        use super::{entry, hex32, set, tx_of, write_private, Line, Result};
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha512};
+        use xrpl_core::address::decode_account_id;
+        use xrpl_core::lattice::keys::{encrypt_with, Randomness, SecretKey};
+        use xrpl_core::lattice::params::{DEGREE, KEY_RANK, MAX_ADDS, MAX_AMOUNT, RANDOMNESS_RANK};
+        use xrpl_core::lattice::{prove, wire};
+        use xrpl_core::transaction::migrate;
+        use zeroize::Zeroizing;
+
+        /// Ternary coefficients from 32 fresh bytes of the operating system:
+        /// SHA-512 in counter mode, a byte below 252 gives byte mod 3, less 1.
+        fn ternary(n: usize) -> Zeroizing<Vec<i64>> {
+            let seed = Zeroizing::new(prove::coins(&mut rand::rand_core::UnwrapErr(
+                rand::rngs::SysRng,
+            )));
+            let mut out = Zeroizing::new(Vec::with_capacity(n));
+            let mut counter = 0u64;
+            while out.len() < n {
+                let block = Zeroizing::new(<[u8; 64]>::from(
+                    Sha512::new()
+                        .chain_update(&seed[..])
+                        .chain_update(counter.to_be_bytes())
+                        .finalize(),
+                ));
+                counter += 1;
+                for b in block.iter().filter(|b| **b < 252) {
+                    if out.len() < n {
+                        out.push(i64::from(*b % 3) - 1);
+                    }
+                }
+            }
+            out
+        }
+
+        /// The compressed point x·G, or c2 == m·G + x·c1 (the stored
+        /// ciphertext holds m under x), as the program checks them.
+        fn ec_key(x: &[u8; 32]) -> Result<Vec<u8>> {
+            Ok(xrpl_core::crypto::secp256k1::public_key(x)?)
+        }
+
+        fn holds(ciphertext: &[u8], x: &[u8; 32], amount: u64) -> Result<bool> {
+            use k256::elliptic_curve::sec1::ToSec1Point;
+            use k256::{ProjectivePoint, PublicKey, Scalar, SecretKey as EcSecret};
+            let (c1, c2) = ciphertext.split_at(33);
+            let c1 = PublicKey::from_sec1_bytes(c1).map_err(|_| "c1 is not a point")?;
+            let x = EcSecret::from_slice(x).map_err(|_| "the EC secret is not a scalar")?;
+            let mut expected = c1.to_projective() * *x.to_nonzero_scalar();
+            if amount != 0 {
+                expected += ProjectivePoint::GENERATOR * Scalar::from(amount);
+            }
+            Ok(PublicKey::from_affine(expected.to_affine())
+                .map(|p| p.to_sec1_point(true).as_bytes() == c2)
+                .unwrap_or(false))
+        }
+
+        fn amount(v: &Value, name: &str) -> Result<u64> {
+            Ok(v.get(name)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("standard input has no amount {name}"))?)
+        }
+
+        pub(super) fn run(l: &Line, input: &str) -> Result<Value> {
+            let mut tx = tx_of(&l.pos(0, "tx json")?)?;
+            let mptoken = entry(&l.pos(1, "the holder's MPToken")?)?;
+            let issuance = entry(&l.pos(2, "the MPTokenIssuance")?)?;
+            let out = l.opt("out").ok_or("--out <path> is needed")?;
+            let secrets: Zeroizing<String> = Zeroizing::new(input.to_owned());
+            let secrets: Value = serde_json::from_str(&secrets)
+                .map_err(|_| "standard input is one JSON object of the secrets")?;
+            let lattice = Zeroizing::new(hex32(
+                secrets
+                    .get("lattice_secret")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "lattice_secret",
+            )?);
+            let x = Zeroizing::new(hex32(
+                secrets
+                    .get("ec_secret")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "ec_secret",
+            )?);
+            let (m_s, m_i) = (amount(&secrets, "spending")?, amount(&secrets, "inbox")?);
+            drop(secrets);
+
+            let field = |v: &Value, name: &str, what: &str| -> Result<Vec<u8>> {
+                Ok(hex::decode(
+                    v.get(name)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("{what} has no {name}"))?,
+                )
+                .map_err(|_| format!("{what}: {name} is not hex"))?)
+            };
+            let stored_key = field(&mptoken, "HolderEncryptionKey", "the MPToken")?;
+            let spending = field(&mptoken, "ConfidentialBalanceSpending", "the MPToken")?;
+            let inbox = field(&mptoken, "ConfidentialBalanceInbox", "the MPToken")?;
+            let issuer_key_bytes = field(&issuance, "IssuerEncryptionKey", "the MPTokenIssuance")?;
+            if stored_key.len() != 33 || spending.len() != 66 || inbox.len() != 66 {
+                return Err(
+                    "the MPToken holds no EC balance (a 33-byte key, 66-byte ciphertexts)".into(),
+                );
+            }
+            // What the program checks, checked first: no input is written that it would refuse.
+            if ec_key(&x)? != stored_key {
+                return Err("the EC secret's key is not the MPToken's HolderEncryptionKey".into());
+            }
+            if !holds(&spending, &x, m_s)? || !holds(&inbox, &x, m_i)? {
+                return Err("the amounts are not what the stored ciphertexts hold".into());
+            }
+            let m = m_s
+                .checked_add(m_i)
+                .filter(|m| *m <= MAX_AMOUNT)
+                .ok_or("spending + inbox is above 2^32 - 1, the largest lattice amount")?;
+            let issuer_key = wire::decode_public_key(&issuer_key_bytes)
+                .ok_or("the issuance's IssuerEncryptionKey is not a lattice key")?;
+
+            let holder = SecretKey::from_seed(&lattice);
+            let new_key = holder.public_key();
+            // The balance message: t on every coefficient, plus the amount's bits.
+            let mut message = wire::amount_message(u32::try_from(m)?);
+            for c in &mut message {
+                *c += u64::from(MAX_ADDS);
+            }
+            let (r, eu, y) = (
+                ternary(RANDOMNESS_RANK * DEGREE),
+                ternary(KEY_RANK * DEGREE),
+                ternary(2 * DEGREE),
+            );
+            let randomness = Randomness::new(r.to_vec(), eu.to_vec(), y.to_vec())
+                .ok_or("the randomness is of its size")?;
+            let encryption = encrypt_with(&[&new_key, &issuer_key], &message, &randomness)
+                .ok_or("two keys, two parts")?
+                .encode();
+            let (holder_amount, issuer_amount) = encryption.split_at(wire_holder_len());
+            let new_key_bytes = new_key.encode();
+            set(&mut tx, "TransactionType", json!("ConfidentialMPTMigrate"));
+            set(
+                &mut tx,
+                "HolderEncryptionKey",
+                json!(hex::encode_upper(&new_key_bytes)),
+            );
+            set(
+                &mut tx,
+                "HolderEncryptedAmount",
+                json!(hex::encode_upper(holder_amount)),
+            );
+            set(
+                &mut tx,
+                "IssuerEncryptedAmount",
+                json!(hex::encode_upper(issuer_amount)),
+            );
+
+            let account = decode_account_id(
+                tx.get("Account")
+                    .and_then(Value::as_str)
+                    .ok_or("the transaction has no Account")?,
+            )?;
+            let issuance_id: [u8; 24] = hex::decode(
+                tx.get("MPTokenIssuanceID")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("MPTokenIssuanceID is 24 bytes")?;
+            let sequence = tx
+                .get("Sequence")
+                .and_then(Value::as_u64)
+                .filter(|s| *s != 0)
+                .or_else(|| tx.get("TicketSequence").and_then(Value::as_u64))
+                .and_then(|s| u32::try_from(s).ok())
+                .ok_or("the context takes Sequence or TicketSequence: give one")?;
+            let version = mptoken
+                .get("ConfidentialBalanceVersion")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let context = migrate::context(&account, &issuance_id, sequence, version);
+            let fields = migrate::MigrateFields {
+                stored_key: &stored_key,
+                spending: &spending,
+                inbox: &inbox,
+                new_key: &new_key_bytes,
+                issuer_key: &issuer_key_bytes,
+                holder_amount,
+                issuer_amount,
+            };
+            let public = migrate::public_input(&context, &fields)?;
+            let binding = migrate::binding(&context, &fields)?;
+            if binding != migrate::binding_for(&tx, &issuance, &mptoken)? {
+                return Err("the binding of the input is not the transaction's".into());
+            }
+            let register_context = migrate::register_context(&account, &issuance_id, sequence);
+            let coins = prove::coins(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng));
+            let register = prove::register(&holder, &register_context, &coins)
+                .map_err(|e| format!("the prover refused: {e}"))?;
+
+            // The secret part: x, m_s, m_i, then r, e_u, y as one signed byte each.
+            let mut secret = Zeroizing::new(Vec::with_capacity(migrate::SECRET_INPUT_BYTES));
+            secret.extend_from_slice(&x[..]);
+            secret.extend_from_slice(&m_s.to_le_bytes());
+            secret.extend_from_slice(&m_i.to_le_bytes());
+            for c in r.iter().chain(eu.iter()).chain(y.iter()) {
+                secret.push(u8::from_le_bytes(i8::try_from(*c)?.to_le_bytes()));
+            }
+            if public.len() != migrate::PUBLIC_INPUT_BYTES
+                || secret.len() != migrate::SECRET_INPUT_BYTES
+            {
+                return Err("the input is not of the program's sizes".into());
+            }
+            let mut whole = Zeroizing::new(public.clone());
+            whole.extend_from_slice(&secret);
+            write_private(out, &whole)?;
+            Ok(json!({
+                "tx_json": tx,
+                "register_proof": hex::encode_upper(&register.proof),
+                "register_context": hex::encode_upper(register_context),
+                "binding": hex::encode_upper(binding),
+                "context": hex::encode_upper(context),
+                "public_input_len": public.len(),
+                "public_input_sha256": super::super::sha256_hex(&public),
+                "secret_input_len": secret.len(),
+                "input_len": whole.len(),
+                "out": out,
+            }))
+        }
+
+        /// The bytes of `HolderEncryptedAmount`: c and the holder's part.
+        fn wire_holder_len() -> usize {
+            xrpl_core::lattice::params::encryption_bytes(1)
+        }
     }
 }
 

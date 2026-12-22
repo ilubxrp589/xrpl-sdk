@@ -25,11 +25,15 @@ pub mod loan;
 #[cfg(feature = "std")]
 pub mod metadata;
 #[cfg(feature = "std")]
+pub mod migrate;
+#[cfg(feature = "std")]
 pub mod models;
 #[cfg(feature = "passkey")]
 pub mod passkey;
 #[cfg(all(feature = "std", feature = "pq"))]
 pub mod pq_key_set;
+#[cfg(feature = "std")]
+pub mod recover;
 #[cfg(feature = "std")]
 pub mod sponsor;
 

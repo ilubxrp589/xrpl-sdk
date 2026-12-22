@@ -27,10 +27,15 @@
 //!   manifests). Mainnet, Testnet and Devnet use these numbers for every item
 //!   they have.
 //! - [`Definitions::alphanet`]: AlphaNet's own `server_definitions` answer,
-//!   read from `https://alphanet.rpc.xrplf.org` on 2026-12-14 at 23:24:47Z
-//!   and stored as it came (hash `42FEACC3…AEA7`). AlphaNet runs XRPLF's
-//!   `xrpld` `5f17c29` (`3.5.0-alphanet.3+5f17c29`), with the
-//!   `ConfidentialTransferLattice` amendment; `NetworkID` 24100. (Until
+//!   read from `https://alphanet.rpc.xrplf.org` on 2026-12-22 at 02:46Z and
+//!   stored as it came (hash `2E6A6538…4065`). AlphaNet runs XRPLF's `xrpld`
+//!   `c755b98` (`3.5.0-alphanet.3+c755b98`, since about 2026-12-18), with
+//!   the `ConfidentialTransferLattice` amendment; `NetworkID` 24100. Against
+//!   the answer of `5f17c29` it only adds: the fields `PreviousKeyExpiration`
+//!   (UInt32 186) and `PreviousPublicKey` (Blob 244), the transactions
+//!   `QuantumRecover` (198), `PaymentChannelRotate` (199) and
+//!   `ConfidentialMPTMigrate` (254), and the result `tefKEY_RETIRED` (-106)
+//!   ([`ALPHANET_KNOWN_DEFINITIONS`] keeps the hashes of both builds). (Until
 //!   2026-12-14 these were its 2026-12-08 answer, `3E5A4A09…8E2B`, of
 //!   `3d9b1ab`: the same numbers, without `ConfidentialAdds` and with the
 //!   EC optionality of the confidential transactions.)
@@ -147,9 +152,10 @@ const UINT64_BASE_TEN: &[&str] = &[
 /// `LiquidityGross` 250 (`:545`), `LiquidityNet` 249 (`:546`), `Shares` 248
 /// (`:549`) and `Strike` 247 (`:729`). Its `xrpld` writes a UInt64 in base 10
 /// by that flag (`STInteger.cpp:212`) and reads one so (`STParsedJSON.cpp:483`).
-/// Re-checked at `5f17c29` (the build of the bundled `42FEACC3…` answer,
+/// Re-checked at `5f17c29` (the build of the `42FEACC3…` answer,
 /// 2026-12-14): the same six (`sfields.macro:157-165`, `:502`); the lattice
-/// amendment adds no UInt64.
+/// amendment adds no UInt64. `c755b98` (the bundled `2E6A6538…` answer,
+/// 2026-12-21) adds no UInt64 either.
 const ALPHANET_UINT64_BASE_TEN: &[&str] = &[
     "MaximumAmount",
     "OutstandingAmount",
@@ -209,37 +215,78 @@ fn uint64_base_ten_for(profile: Option<Profile>) -> &'static [&'static str] {
 pub const DEFINITIONS_JSON: &str = include_str!("definitions.json");
 
 /// AlphaNet's `server_definitions` result as the server sent it, read-only
-/// from `https://alphanet.rpc.xrplf.org` on 2026-12-14 at 23:24:47Z (the
+/// from `https://alphanet.rpc.xrplf.org` on 2026-12-22 at 02:46Z (the
 /// `status` member left out, every other byte kept: keys sorted, compact).
-/// Its `hash` is `42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7`
-/// (byte for byte the answer XRPLF's AlphaNet gave at 22:40:32Z that day,
-/// running `xrpld` `5f17c29`), and it is the SHA-512Half of the rest of the
-/// object as `xrpld` writes it (`ServerDefinitions.cpp:359-363` at
+/// Its `hash` is `2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065`,
+/// AlphaNet running `xrpld` `c755b98`, and it is the SHA-512Half of the rest
+/// of the object as `xrpld` writes it (`ServerDefinitions.cpp:359-363` at
 /// `xrplf/alphanet-uov-falcon` `8b755aec22`, unchanged since), which
 /// [`Definitions::alphanet`] checks. These are [`Definitions::alphanet`].
 ///
-/// Against the answer bundled before (`3E5A4A09…8E2B`, 2026-12-08), it adds
-/// the field `ConfidentialAdds` (UInt8 245, on `MPToken`), and the lattice
+/// Against the answer bundled before (`42FEACC3…AEA7`, `5f17c29`,
+/// 2026-12-14), every change is an addition, from three of XRPLF's public
+/// branches: `PreviousKeyExpiration` (UInt32 186) and `PreviousPublicKey`
+/// (Blob 244), both on `PayChannel`, and the transaction
+/// `PaymentChannelRotate` (199: `Channel`, `PublicKey`)
+/// (`xrplf/paychan-key-move` `502f5027a2`); `QuantumRecover` (198: `Owner`,
+/// `ZKProof`) and `tefKEY_RETIRED` (-106) (`xrplf/quantum-sunset`
+/// `49dc7caf65`); `ConfidentialMPTMigrate` (254: `MPTokenIssuanceID`,
+/// `HolderEncryptionKey`, `HolderEncryptedAmount`, `IssuerEncryptedAmount`,
+/// `ZKProof`) (`xrplf/confidential-balance-move` `fb83da2288`). No number
+/// or field moved. The amendments of the three (`PaymentChannelRotate`,
+/// `QuantumSunset`, `ConfidentialMPTMigration`) are supported and not
+/// enabled on AlphaNet.
+///
+/// Before that (`3E5A4A09…8E2B`, 2026-12-08), the `5f17c29` answer added the
+/// field `ConfidentialAdds` (UInt8 245, on `MPToken`), and the lattice
 /// optionality of the confidential transactions: `ConfidentialMPTConvert`'s
 /// EC fields, `ConfidentialMPTConvertBack`'s and `ConfidentialMPTSend`'s
 /// commitments optional, three optional fields on
-/// `ConfidentialMPTMergeInbox` and `ZKProof` on `MPTokenIssuanceSet`. Every
-/// number is unchanged.
+/// `ConfidentialMPTMergeInbox` and `ZKProof` on `MPTokenIssuanceSet`.
 ///
 /// ```
 /// use xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_JSON;
 ///
 /// let definitions: serde_json::Value = serde_json::from_str(ALPHANET_DEFINITIONS_JSON)?;
 /// assert_eq!(definitions["TRANSACTION_TYPES"]["PQKeySet"], 242);
+/// assert_eq!(definitions["TRANSACTION_TYPES"]["QuantumRecover"], 198);
 /// assert_eq!(definitions["LEDGER_ENTRY_TYPES"]["PQPublicKey"], 0x0214);
 /// assert_eq!(definitions["TRANSACTION_RESULTS"]["terNO_PQ_KEY"], -1);
+/// assert_eq!(definitions["TRANSACTION_RESULTS"]["tefKEY_RETIRED"], -106);
 /// # Ok::<(), serde_json::Error>(())
 /// ```
 pub const ALPHANET_DEFINITIONS_JSON: &str = include_str!("definitions_alphanet.json");
 
-/// The `hash` of [`ALPHANET_DEFINITIONS_JSON`].
+/// The `hash` of [`ALPHANET_DEFINITIONS_JSON`]: AlphaNet's `c755b98`.
 pub const ALPHANET_DEFINITIONS_HASH: &str =
-    "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7";
+    "2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065";
+
+/// The AlphaNet builds whose `server_definitions` the SDK knows, oldest
+/// first: (`build_version`, `hash`). Each later answer only adds to the one
+/// before it, so a transaction of an older build encodes the same under
+/// [`Definitions::alphanet`]. A drill that checks which build it talks to
+/// reads this list; the last entry is the bundled answer.
+///
+/// ```
+/// use xrpl_core::codec::definitions::{ALPHANET_DEFINITIONS_HASH, ALPHANET_KNOWN_DEFINITIONS};
+///
+/// assert_eq!(ALPHANET_KNOWN_DEFINITIONS.last().map(|b| b.1), Some(ALPHANET_DEFINITIONS_HASH));
+/// assert!(ALPHANET_KNOWN_DEFINITIONS.iter().any(|b| b.0 == "3.5.0-alphanet.3+5f17c29"));
+/// ```
+pub const ALPHANET_KNOWN_DEFINITIONS: [(&str, &str); 3] = [
+    (
+        "3.5.0-alphanet.3+3d9b1ab",
+        "3E5A4A09365B9F7D3E2DC5186A946FF891F9E2566F2B308C769229EA1D8D8E2B",
+    ),
+    (
+        "3.5.0-alphanet.3+5f17c29",
+        "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7",
+    ),
+    (
+        "3.5.0-alphanet.3+c755b98",
+        "2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065",
+    ),
+];
 
 /// AlphaNet's network ID (its status feed and `server_info`, 2026-12-08):
 /// above 1024, so every transaction there carries it in `NetworkID`.
@@ -1247,7 +1294,11 @@ impl Definitions {
         self.0.profile == Some(profile)
             || (profile == Profile::AlphaNet
                 && (self.0.network_id == Some(ALPHANET_NETWORK_ID)
-                    || self.0.hash.as_deref() == Some(ALPHANET_DEFINITIONS_HASH)))
+                    || self.0.hash.as_deref().is_some_and(|hash| {
+                        ALPHANET_KNOWN_DEFINITIONS
+                            .iter()
+                            .any(|known| known.1 == hash)
+                    })))
     }
 
     /// Refuse to write or read `obj` (a top-level transaction) with these

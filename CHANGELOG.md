@@ -8,6 +8,45 @@ may break the API, and says so under "Changed (breaking)").
 ## [Unreleased]
 
 ### Added
+- **AlphaNet's build `c755b98` (2026-12-21): its numbers, its two key moves
+  and its balance move.** Three of XRPLF's public branches, whose
+  amendments AlphaNet supports and has not enabled:
+  - `Definitions::alphanet` is AlphaNet's new `server_definitions` answer,
+    `2E6A6538…4065` (it only adds to `5f17c29`'s `42FEACC3…`: the fields
+    `PreviousKeyExpiration` UInt32 186 and `PreviousPublicKey` Blob 244,
+    the transactions `QuantumRecover` 198, `PaymentChannelRotate` 199 and
+    `ConfidentialMPTMigrate` 254, and `tefKEY_RETIRED` -106).
+    `ALPHANET_KNOWN_DEFINITIONS` keeps each build's hash; a set with any of
+    them is AlphaNet's.
+  - `PaymentChannelRotate` and `QuantumRecover`, typed (`Tx`), with
+    `validate`: their `preflight`s, `QuantumSunset`'s retirement of
+    secp256k1 and Ed25519 signers (`tefKEY_RETIRED`) and `QuantumRecover`'s
+    stateless `preclaim` check (Account's own master key signs).
+    `KeyShape` tells key types apart as `xrpld`'s `publicKeyType` does.
+  - `QuantumRecover` costs one owner reserve (autofill prices it);
+    `ConfidentialMPTMigrate` 35 base fees.
+  - `transaction::recover`: the seed proof's binding, its program's input
+    (form, witness, binding) and constants (image ID, 245,663-byte limit).
+    `transaction::migrate`: the migrate binding (`getMigrateBinding`), its
+    context and the register proof's (type 254), the program's 28,357-byte
+    public input, and `ZKProof`'s split (a 223,290-byte receipt, then the
+    register proof).
+  - With `lattice`: `LatticeMigrate` (`LatticeTx::Migrate`) and its
+    preflight. An issuer's move from an EC key to a lattice one is an
+    `MPTokenIssuanceSet` the lattice model already takes.
+  - **The `zk-receipts` feature** (off by default; pure Rust): the receipt
+    checks of both, as `xrpld` makes them, with RISC Zero's own verifier
+    (`risc0-zkvm` 3.2.0, verify only: `std` and `disable-dev-mode`, no
+    prover, no environment read, no panic out): `recover::verify`,
+    `recover::read_account`, `migrate::verify_receipt`. 98 crates more in
+    its build (62 to 160); the default build's tree is unchanged. Tested
+    against XRPLF's vectors (`scripts/fetch-zk-vectors.sh` fetches them,
+    1.7 MB, each checked by SHA-256).
+  - `pq_referee`: `rotate-sign`, `recover-binding`, `recover-input`,
+    `recover-sign`, `recover-verify`, `migrate-binding`, `migrate-witness`
+    (the migrate program's whole input from the SDK's own Lether
+    encryption), `migrate-sign` and `migrate-verify`; seeds and secrets on
+    standard input only.
 - **Lattice confidential MPT payments, the wire layer (experimental): the
   `lattice` feature** of `halcyon-xrpl-core`, `-client` and `-sdk`. Off by
   default; without it nothing changes. It follows XRPLF's

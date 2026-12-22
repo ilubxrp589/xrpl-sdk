@@ -5,11 +5,12 @@
 //! | Transaction | Base cost |
 //! |---|---|
 //! | Most | one base fee, plus one per multi-signer (`Signers`) and per signer of a multi-signed `SponsorSignature` |
-//! | `AccountDelete`, `AMMCreate`, `LedgerStateFix` | one owner reserve (signers add nothing) |
+//! | `AccountDelete`, `AMMCreate`, `LedgerStateFix`, `QuantumRecover` (AlphaNet `c755b98`) | one owner reserve (signers add nothing) |
 //! | `EscrowCreate` with a `Bytecode` of *n* bytes | as most, plus 9 base fees and 5 × *n* drops |
 //! | `EscrowFinish` with a `Fulfillment` of *n* bytes | as most, plus 32 + *n* / 16 base fees |
 //! | `EscrowFinish` with `Gas` | as most, plus the `Gas` allowance at the ledger's gas price, rounded up to a whole drop |
 //! | `ConfidentialMPTConvert`, `…ConvertBack`, `…Send`, `…Clawback`, `…MergeInbox`, `…HolderKeyUpdate`, `…MirrorUpdate` | as most, plus 9 base fees |
+//! | `ConfidentialMPTMigrate` (AlphaNet `c755b98`; only under `ConfidentialTransferLattice`) | as most, plus 34 base fees |
 //! | `LoanSet` | as most, plus one base fee per signature in `CounterpartySignature` |
 //! | `Batch` | two base fees, one per outer multi-signer, each inner transaction's own cost, one per `BatchSigners` signature |
 //! | `PQKeySet` that publishes a key (`xrplf/quantum`) | as most, plus ⌊base fee × the bytes of its `PQPublicKey` / 10⌋ **drops**: not a whole number of base fees, so [`transaction_cost`] leaves it out and [`transaction_fee_drops`] adds it |
@@ -158,8 +159,22 @@ impl TransactionCost {
     }
 }
 
-/// The transaction types whose base cost is one owner reserve.
-const OWNER_RESERVE_TYPES: [&str; 3] = ["AccountDelete", "AMMCreate", "LedgerStateFix"];
+/// The transaction types whose base cost is one owner reserve
+/// (`calculateOwnerReserveFee`): `QuantumRecover`'s too, "the check of a
+/// proof costs far more than the check of a signature"
+/// (`QuantumRecover.cpp`, `xrplf/quantum-sunset` @`49dc7caf65`).
+const OWNER_RESERVE_TYPES: [&str; 4] = [
+    "AccountDelete",
+    "AMMCreate",
+    "LedgerStateFix",
+    "QuantumRecover",
+];
+
+/// The base fees beyond one that a `ConfidentialMPTMigrate` costs
+/// (`kLatticeFeeMultiplier`, `ConfidentialMPTMigrate::calculateBaseFee` at
+/// `xrplf/confidential-balance-move` @`fb83da2288`): it exists only under
+/// `ConfidentialTransferLattice`, so always 34.
+const MIGRATE_FEE_MULTIPLIER: u64 = 34;
 
 /// The Confidential MPT types, which cost 9 base fees more
 /// (`kConfidentialFeeMultiplier`).
@@ -254,6 +269,7 @@ fn cost_with(tx: &Value, signers: usize, lattice: bool) -> Result<TransactionCos
         k if CONFIDENTIAL_TYPES.contains(&k) => {
             add(&mut cost, confidential_multiplier(k, tx, lattice));
         }
+        "ConfidentialMPTMigrate" => add(&mut cost, MIGRATE_FEE_MULTIPLIER),
         // Under the lattice amendment, an issuer key's register proof costs
         // what a first Convert's does.
         "MPTokenIssuanceSet" if lattice && tx.get("ZKProof").is_some() => {

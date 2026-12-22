@@ -6,9 +6,9 @@
 //! numbers, but carry lattice keys, ciphertexts and proofs (XRPLF/lether)
 //! where the EC forms carry ElGamal ciphertexts and Schnorr or Bulletproof
 //! proofs, and some fields change from required to optional (AlphaNet's
-//! `server_definitions` `42FEACC3…`). The generated models ([`Tx`]) keep the
-//! EC forms of `rippled` 3.5.0; these are the lattice forms, read and
-//! checked on their own ([`LatticeTx`]):
+//! `server_definitions` `42FEACC3…`, and `2E6A6538…` of `c755b98`). The
+//! generated models ([`Tx`]) keep the EC forms of `rippled` 3.5.0; these
+//! are the lattice forms, read and checked on their own ([`LatticeTx`]):
 //!
 //! | Type | Code | Struct | Carries |
 //! |---|---|---|---|
@@ -18,6 +18,12 @@
 //! | `ConfidentialMPTConvertBack` | 87 | [`LatticeConvertBack`] | a public amount and its proof |
 //! | `ConfidentialMPTSend` | 88 | [`LatticeSend`] | a 3-part encryption (sender, destination, issuer) and its proof |
 //! | `ConfidentialMPTClawback` | 89 | [`LatticeClawback`] | a public amount; the proof, then the 64-byte message |
+//! | `ConfidentialMPTMigrate` | 254 | [`LatticeMigrate`] | the move of an EC balance: a new key, a 2-part encryption, a receipt and a register proof |
+//!
+//! `ConfidentialMPTMigrate` is AlphaNet's `c755b98` (XRPLF's
+//! `xrplf/confidential-balance-move` @`fb83da2288`, the
+//! `ConfidentialMPTMigration` amendment, not enabled there on 2026-12-21):
+//! it needs `ConfidentialTransferLattice` too, and it is lattice only.
 //!
 //! `ConfidentialMPTMirrorUpdate` (92) and `ConfidentialMPTHolderKeyUpdate`
 //! (93) are disabled under the amendment (`temDISABLED`):
@@ -341,6 +347,38 @@ pub struct LatticeClawback {
     pub zk_proof: String,
 }
 
+/// `ConfidentialMPTMigrate` (254): a holder moves its EC-ElGamal
+/// confidential balance (an EC key, spending and inbox) to a lattice one: a
+/// new lattice key and one fresh encryption of the whole balance to it and
+/// to the issuer's lattice key. `ZKProof` is a RISC Zero receipt of exactly
+/// 223,290 bytes that the encryption holds the EC balance
+/// ([`migrate`](crate::transaction::migrate)), then the register proof of
+/// the new key (context: 254 ‖ account ‖ issuance ‖ sequence). It costs 35
+/// base fees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LatticeMigrate {
+    /// The fields every transaction has.
+    #[serde(flatten)]
+    pub common: Common,
+    /// The issuance. Required.
+    #[serde(rename = "MPTokenIssuanceID")]
+    pub mp_token_issuance_id: Hash192,
+    /// The holder's new lattice public key (8,800 bytes, hex). Required.
+    #[serde(rename = "HolderEncryptionKey")]
+    pub holder_encryption_key: String,
+    /// The encryption's shared part and the holder's part (10,208 bytes,
+    /// hex). Required.
+    #[serde(rename = "HolderEncryptedAmount")]
+    pub holder_encrypted_amount: String,
+    /// The issuer's part (352 bytes, hex). Required.
+    #[serde(rename = "IssuerEncryptedAmount")]
+    pub issuer_encrypted_amount: String,
+    /// The receipt ‖ the register proof (hex). Required.
+    #[serde(rename = "ZKProof")]
+    pub zk_proof: String,
+}
+
 /// A confidential transaction in its lattice form.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -357,6 +395,8 @@ pub enum LatticeTx {
     Send(LatticeSend),
     /// `ConfidentialMPTClawback` (89).
     Clawback(LatticeClawback),
+    /// `ConfidentialMPTMigrate` (254).
+    Migrate(LatticeMigrate),
 }
 
 /// The `tem` code `xrpld` refuses a malformed lattice transaction with.
@@ -812,6 +852,49 @@ impl LatticeClawback {
     }
 }
 
+impl LatticeMigrate {
+    /// `"ConfidentialMPTMigrate"`.
+    pub const TRANSACTION_TYPE: &'static str = "ConfidentialMPTMigrate";
+
+    /// The checks of `ConfidentialMPTMigrate`'s preflight
+    /// (`ConfidentialMPTMigrate.cpp:58-80` at `fb83da2288`), in its order:
+    /// not by the issuer (`temMALFORMED`); `HolderEncryptionKey` a lattice
+    /// key (`temMALFORMED`); `IssuerEncryptedAmount` 352 bytes and the joined
+    /// encryption (10,208 + 352) decoding (`temBAD_CIPHERTEXT`); `ZKProof`
+    /// longer than the 223,290-byte receipt by 1 to 49,152 bytes
+    /// (`temMALFORMED`). The receipt and the register proof themselves are
+    /// checked in `preclaim`, against the ledger.
+    ///
+    /// # Errors
+    ///
+    /// A [`LatticeRefusal`] with the code `xrpld` refuses with.
+    pub fn validate(&self) -> Result<(), LatticeRefusal> {
+        let check = Check(Self::TRANSACTION_TYPE);
+        let account = check.account(&self.common.account, "Account")?;
+        check.ensure(
+            account != issuer_of(&self.mp_token_issuance_id),
+            TemCode::Malformed,
+            "the issuer holds no confidential balance",
+        )?;
+        let key = check.bytes(&self.holder_encryption_key, "HolderEncryptionKey")?;
+        check.ensure(
+            xrpl_lattice::wire::decode_public_key(&key).is_some(),
+            TemCode::Malformed,
+            "HolderEncryptionKey is not a lattice public key (8,800 bytes, every coefficient below q)",
+        )?;
+        check.encryption(&[
+            ("HolderEncryptedAmount", &self.holder_encrypted_amount),
+            ("IssuerEncryptedAmount", &self.issuer_encrypted_amount),
+        ])?;
+        let proof = check.bytes(&self.zk_proof, "ZKProof")?;
+        check.ensure(
+            crate::transaction::migrate::split_proof(&proof).is_some(),
+            TemCode::Malformed,
+            "ZKProof is not the 223,290-byte receipt followed by a register proof of 1 to 49,152 bytes",
+        )
+    }
+}
+
 impl LatticeTx {
     /// Read a confidential transaction (JSON) in its lattice form,
     /// strictly: a field the lattice form does not have, a field of the
@@ -835,7 +918,7 @@ impl LatticeTx {
     /// # Errors
     ///
     /// [`CoreError::ValidationError`] for a type that is not one of the
-    /// six (`ConfidentialMPTMirrorUpdate` and
+    /// seven (`ConfidentialMPTMirrorUpdate` and
     /// `ConfidentialMPTHolderKeyUpdate`: disabled, `temDISABLED`);
     /// [`CoreError::CodecError`] for a field of the wrong shape or a
     /// required one missing; [`CoreError::UnknownField`] for a field the
@@ -857,6 +940,7 @@ impl LatticeTx {
             LatticeConvertBack::TRANSACTION_TYPE => LatticeTx::ConvertBack(read(&v, &kind)?),
             LatticeSend::TRANSACTION_TYPE => LatticeTx::Send(read(&v, &kind)?),
             LatticeClawback::TRANSACTION_TYPE => LatticeTx::Clawback(read(&v, &kind)?),
+            LatticeMigrate::TRANSACTION_TYPE => LatticeTx::Migrate(read(&v, &kind)?),
             k => {
                 if let Some(name) = DISABLED.iter().find(|d| **d == k) {
                     return Err(LatticeRefusal {
@@ -894,6 +978,7 @@ impl LatticeTx {
             LatticeTx::ConvertBack(_) => LatticeConvertBack::TRANSACTION_TYPE,
             LatticeTx::Send(_) => LatticeSend::TRANSACTION_TYPE,
             LatticeTx::Clawback(_) => LatticeClawback::TRANSACTION_TYPE,
+            LatticeTx::Migrate(_) => LatticeMigrate::TRANSACTION_TYPE,
         }
     }
 
@@ -907,6 +992,7 @@ impl LatticeTx {
             LatticeTx::ConvertBack(t) => &t.common,
             LatticeTx::Send(t) => &t.common,
             LatticeTx::Clawback(t) => &t.common,
+            LatticeTx::Migrate(t) => &t.common,
         }
     }
 
@@ -924,6 +1010,7 @@ impl LatticeTx {
             LatticeTx::ConvertBack(t) => serde_json::to_value(t),
             LatticeTx::Send(t) => serde_json::to_value(t),
             LatticeTx::Clawback(t) => serde_json::to_value(t),
+            LatticeTx::Migrate(t) => serde_json::to_value(t),
         };
         let mut v = v.map_err(|e| CoreError::CodecError(e.to_string()))?;
         if let Some(obj) = v.as_object_mut() {
@@ -952,6 +1039,7 @@ impl LatticeTx {
             LatticeTx::ConvertBack(t) => t.validate(),
             LatticeTx::Send(t) => t.validate(),
             LatticeTx::Clawback(t) => t.validate(),
+            LatticeTx::Migrate(t) => t.validate(),
         }
     }
 }
