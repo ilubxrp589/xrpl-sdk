@@ -8,6 +8,16 @@ may break the API, and says so under "Changed (breaking)").
 ## [Unreleased]
 
 ### Added
+- **A smart contract's parameters in the codec (AlphaNet).** XRPLF's
+  smart-contract code adds two serialized types, which the codec refused
+  (`unsupported type code 27`, `28`), so a `ContractCreate` whose functions
+  take parameters, and a `ContractCall` that passes any, could be neither
+  written nor read:
+  - `Data`, a value and the type it is of:
+    `"ParameterValue": {"type": "AMOUNT", "value": "5"}`;
+  - `DataType`, only the type: `"ParameterType": {"type": "AMOUNT"}`.
+  - The types are xrpld's fourteen: `UINT8` to `UINT256`, `VL`, `ACCOUNT`,
+    `AMOUNT`, `ISSUE`, `CURRENCY`, `NUMBER`. With `Definitions::alphanet`.
 - **Escrows a key releases (experimental, feature `pq`): `crypto::escrow_key`.**
   XRPLF's `xrplf/escrow-key-condition` branch (`9e1d6a1f12`, 16 December
   2026; amendment `EscrowKeyCondition`, on no public network yet) adds a

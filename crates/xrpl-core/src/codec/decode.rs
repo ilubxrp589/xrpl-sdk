@@ -201,11 +201,36 @@ fn decode_field_value(
         Some(TypeCode::Hash192) => decode_raw_hex(buf, 24),
         Some(TypeCode::UInt384) => decode_raw_hex(buf, 48),
         Some(TypeCode::UInt512) => decode_raw_hex(buf, 64),
+        Some(TypeCode::Data) => {
+            let (name, of) = decode_data_type(buf, field_name)?;
+            let rest = get_slice_from(buf, 2, "buffer underflow in a Data value")?;
+            let (value, len) = decode_field_value(defs, Some(of), rest, field_name, depth)?;
+            Ok((serde_json::json!({"type": name, "value": value}), 2 + len))
+        }
+        Some(TypeCode::DataType) => {
+            let (name, _) = decode_data_type(buf, field_name)?;
+            Ok((serde_json::json!({ "type": name }), 2))
+        }
         _ => Err(CoreError::CodecError(format!(
             "unsupported type code {:?} for field '{field_name}'",
             tc
         ))),
     }
+}
+
+/// The type a `Data` or a `DataType` field starts with: its name in JSON, and
+/// how its values are read. `rippled` refuses any other (`STData: unknown
+/// type`).
+fn decode_data_type(buf: &[u8], field_name: &str) -> Result<(&'static str, TypeCode), CoreError> {
+    let code = buf.first_chunk::<2>().map(|b| u16::from_be_bytes(*b));
+    let known = super::encode::DATA_TYPES
+        .iter()
+        .find(|(_, t)| Some(*t as u16) == code);
+    known.copied().ok_or_else(|| {
+        CoreError::CodecError(format!(
+            "'{field_name}' is of no type a parameter may be of"
+        ))
+    })
 }
 
 /// A UInt8; for `TransactionResult`, the result's name (`tesSUCCESS`), as

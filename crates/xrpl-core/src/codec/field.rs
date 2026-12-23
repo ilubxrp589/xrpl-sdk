@@ -62,6 +62,11 @@ pub enum TypeCode {
     XChainBridge = 25,
     /// The `Currency` field type (code 26).
     Currency = 26,
+    /// The `Data` field type (code 27): a value and the type it is of (a
+    /// contract's parameter, on AlphaNet).
+    Data = 27,
+    /// The `DataType` field type (code 28): only a type.
+    DataType = 28,
 }
 
 impl TypeCode {
@@ -99,6 +104,8 @@ impl TypeCode {
             24 => Some(Self::Issue),
             25 => Some(Self::XChainBridge),
             26 => Some(Self::Currency),
+            27 => Some(Self::Data),
+            28 => Some(Self::DataType),
             _ => None,
         }
     }

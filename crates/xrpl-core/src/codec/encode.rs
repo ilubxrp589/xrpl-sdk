@@ -308,10 +308,57 @@ fn encode_field_value(
         Some(TypeCode::Hash192) => encode_raw_hex(value, 24, "Hash192"),
         Some(TypeCode::UInt384) => encode_raw_hex(value, 48, "UInt384"),
         Some(TypeCode::UInt512) => encode_raw_hex(value, 64, "UInt512"),
+        Some(TypeCode::Data) => encode_data(defs, value, field_name),
+        Some(TypeCode::DataType) => Ok((data_type(value, field_name)? as u16)
+            .to_be_bytes()
+            .to_vec()),
         _ => Err(CoreError::CodecError(format!(
             "unsupported type code {type_code} for field '{field_name}'"
         ))),
     }
+}
+
+/// The types a contract's parameter may be of, by the names `STDataType`
+/// gives them in JSON (`xrplf/smart-contracts`, `STDataType.cpp`).
+pub(crate) const DATA_TYPES: [(&str, TypeCode); 14] = [
+    ("UINT8", TypeCode::UInt8),
+    ("UINT16", TypeCode::UInt16),
+    ("UINT32", TypeCode::UInt32),
+    ("UINT64", TypeCode::UInt64),
+    ("UINT128", TypeCode::Hash128),
+    ("UINT160", TypeCode::Hash160),
+    ("UINT192", TypeCode::Hash192),
+    ("UINT256", TypeCode::Hash256),
+    ("VL", TypeCode::Blob),
+    ("ACCOUNT", TypeCode::AccountId),
+    ("AMOUNT", TypeCode::Amount),
+    ("ISSUE", TypeCode::Issue),
+    ("CURRENCY", TypeCode::Currency),
+    ("NUMBER", TypeCode::Number),
+];
+
+/// The type `{"type": "AMOUNT", …}` names.
+fn data_type(value: &Value, field_name: &str) -> Result<TypeCode, CoreError> {
+    let name = value.get("type").and_then(Value::as_str);
+    let known = DATA_TYPES.iter().find(|(n, _)| Some(*n) == name);
+    known.map(|(_, t)| *t).ok_or_else(|| {
+        CoreError::CodecError(format!(
+            "'{field_name}' wants an object whose \"type\" is one of UINT8 to UINT256, VL, ACCOUNT, AMOUNT, ISSUE, CURRENCY, NUMBER"
+        ))
+    })
+}
+
+/// An `STData`: `{"type": "AMOUNT", "value": "5"}` as the type's number, then
+/// the value as a field of that type.
+fn encode_data(defs: &Definitions, value: &Value, field_name: &str) -> Result<Vec<u8>, CoreError> {
+    let of = data_type(value, field_name)? as u16;
+    let inner = value
+        .get("value")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| CoreError::CodecError(format!("'{field_name}' has a type and no value")))?;
+    let mut bytes = of.to_be_bytes().to_vec();
+    bytes.extend(encode_field_value(defs, of, field_name, inner)?);
+    Ok(bytes)
 }
 
 /// An unsigned integer as `rippled`'s JSON parser (`STParsedJSON`) takes one
