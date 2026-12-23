@@ -124,6 +124,20 @@
 //!                                            verify_payment_channel_claim
 //! ```
 //!
+//! Any key type, as a transaction's sponsor, as a loan's counterparty (the
+//! prefixes with `fixCleanup3_4_0`) or for an account of a Batch, before the
+//! sender signs:
+//!
+//! ```text
+//! ... -- cosign sponsor|counterparty|batch:<account> '<tx json>' [--multi]
+//!               <seed>:<key type>:<key|ref> [...]
+//!                                            the transaction with its SponsorSignature, its
+//!                                            CounterpartySignature or that account's
+//!                                            BatchSigner. One signer signs alone; `--multi`
+//!                                            makes them its Signers. For the first two,
+//!                                            SigningPubKey must be the sender's already
+//! ```
+//!
 //! Falcon-512 (the `falcon` feature: `--features falcon`), for the Falcon
 //! referee and the Falcon transaction drill against XRPLF's
 //! `xrplf/alphanet-uov-falcon` @`8b755aec22` or `xrplf/falcon`
@@ -438,7 +452,8 @@ use xrpl_core::crypto::{
 use xrpl_core::hashes::{keylet, transaction_id};
 use xrpl_core::ledger::{transaction_tree_hash, verify_ledger_response, witness_separated_blob};
 use xrpl_core::manifest;
-use xrpl_core::transaction::{batch, cost, pq_key_set};
+use xrpl_core::transaction::loan::{self, SigningRules};
+use xrpl_core::transaction::{batch, cost, pq_key_set, sponsor};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -4529,8 +4544,94 @@ fn tx_json_arg(cmd: &str) -> Option<usize> {
         "sign" | "msign" => Some(3),
         "sign-as" | "sign-raw" => Some(4),
         "multisign" | "encode" => Some(2),
+        "cosign" => Some(3),
         _ => None,
     }
+}
+
+/// Where `cosign` puts a signature: a transaction's `SponsorSignature`, a loan's
+/// `CounterpartySignature`, or the `BatchSigner` of an account that signs through its list.
+enum Place<'a> {
+    Sponsor,
+    Counterparty,
+    Batch(&'a str),
+}
+
+/// `cosign <place> '<tx json>' [--multi] <seed>:<key type>:<key|ref> ...`: the second signature
+/// object of a transaction, made with any key type.
+fn cosign(args: &[String]) -> Result<Value> {
+    let place = arg(args, 2, "sponsor, counterparty or batch:<account>")?;
+    let place = match (place.as_str(), place.split_once(':')) {
+        ("sponsor", _) => Place::Sponsor,
+        ("counterparty", _) => Place::Counterparty,
+        (_, Some(("batch", account))) => Place::Batch(account),
+        (other, _) => {
+            return Err(
+                format!("cosign: sponsor, counterparty or batch:<account>, got {other}").into(),
+            )
+        }
+    };
+    let mut tx: Value = serde_json::from_str(&arg(args, 3, "tx json")?)?;
+    let rest = args.get(4..).unwrap_or_default();
+    let (multi, specs) = match rest.split_first() {
+        Some((first, more)) if first == "--multi" => (true, more),
+        _ => (false, rest),
+    };
+    if specs.is_empty() || (!multi && specs.len() != 1) {
+        return Err("cosign: one signer, or --multi and its signers".into());
+    }
+    let rules = SigningRules::Current;
+    let mut signers = Vec::new();
+    for spec in specs {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let [seed, key_type, mode] = parts.as_slice() else {
+            // Never the text given: it holds a seed.
+            return Err("cosign: a signer is <seed>:<key type>:<key|ref>".into());
+        };
+        let keys = typed_keys(seed, key_type)?;
+        let account = keys.classic_address();
+        let key: Box<dyn SigningKey> = match *mode {
+            "key" => Box::new(keys),
+            "ref" => Box::new(AccountReference::new(keys)?),
+            other => return Err(format!("signer mode is key or ref, got {other}").into()),
+        };
+        match (&place, multi) {
+            (Place::Sponsor, true) => {
+                signers.push(sponsor::sign_for_sponsor(&tx, &account, &*key, rules)?);
+            }
+            (Place::Counterparty, true) => {
+                signers.push(loan::sign_for_counterparty(&tx, &account, &*key, rules)?);
+            }
+            (Place::Batch(who), true) => {
+                signers.push(batch::sign_batch_for(&tx, who, &account, &*key)?);
+            }
+            (Place::Sponsor, false) => tx = sponsor::sign_as_sponsor(&tx, &*key, rules)?,
+            (Place::Counterparty, false) => tx = loan::sign_as_counterparty(&tx, &*key, rules)?,
+            (Place::Batch(who), false) => {
+                let one = batch::sign_batch_as(&tx, who, &*key)?;
+                batch::add_batch_signers(&mut tx, vec![one])?;
+            }
+        }
+    }
+    match (&place, multi) {
+        (_, false) => {}
+        (Place::Sponsor, true) => sponsor::add_sponsor_signers(&mut tx, signers)?,
+        (Place::Counterparty, true) => loan::add_counterparty_signers(&mut tx, signers)?,
+        (Place::Batch(who), true) => {
+            // A signer list's signatures go in account-ID order.
+            let mut signers = signers
+                .into_iter()
+                .map(|s| Ok((xrpl_core::address::decode_account_id(&s.account)?, s)))
+                .collect::<Result<Vec<_>>>()?;
+            signers.sort_by_key(|(id, _)| *id);
+            let signers = signers.into_iter().map(|(_, s)| s).collect();
+            batch::add_batch_signers(
+                &mut tx,
+                vec![batch::multisigned_batch_signer(who, signers)?],
+            )?;
+        }
+    }
+    Ok(json!({ "tx_json": tx }))
 }
 
 /// Whether `tx` carries AlphaNet's `NetworkID` (24100), whose numbering is
@@ -4706,6 +4807,7 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
             );
             signed_json(&signed, &[])
         }
+        "cosign" => cosign(args),
         "encode" => {
             let tx: Value = serde_json::from_str(&arg(args, 2, "tx json")?)?;
             let blob = encode_transaction_json(&tx)?;
@@ -5317,7 +5419,7 @@ fn main() {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     //! `cargo test -p halcyon-xrpl-core --features pq[,falcon] --example pq_referee`
-    use super::{run, Result};
+    use super::{merged, run, Result};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256, Sha512};
     use xrpl_core::codec::definitions::{Definitions, Profile};
@@ -6372,6 +6474,92 @@ mod tests {
             let fs = on_net(&["falcon-sign", &f, &fpay]);
             assert_eq!(fs["numbering"], "alphanet");
             assert_eq!(fs["verify"], json!(true));
+        }
+    }
+
+    /// `cosign`: every key type signs as a transaction's sponsor, as a loan's
+    /// counterparty and for an account of a Batch, alone and in a signer list, and the library accepts it; the sender's
+    /// signature after it does not disturb it, and a changed field breaks it.
+    #[test]
+    fn cosign_signs_in_both_places_with_every_key_type() {
+        use xrpl_core::transaction::loan::{verify_counterparty_signature, SigningRules};
+        use xrpl_core::transaction::sponsor::verify_sponsor_signature;
+        let sender = "snoPBrXtMeMyMHUVTgbuqAfg1SUTb";
+        let keys = ok(&["keys-as", sender, "secp256k1"]);
+        let seed = "sp5fghtJtpUorTwvof1NpDXAzNwf5";
+        let mut types = vec!["secp256k1", "ed25519", "dilithium"];
+        types.extend(cfg!(feature = "falcon").then_some("falcon"));
+        types.extend(cfg!(feature = "mldsa65").then_some("ml-dsa-65"));
+        types.extend(cfg!(feature = "slhdsa").then_some("sphincs"));
+        types.extend(cfg!(feature = "shrincs").then_some("shrincs"));
+        for kt in types {
+            let other = text(&ok(&["keys-as", seed, kt]), "address");
+            let base = json!({"Account": text(&keys, "address"), "Fee": "100", "Sequence": 3,
+                "SigningPubKey": text(&keys, "public_key")});
+            let sponsored = merged(
+                base.clone(),
+                &json!({"TransactionType": "AccountSet",
+                "Sponsor": other, "SponsorFlags": 1}),
+            );
+            let loan = merged(
+                base,
+                &json!({"TransactionType": "LoanSet", "Counterparty": other,
+                "LoanBrokerID": "AB".repeat(32), "PrincipalRequested": "1000"}),
+            );
+            let by = format!("{seed}:{kt}:key");
+            for multi in [false, true] {
+                for (place, tx) in [("sponsor", &sponsored), ("counterparty", &loan)] {
+                    let mut line = vec!["cosign", place];
+                    let tx = tx.to_string();
+                    line.push(&tx);
+                    line.extend(multi.then_some("--multi"));
+                    line.push(&by);
+                    let cosigned = ok(&line)["tx_json"].clone();
+                    let signed = ok(&["sign-as", sender, "secp256k1", &cosigned.to_string()])
+                        ["tx_json"]
+                        .clone();
+                    let valid = |tx: &Value| {
+                        let rules = SigningRules::Current;
+                        if place == "sponsor" {
+                            verify_sponsor_signature(tx, rules).unwrap()
+                        } else {
+                            verify_counterparty_signature(tx, rules).unwrap()
+                        }
+                    };
+                    assert!(valid(&signed), "{kt} {place} multi {multi}");
+                    let changed = merged(signed, &json!({"Fee": "101"}));
+                    assert!(!valid(&changed), "{kt} {place} multi {multi}: another fee");
+                }
+            }
+        }
+        // The three key types every build has, in one list, for an account of a Batch.
+        let member = text(&ok(&["keys-as", seed, "ed25519"]), "address");
+        let inner = |account: &str, sequence: u32| {
+            json!({"RawTransaction": {"TransactionType": "AccountSet", "Account": account, "Fee": "0",
+                "Sequence": sequence, "Flags": 0x4000_0000, "SigningPubKey": ""}})
+        };
+        let batch =
+            json!({"TransactionType": "Batch", "Account": text(&keys, "address"), "Fee": "100",
+            "Sequence": 3, "Flags": 0x0001_0000,
+            "RawTransactions": [inner(&text(&keys, "address"), 4), inner(&member, 9)]})
+            .to_string();
+        let by = ["secp256k1", "ed25519", "dilithium"].map(|kt| format!("{seed}:{kt}:key"));
+        let place = format!("batch:{member}");
+        for list in [&by[..], &by[2..]] {
+            let mut line = vec!["cosign", &place, &batch, "--multi"];
+            line.extend(list.iter().map(String::as_str));
+            let cosigned = ok(&line)["tx_json"].clone();
+            assert!(xrpl_core::transaction::batch::verify_batch_signers(&cosigned).unwrap());
+            let signers = &cosigned["BatchSigners"][0]["BatchSigner"]["Signers"];
+            assert_eq!(signers.as_array().unwrap().len(), list.len());
+        }
+        let tx = json!({"TransactionType": "AccountSet"}).to_string();
+        for bad in [
+            &["cosign", "borrower", &tx, "s:x:key"][..],
+            &["cosign", "sponsor", &tx],
+            &["cosign", "sponsor", &tx, "s"],
+        ] {
+            assert!(call(bad).is_err(), "{bad:?}");
         }
     }
 
