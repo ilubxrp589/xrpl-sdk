@@ -125,8 +125,9 @@
 //! ```
 //!
 //! Any key type, as a transaction's sponsor, as a loan's counterparty (the
-//! prefixes with `fixCleanup3_4_0`) or for an account of a Batch, before the
-//! sender signs:
+//! prefixes with `fixCleanup3_4_0`; on AlphaNet also that of a LoanTransfer, of
+//! the Firewall's types, and of a SetRegularKey, SignerListSet or DelegateSet)
+//! or for an account of a Batch, before the sender signs:
 //!
 //! ```text
 //! ... -- cosign sponsor|counterparty|batch:<account> '<tx json>' [--multi]
@@ -600,11 +601,19 @@ fn check_name(check: &SignatureCheck) -> String {
     }
 }
 
-/// A signed transaction, with what the referee compares.
+/// A signed transaction, with what the referee compares. The library knows a `LoanSet`'s
+/// `CounterpartySignature` only: on another type that takes one ([`COUNTERSIGNED`]) the checks are
+/// of the other signatures, none of which covers it.
 fn signed_json(signed: &Value, own_keys: &[Vec<u8>]) -> Result<Value> {
     let blob = encode_transaction_json(signed)?;
-    let with_keys = verify_transaction_with_keys(signed, &PqKeys::new(own_keys.to_vec()))?;
-    let without_keys = verify_transaction_with_keys(signed, &PqKeys::default())?;
+    let mut checked = signed.clone();
+    if countersigned(signed) {
+        if let Some(fields) = checked.as_object_mut() {
+            fields.remove("CounterpartySignature");
+        }
+    }
+    let with_keys = verify_transaction_with_keys(&checked, &PqKeys::new(own_keys.to_vec()))?;
+    let without_keys = verify_transaction_with_keys(&checked, &PqKeys::default())?;
     Ok(json!({
         "tx_json": signed,
         "tx_blob": hex::encode_upper(&blob),
@@ -4557,6 +4566,73 @@ enum Place<'a> {
     Batch(&'a str),
 }
 
+/// The types besides `LoanSet` that take a `CounterpartySignature` on AlphaNet (its build
+/// `c755b98`). Mainnet has none of them, so the library signs a `LoanSet`'s only.
+const COUNTERSIGNED: [&str; 8] = [
+    "DelegateSet",
+    "FirewallDelete",
+    "FirewallLimitSet",
+    "FirewallSet",
+    "LoanTransfer",
+    "SetRegularKey",
+    "SignerListSet",
+    "WithdrawPreauth",
+];
+
+fn countersigned(tx: &Value) -> bool {
+    let kind = tx.get("TransactionType").and_then(Value::as_str);
+    kind.is_some_and(|k| COUNTERSIGNED.contains(&k))
+}
+
+/// `tx` with a `CounterpartySignature` made as the library makes a `LoanSet`'s, whatever its type:
+/// by one signer, or by all of them as a list. Each is an account and the key that signs for it.
+fn countersign(
+    tx: &Value,
+    signers: &[(String, Box<dyn SigningKey>)],
+    multi: bool,
+) -> Result<Value> {
+    for field in ["SigningPubKey", "Fee", "Sequence"] {
+        if tx.get(field).is_none_or(Value::is_null) {
+            return Err(
+                format!("cosign: set {field} first, the second signature covers it").into(),
+            );
+        }
+    }
+    let rules = SigningRules::Current;
+    // encode_for_signing writes "STX\0" and then the fields.
+    let fields = encode_for_signing(tx)?.split_off(4);
+    let signed = |key: &dyn SigningKey, prefix: [u8; 4], tail: &[u8]| -> Result<Value> {
+        let data = [&prefix[..], &fields, tail].concat();
+        Ok(json!({
+            "SigningPubKey": hex::encode_upper(key.public_key()),
+            "TxnSignature": hex::encode_upper(key.sign_signing_data(&data)?),
+        }))
+    };
+    let object = if multi {
+        let mut list = Vec::new();
+        for (account, key) in signers {
+            let id = xrpl_core::address::decode_account_id(account)?;
+            let one = signed(&**key, rules.multi_signing_prefix(), &id)?;
+            list.push((id, merged(one, &json!({ "Account": account }))));
+        }
+        list.sort_by_key(|(id, _)| *id);
+        let list: Vec<Value> = list
+            .into_iter()
+            .map(|(_, s)| json!({ "Signer": s }))
+            .collect();
+        json!({ "Signers": list })
+    } else {
+        let [(_, key)] = signers else {
+            return Err("cosign: one signer, or --multi and its signers".into());
+        };
+        signed(&**key, rules.single_signing_prefix(), &[])?
+    };
+    Ok(merged(
+        tx.clone(),
+        &json!({ "CounterpartySignature": object }),
+    ))
+}
+
 /// `cosign <place> '<tx json>' [--multi] <seed>:<key type>:<key|ref> ...`: the second signature
 /// object of a transaction, made with any key type.
 fn cosign(args: &[String]) -> Result<Value> {
@@ -4581,6 +4657,8 @@ fn cosign(args: &[String]) -> Result<Value> {
         return Err("cosign: one signer, or --multi and its signers".into());
     }
     let rules = SigningRules::Current;
+    let alphanets = matches!(place, Place::Counterparty) && countersigned(&tx);
+    let mut second = Vec::new();
     let mut signers = Vec::new();
     for spec in specs {
         let parts: Vec<&str> = spec.split(':').collect();
@@ -4595,6 +4673,10 @@ fn cosign(args: &[String]) -> Result<Value> {
             "ref" => Box::new(AccountReference::new(keys)?),
             other => return Err(format!("signer mode is key or ref, got {other}").into()),
         };
+        if alphanets {
+            second.push((account, key));
+            continue;
+        }
         match (&place, multi) {
             (Place::Sponsor, true) => {
                 signers.push(sponsor::sign_for_sponsor(&tx, &account, &*key, rules)?);
@@ -4612,6 +4694,9 @@ fn cosign(args: &[String]) -> Result<Value> {
                 batch::add_batch_signers(&mut tx, vec![one])?;
             }
         }
+    }
+    if alphanets {
+        return Ok(json!({ "tx_json": countersign(&tx, &second, multi)? }));
     }
     match (&place, multi) {
         (_, false) => {}
@@ -6561,6 +6646,115 @@ mod tests {
         ] {
             assert!(call(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// `cosign counterparty` on the eight types besides `LoanSet` that take a
+    /// `CounterpartySignature` on AlphaNet: signed as the library signs a `LoanSet`'s (the same
+    /// bytes for the same transaction), alone and in a list, over the transaction's own fields.
+    #[test]
+    fn cosign_signs_alphanets_other_counterparties() {
+        use xrpl_core::crypto::SigningKey;
+        use xrpl_core::transaction::loan::{self, SigningRules};
+        let sender = "snoPBrXtMeMyMHUVTgbuqAfg1SUTb";
+        let keys = ok(&["keys-as", sender, "secp256k1"]);
+        let seeds = [
+            "sp5fghtJtpUorTwvof1NpDXAzNwf5",
+            "sEdTM1uX8pu2do5XvTnutH6HsouMaM2",
+        ];
+        let base = json!({"Account": text(&keys, "address"), "Fee": "100", "Sequence": 3,
+            "SigningPubKey": text(&keys, "public_key")});
+        let signers = || -> Vec<(String, Box<dyn SigningKey>)> {
+            [(seeds[0], "secp256k1"), (seeds[1], "ed25519")]
+                .map(|(seed, kt)| {
+                    let k = super::typed_keys(seed, kt).unwrap();
+                    (k.classic_address(), Box::new(k) as Box<dyn SigningKey>)
+                })
+                .into()
+        };
+        let loan = merged(
+            base.clone(),
+            &json!({"TransactionType": "LoanSet", "LoanBrokerID": "AB".repeat(32),
+                "PrincipalRequested": "1000"}),
+        );
+        let rules = SigningRules::Current;
+        for (account, key) in signers() {
+            let ours = super::countersign(&loan, &[(account, key)], false).unwrap();
+            let one = &signers()
+                .into_iter()
+                .find(|(_, k)| {
+                    ours["CounterpartySignature"]["SigningPubKey"]
+                        == json!(hex::encode_upper(k.public_key()))
+                })
+                .unwrap()
+                .1;
+            assert_eq!(
+                ours,
+                loan::sign_as_counterparty(&loan, &**one, rules).unwrap()
+            );
+        }
+        let mut theirs = loan.clone();
+        let list = signers()
+            .iter()
+            .map(|(a, k)| loan::sign_for_counterparty(&loan, a, &**k, rules).unwrap())
+            .collect();
+        loan::add_counterparty_signers(&mut theirs, list).unwrap();
+        assert_eq!(super::countersign(&loan, &signers(), true).unwrap(), theirs);
+
+        let id = "AB".repeat(32);
+        let who = text(&ok(&["keys-as", seeds[1], "ed25519"]), "address");
+        for (kind, fields) in [
+            ("DelegateSet", json!({"Authorize": who, "Permissions": []})),
+            ("FirewallDelete", json!({"FirewallID": id})),
+            (
+                "FirewallLimitSet",
+                json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5", "Period": 3600}),
+            ),
+            ("FirewallSet", json!({"FirewallID": id, "MaxFee": "5"})),
+            ("LoanTransfer", json!({"LoanID": id, "LoanBrokerID": id})),
+            ("SetRegularKey", json!({"RegularKey": who})),
+            ("SignerListSet", json!({"SignerQuorum": 0})),
+            (
+                "WithdrawPreauth",
+                json!({"FirewallID": id, "Authorize": who}),
+            ),
+        ] {
+            let more = json!({"TransactionType": kind, "NetworkID": 24100});
+            let tx = merged(merged(base.clone(), &fields), &more).to_string();
+            let by = [
+                format!("{}:secp256k1:key", seeds[0]),
+                format!("{}:ed25519:key", seeds[1]),
+            ];
+            let one = ok(&["cosign", "counterparty", &tx, &by[0]])["tx_json"].clone();
+            assert!(
+                one["CounterpartySignature"]["TxnSignature"].is_string(),
+                "{kind}"
+            );
+            let two = ok(&["cosign", "counterparty", &tx, "--multi", &by[0], &by[1]]);
+            let list = two["tx_json"]["CounterpartySignature"]["Signers"].as_array();
+            assert_eq!(list.map(Vec::len), Some(2), "{kind}");
+            let signed = ok(&["sign-as", sender, "secp256k1", &one.to_string()]);
+            assert!(signed["tx_blob"].is_string(), "{kind}");
+        }
+        let pay = merged(
+            base,
+            &json!({"TransactionType": "Payment", "Destination": who, "Amount": "1"}),
+        );
+        let refused = call(&[
+            "cosign",
+            "counterparty",
+            &pay.to_string(),
+            &format!("{}:secp256k1:key", seeds[0]),
+        ]);
+        assert!(refused.is_err(), "a Payment takes none");
+        let unready =
+            json!({"TransactionType": "FirewallDelete", "FirewallID": id, "NetworkID": 24100});
+        let refused = call(&[
+            "cosign",
+            "counterparty",
+            &unready.to_string(),
+            &format!("{}:secp256k1:key", seeds[0]),
+        ]);
+        assert!(refused.is_err(), "the fields it covers are not set yet");
     }
 
     /// The `lattice-*` commands (the `lattice` feature): each one proves with
