@@ -8,6 +8,21 @@ may break the API, and says so under "Changed (breaking)").
 ## [Unreleased]
 
 ### Added
+- **Escrows a key releases (experimental, feature `pq`): `crypto::escrow_key`.**
+  XRPLF's `xrplf/escrow-key-condition` branch (`9e1d6a1f12`, 16 December
+  2026; amendment `EscrowKeyCondition`, on no public network yet) adds a
+  crypto-condition that names a public key: an escrow created with it is
+  finished only by a signature of that key, which names the one escrow and
+  the one network it is for.
+  - `escrow_key::condition(public_key)`: the `Condition` of `EscrowCreate`
+    and `EscrowFinish`. `escrow_key::sign(network_id, owner, sequence, key)`:
+    the `Fulfillment`, with any `SigningKey`. `escrow_key::verify`: the
+    check `xrpld` makes.
+  - For every key the build knows: secp256k1 and Ed25519, which that branch
+    takes, and ML-DSA-44, Falcon-512, ML-DSA-65, SLH-DSA-SHA2-128s and
+    SHRINCS, for the day it meets XRPLF's post-quantum branches. Not for a
+    key named by reference (UOV's, an account reference).
+  - `pq_referee escrow-key`.
 - **AlphaNet's build `c755b98` (2026-12-21): its numbers, its two key moves
   and its balance move.** Three of XRPLF's public branches, whose
   amendments AlphaNet supports and has not enabled:

@@ -42,6 +42,8 @@ pub mod channel;
 pub mod dilithium;
 /// Ed25519 keys and signatures.
 pub mod ed25519;
+#[cfg(all(feature = "pq", feature = "std"))]
+pub mod escrow_key;
 #[cfg(feature = "falcon")]
 pub mod falcon;
 pub mod hd;

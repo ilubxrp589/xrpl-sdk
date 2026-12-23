@@ -46,6 +46,7 @@
 //! ... -- batch-signers   '<batch json>' <seed>:<key type>:<account>:<key|ref> ...
 //!                                                       the batch with its BatchSigners
 //! ... -- channel-claim   <seed> <key type> <channel id> <drops>   a claim signature
+//! ... -- escrow-key      <seed> <key type> <network id> <owner> <sequence>   an escrow's Condition and Fulfillment
 //! ... -- validator-token <master seed> <master key type> <signing seed> <sequence>
 //!                                                       an xrpld [validator_token] with an
 //!                                                       ML-DSA-44 signing key
@@ -4921,6 +4922,24 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
                 "public_key": hex::encode_upper(keys.public_key()),
             }))
         }
+        "escrow-key" => {
+            // The Condition of an escrow this key releases, and its Fulfillment for the one that
+            // <owner> made with <sequence> (`xrplf/escrow-key-condition`).
+            use xrpl_core::crypto::escrow_key;
+            let keys = typed_keys(&arg(args, 2, "seed")?, &arg(args, 3, "key type")?)?;
+            let network: u32 = arg(args, 4, "network id")?.parse()?;
+            let (owner, sequence) = (arg(args, 5, "owner")?, arg(args, 6, "sequence")?.parse()?);
+            let condition = escrow_key::condition(keys.public_key())?;
+            let fulfillment = escrow_key::sign(network, &owner, sequence, &keys)?;
+            if !escrow_key::verify(network, &owner, sequence, &condition, &fulfillment)? {
+                return Err("the fulfillment does not verify".into());
+            }
+            Ok(json!({
+                "condition": condition,
+                "fulfillment": fulfillment,
+                "public_key": hex::encode_upper(keys.public_key()),
+            }))
+        }
         "claim-verify" => {
             // A claim signature another library made (CLM\0 ‖ channel ‖ drops), any key type.
             let channel = arg(args, 2, "channel id")?;
@@ -5169,7 +5188,7 @@ fn run_develop(cmd: &str, args: &[String]) -> Result<Value> {
             "unknown command {other}: keygen | derive | sign | msign | verify | sign-ref | \
              msign-ref | pqkeyset-a | pqkeyset-b | pqdelete | verify-entry | fee | strip | \
              ledger-verify | manifest | keys-as | sign-as | sign-raw | \
-             multisign | encode | batch-signers | channel-claim | claim-verify | validator-token | \
+             multisign | encode | batch-signers | channel-claim | escrow-key | claim-verify | validator-token | \
              manifest-revoke | vl-sign | uov-* | falcon-* | mldsa65-* | slhdsa-* | passkey-*"
         )
         .into()),
@@ -6565,6 +6584,22 @@ mod tests {
     /// `cosign`: every key type signs as a transaction's sponsor, as a loan's
     /// counterparty and for an account of a Batch, alone and in a signer list, and the library accepts it; the sender's
     /// signature after it does not disturb it, and a changed field breaks it.
+    #[test]
+    fn escrow_key_signs_for_one_escrow() {
+        use xrpl_core::crypto::escrow_key::verify;
+        let (seed, owner) = (
+            "snoPBrXtMeMyMHUVTgbuqAfg1SUTb",
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+        );
+        for kt in ["secp256k1", "ed25519", "dilithium"] {
+            let e = ok(&["escrow-key", seed, kt, "24199", owner, "7"]);
+            let (c, f) = (text(&e, "condition"), text(&e, "fulfillment"));
+            assert!(verify(24_199, owner, 7, &c, &f).unwrap(), "{kt}");
+            assert!(!verify(24_199, owner, 8, &c, &f).unwrap(), "{kt}");
+        }
+        assert!(call(&["escrow-key", seed, "uov", "24199", owner, "7"]).is_err());
+    }
+
     #[test]
     fn cosign_signs_in_both_places_with_every_key_type() {
         use xrpl_core::transaction::loan::{verify_counterparty_signature, SigningRules};
