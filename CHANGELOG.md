@@ -18,6 +18,10 @@ may break the API, and says so under "Changed (breaking)").
   - `DataType`, only the type: `"ParameterType": {"type": "AMOUNT"}`.
   - The types are xrpld's fourteen: `UINT8` to `UINT256`, `VL`, `ACCOUNT`,
     `AMOUNT`, `ISSUE`, `CURRENCY`, `NUMBER`. With `Definitions::alphanet`.
+  - What a contract keeps for an account (`ContractJson` of a `ContractData`
+    entry, the type `Json`, code 29) reads as its bytes in hex and is written
+    from them. xrpld's own JSON of it leaves out each value's type, so an
+    entry could not be written again from that.
 - **Escrows a key releases (experimental, feature `pq`): `crypto::escrow_key`.**
   XRPLF's `xrplf/escrow-key-condition` branch (`9e1d6a1f12`, 16 December
   2026; amendment `EscrowKeyCondition`, on no public network yet) adds a

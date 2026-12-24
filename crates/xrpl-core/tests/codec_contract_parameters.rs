@@ -150,3 +150,29 @@ fn as_xrpld_writes_them() {
         json!({"type": "AMOUNT", "value": "5"})
     );
 }
+
+/// What a contract keeps for an account (`ContractJson`, the type `Json`): read as its bytes in hex, since xrpld's own JSON
+/// leaves out what type each value is of, and nothing could write the entry again from it. The bytes are `STJson::add`'s: 00
+/// for an object, then each key and each value with its length; a value starts with its type.
+#[test]
+fn what_a_contract_keeps() {
+    let defs = Definitions::alphanet();
+    // {"total": the UInt32 5}
+    let kept = "0005746F74616C050200000005";
+    let entry = json!({"LedgerEntryType": "ContractData", "Flags": 0, "ContractJson": kept,
+        "Owner": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1", "ContractAccount": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", "OwnerNode": "0"});
+    let bytes = defs.encode(&entry).unwrap();
+    let written = hex::encode_upper(&bytes);
+    assert!(
+        written.contains(&format!("011D0D{kept}")),
+        "type 29, field 1, thirteen bytes: {written}"
+    );
+    let again = defs.decode(&bytes).unwrap();
+    assert_eq!(again["ContractJson"], kept);
+    assert_eq!(defs.encode(&again).unwrap(), bytes);
+    // A length past the end.
+    let at = written.find("011D0D").unwrap() / 2 + 2;
+    let mut bad = bytes;
+    bad[at] = 0xC0;
+    assert!(defs.decode(&bad).is_err());
+}

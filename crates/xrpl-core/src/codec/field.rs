@@ -67,6 +67,9 @@ pub enum TypeCode {
     Data = 27,
     /// The `DataType` field type (code 28): only a type.
     DataType = 28,
+    /// The `Json` field type (code 29): what a contract keeps for an account
+    /// (on AlphaNet), as its bytes in hex.
+    Json = 29,
 }
 
 impl TypeCode {
@@ -106,6 +109,7 @@ impl TypeCode {
             26 => Some(Self::Currency),
             27 => Some(Self::Data),
             28 => Some(Self::DataType),
+            29 => Some(Self::Json),
             _ => None,
         }
     }

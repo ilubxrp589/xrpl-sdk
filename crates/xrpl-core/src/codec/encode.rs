@@ -309,6 +309,8 @@ fn encode_field_value(
         Some(TypeCode::UInt384) => encode_raw_hex(value, 48, "UInt384"),
         Some(TypeCode::UInt512) => encode_raw_hex(value, 64, "UInt512"),
         Some(TypeCode::Data) => encode_data(defs, value, field_name),
+        // An `STJson` is written as a blob is: its length, then its bytes.
+        Some(TypeCode::Json) => encode_blob(value),
         Some(TypeCode::DataType) => Ok((data_type(value, field_name)? as u16)
             .to_be_bytes()
             .to_vec()),

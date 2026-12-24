@@ -201,6 +201,9 @@ fn decode_field_value(
         Some(TypeCode::Hash192) => decode_raw_hex(buf, 24),
         Some(TypeCode::UInt384) => decode_raw_hex(buf, 48),
         Some(TypeCode::UInt512) => decode_raw_hex(buf, 64),
+        // The bytes, not xrpld's JSON of them: that leaves out what type
+        // each value is of, so nothing could write the entry from it again.
+        Some(TypeCode::Json) => decode_blob(buf),
         Some(TypeCode::Data) => {
             let (name, of) = decode_data_type(buf, field_name)?;
             let rest = get_slice_from(buf, 2, "buffer underflow in a Data value")?;
