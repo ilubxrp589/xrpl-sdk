@@ -775,15 +775,6 @@ fn encode_pathset(value: &Value) -> Result<Vec<u8>, CoreError> {
                         id.len()
                     )));
                 }
-                // As rippled: an issuer beside it must be its own.
-                if let Some(s) = &issuer {
-                    if AccountId::from_address(s)?.as_bytes()[..] != id[4..] {
-                        return Err(CoreError::CodecError(
-                            "a path step's issuer is not the issuer of its mpt_issuance_id"
-                                .to_string(),
-                        ));
-                    }
-                }
                 fields.extend_from_slice(&id);
             }
             if let Some(s) = &issuer {
@@ -1142,10 +1133,15 @@ mod tests {
                 json!([[{"mpt_issuance_id": format!("00000005{ACCT}"), "issuer": ADDR}]]),
                 Some(format!("6000000005{ACCT}{ACCT}00")),
             ),
+            // Another's MPT: rippled's JSON refuses it, but its binary reader
+            // takes it, and what the SDK reads it must be able to write.
+            (
+                json!([[{"mpt_issuance_id": MPT, "issuer": ADDR}]]),
+                Some(format!("60{MPT}{ACCT}00")),
+            ),
             // rippled refuses these too.
             (json!([]), None),
             (json!([[{}]]), None),
-            (json!([[{"mpt_issuance_id": MPT, "issuer": ADDR}]]), None), // another's MPT
             (json!([[{"currency": "USD", "mpt_issuance_id": MPT}]]), None),
             // rippled writes these (as 00, and as ...FF00), but cannot read
             // what it wrote; the SDK refuses them up front.
