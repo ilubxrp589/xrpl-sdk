@@ -574,12 +574,6 @@ fn decode_pathset(buf: &[u8]) -> Result<(Value, usize), CoreError> {
                 "path step has both a currency and an MPT".to_string(),
             ));
         }
-        // rippled reads it, but its JSON refuses an issuer beside an MPT.
-        if type_byte & MPT != 0 && type_byte & ISSUER != 0 {
-            return Err(CoreError::CodecError(
-                "path step has an MPT with an issuer".to_string(),
-            ));
-        }
 
         let mut step = Map::new();
         if type_byte & ACCOUNT != 0 {
@@ -955,9 +949,11 @@ mod tests {
             ("0200".to_string(), None),
             (format!("50{USD}{MPT}00"), None), // currency and MPT
             ("8000".to_string(), None),
-            // rippled reads this one, but its JSON refuses an issuer beside an
-            // MPT, so the SDK refuses it outright.
-            (format!("60{MPT}{ACCT}00"), None),
+            // An issuer beside an MPT, its own or not: rippled reads both.
+            (
+                format!("60{MPT}{ACCT}00"),
+                Some(json!([[{"mpt_issuance_id": MPT, "issuer": ADDR}]])),
+            ),
         ] {
             let got = decode_pathset(&hex::decode(&bytes).unwrap())
                 .ok()

@@ -577,6 +577,10 @@ may break the API, and says so under "Changed (breaking)").
   invalid key length before).
 
 ### Fixed
+- **A path step may name an MPT and its issuer.** The codec refused such a step
+  (type `0x60`), which rippled reads and writes, so a payment with one could be
+  neither read nor signed. Reading takes any issuer there, as rippled's binary
+  reader does; writing takes only the MPT's own, as rippled's JSON does.
 - **An unknown 33-byte key is `CoreError::UnknownKeyType`**, not "invalid
   key length: expected 33 bytes, got 33". A 33-byte key whose first byte
   names no key type (not `02`, `03`, `ED`, or `F5` with `slhdsa`) used to

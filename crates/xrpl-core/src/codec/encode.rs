@@ -754,11 +754,6 @@ fn encode_pathset(value: &Value) -> Result<Vec<u8>, CoreError> {
                     "a path step cannot have both a currency and an mpt_issuance_id".to_string(),
                 ));
             }
-            if mpt.is_some() && issuer.is_some() {
-                return Err(CoreError::CodecError(
-                    "a path step with an mpt_issuance_id cannot have an issuer".to_string(),
-                ));
-            }
 
             let mut type_byte: u8 = 0;
             let mut fields = Vec::new();
@@ -779,6 +774,15 @@ fn encode_pathset(value: &Value) -> Result<Vec<u8>, CoreError> {
                         "path step mpt_issuance_id must be 24 bytes, got {}",
                         id.len()
                     )));
+                }
+                // As rippled: an issuer beside it must be its own.
+                if let Some(s) = &issuer {
+                    if AccountId::from_address(s)?.as_bytes()[..] != id[4..] {
+                        return Err(CoreError::CodecError(
+                            "a path step's issuer is not the issuer of its mpt_issuance_id"
+                                .to_string(),
+                        ));
+                    }
                 }
                 fields.extend_from_slice(&id);
             }
@@ -1133,10 +1137,15 @@ mod tests {
                 json!([[{"account": ADDR}], [{"currency": "USD", "issuer": ADDR}]]),
                 Some(format!("01{ACCT}FF30{USD}{ACCT}00")),
             ),
+            // An MPT with its issuer, which its ID ends with.
+            (
+                json!([[{"mpt_issuance_id": format!("00000005{ACCT}"), "issuer": ADDR}]]),
+                Some(format!("6000000005{ACCT}{ACCT}00")),
+            ),
             // rippled refuses these too.
             (json!([]), None),
             (json!([[{}]]), None),
-            (json!([[{"mpt_issuance_id": MPT, "issuer": ADDR}]]), None),
+            (json!([[{"mpt_issuance_id": MPT, "issuer": ADDR}]]), None), // another's MPT
             (json!([[{"currency": "USD", "mpt_issuance_id": MPT}]]), None),
             // rippled writes these (as 00, and as ...FF00), but cannot read
             // what it wrote; the SDK refuses them up front.
