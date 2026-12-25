@@ -30,8 +30,9 @@ feature keeps its name. Update with `cargo update`.
 ### Fixed
 - **A path step may name an MPT and its issuer.** The codec refused such a step
   (type `0x60`), which rippled reads and writes, so a payment with one could be
-  neither read nor signed. Reading takes any issuer there, as rippled's binary
-  reader does; writing takes only the MPT's own, as rippled's JSON does.
+  neither read nor signed. Both take any issuer there, as rippled's binary
+  reader does, so whatever the SDK reads it can write back. rippled refuses a
+  payment whose step names another issuer than the MPT's own (`temBAD_PATH`).
 
 ## [v0.9.2] (2026-12-09)
 
