@@ -21,7 +21,7 @@ use crate::CoreError;
 /// assert_eq!(offer_quality_xrp(5, 0), None);
 /// ```
 pub fn offer_quality_xrp(taker_pays_drops: u64, taker_gets_drops: u64) -> Option<f64> {
-    (taker_gets_drops != 0).then(|| taker_pays_drops as f64 / taker_gets_drops as f64)
+    (taker_gets_drops != 0).then_some(taker_pays_drops as f64 / taker_gets_drops as f64)
 }
 
 /// An amount as an approximate `f64`, for display: XRP (a string of drops)
@@ -87,7 +87,7 @@ pub fn midpoint_price(best_bid: f64, best_ask: f64) -> f64 {
 /// assert_eq!(spread_percent(0.0, 0.75), None);
 /// ```
 pub fn spread_percent(best_bid: f64, best_ask: f64) -> Option<f64> {
-    (best_bid > 0.0).then(|| ((best_ask - best_bid) / best_bid) * 100.0)
+    (best_bid > 0.0).then_some(((best_ask - best_bid) / best_bid) * 100.0)
 }
 
 /// An amount in display units, exactly: XRP (a string of drops) in XRP, a

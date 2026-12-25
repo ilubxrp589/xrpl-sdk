@@ -7,6 +7,33 @@ may break the API, and says so under "Changed (breaking)").
 
 ## [Unreleased]
 
+## [v0.9.3] (2026-12-24)
+
+One fix, for payments whose `Paths` name an MPT: the codec now reads and
+writes a path step that gives the MPT's issuer beside its
+`mpt_issuance_id`, as `rippled` 3.5.0 does. 0.9.2 refused such a payment,
+both to sign and to read. Paths through MPTs lead somewhere only under the
+MPTokensV2 amendment, which is not enabled on mainnet, but `rippled` takes a
+payment with one today, so code that reads every transaction of a ledger
+meets them. Code that builds against 0.9.2 builds against 0.9.3, and every
+feature keeps its name. Update with `cargo update`.
+
+### Changed
+- **Each crate requires 0.9.3 of the others** (it was 0.9.2), so a 0.9.3
+  crate never pairs with a 0.9.2 one: the fix is in `halcyon-xrpl-core`, and
+  the client, the SDK and the CLI get it.
+- **Lockfile: `ecdsa` 0.17.1** (from 0.17.0, which its authors withdrew). Their
+  security fix is for P-521 keys; the SDK signs and checks 32-byte hashes with
+  secp256k1, where both versions compute the same. No key or signature made
+  with an earlier release is affected.
+
+### Fixed
+- **A path step may name an MPT and its issuer.** The codec refused such a step
+  (type `0x60`), which rippled reads and writes, so a payment with one could be
+  neither read nor signed. Both take any issuer there, as rippled's binary
+  reader does, so whatever the SDK reads it can write back. rippled refuses a
+  payment whose step names another issuer than the MPT's own (`temBAD_PATH`).
+
 ## [v0.9.2] (2026-12-09)
 
 One fix, for confidential MPTs; everything else in this release changes
@@ -1439,7 +1466,8 @@ Initial release.
 - Full re-exports from xrpl-core and xrpl-client
 - 5 example programs: send_payment, subscribe_ledger, place_offer, check_balance, decode_blob, mint_nft
 
-[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.3...HEAD
+[v0.9.3]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.2...v0.9.3
 [v0.9.2]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.1...v0.9.2
 [v0.9.1]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.9.0...v0.9.1
 [v0.9.0]: https://github.com/ilubxrp589/xrpl-sdk/compare/v0.8.3...v0.9.0
